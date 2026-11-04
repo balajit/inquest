@@ -46,11 +46,11 @@ from inquest.reasoning.persistence.stores import DbClaimStore, DbTurnStore
 from inquest.routing.model import (
     RepoGuidingAgentPort,
     RoutingDecision,
-    RoutingDecisionStorePort,
     RoutingRequest,
     RoutingResult,
     ScopeHint,
 )
+from inquest.routing.persistence.stores import DbRoutingDecisionStore
 
 logger = get_logger(__name__)
 
@@ -159,7 +159,7 @@ class TurnLoopService:
         config: ReasoningConfig | None = None,
         router: RepoGuidingAgentPort | None = None,
         routing_control: RepoGuidingAgentPort | None = None,
-        routing_decisions: RoutingDecisionStorePort | None = None,
+        routing_decisions: DbRoutingDecisionStore | None = None,
     ) -> None:
         if not isinstance(evidence, EvidenceGatewayPort):
             raise TurnError("evidence must implement EvidenceGatewayPort")

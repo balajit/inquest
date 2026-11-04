@@ -980,7 +980,7 @@ def test_routing_decision_logs_record_replay_and_unwritten(
         ScriptedRepoGuidingAgent,
     )
 
-    class _FailingDecisions:
+    class _FailingDecisions(DbRoutingDecisionStore):
         async def record(self, decision: RoutingDecision) -> RoutingDecision:
             raise ResiliencyError("store down", kind=FailureKind.UNAVAILABLE)
 
@@ -1035,7 +1035,7 @@ def test_routing_decision_logs_record_replay_and_unwritten(
                     ScopeHint(datasource_id="shop", rank=1, reason="judge reads trace"),
                     strategy="llm",
                 ),
-                routing_decisions=_FailingDecisions(),  # type: ignore[arg-type]
+                routing_decisions=_FailingDecisions(pool),
             )
             result = await service.run_turn(
                 TurnRequest(

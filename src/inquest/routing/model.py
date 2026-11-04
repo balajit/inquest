@@ -54,19 +54,6 @@ RoutingStrategy = Literal["llm", "deterministic"]
 """Which engine produced a routing answer. One table holds both; this tells them apart."""
 
 
-@runtime_checkable
-class RoutingDecisionStorePort(Protocol):
-    """Decision-store port. One row per engine keyed by tenant, investigation, turn, strategy."""
-
-    async def record(self, decision: RoutingDecision) -> RoutingDecision: ...
-    async def get(
-        self, tenant_id: str, investigation_id: str, turn_index: int, strategy: str
-    ) -> RoutingDecision | None: ...
-    async def list_for_investigation(
-        self, tenant_id: str, investigation_id: str
-    ) -> list[RoutingDecision]: ...
-
-
 class RoutingRequest(BaseModel):
     """One routing ask. Frame data by value; the loop resolves nothing inside."""
 
@@ -149,7 +136,6 @@ __all__ = [
     "RepoInventoryError",
     "RepoInventoryPort",
     "RoutingDecision",
-    "RoutingDecisionStorePort",
     "RoutingReference",
     "RoutingRequest",
     "RoutingResult",

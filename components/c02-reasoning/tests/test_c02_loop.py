@@ -33,7 +33,6 @@ from inquest.reasoning.persistence.stores import DbClaimStore, DbTurnStore
 from inquest.routing.model import (
     RepoGuidingAgentPort,
     RoutingDecision,
-    RoutingDecisionStorePort,
     ScopeHint,
 )
 from inquest.routing.persistence.stores import DbRoutingDecisionStore
@@ -96,7 +95,7 @@ def _service(
     config: ReasoningConfig | None = None,
     router: RepoGuidingAgentPort | None = None,
     routing_control: RepoGuidingAgentPort | None = None,
-    routing_decisions: RoutingDecisionStorePort | None = None,
+    routing_decisions: DbRoutingDecisionStore | None = None,
 ) -> tuple[TurnLoopService, DbTurnStore, DbClaimStore, ScriptedMemory]:
     mem = memory if memory is not None else ScriptedMemory()
     service = TurnLoopService(
@@ -606,19 +605,9 @@ def test_route_hint_persists_engine_and_control_rows() -> None:
 def test_route_hint_continues_when_decision_store_fails() -> None:
     """A failing decision store degrades to unwritten; the turn still completes."""
 
-    class _FailingDecisions:
+    class _FailingDecisions(DbRoutingDecisionStore):
         async def record(self, decision: RoutingDecision) -> RoutingDecision:
             raise ResiliencyError("store down", kind=FailureKind.UNAVAILABLE)
-
-        async def get(
-            self, tenant_id: str, investigation_id: str, turn_index: int, strategy: str
-        ) -> RoutingDecision | None:
-            return None
-
-        async def list_for_investigation(
-            self, tenant_id: str, investigation_id: str
-        ) -> list[RoutingDecision]:
-            return []
 
     async def scenario() -> None:
         pool = await _pool()
@@ -631,7 +620,7 @@ def test_route_hint_continues_when_decision_store_fails() -> None:
                 ScriptedProvider(_complete("abstain", done=False)),
                 pool,
                 router=record,
-                routing_decisions=_FailingDecisions(),  # type: ignore[arg-type]
+                routing_decisions=_FailingDecisions(pool),
             )
             result = await service.run_turn(_request(investigation_id="i-blind"))
             assert result.action is AgentAction.ABSTAIN
