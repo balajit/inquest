@@ -5,7 +5,7 @@ from __future__ import annotations
 import httpx
 
 from inquest.foundation.http.core.fetch import fetch
-from inquest.foundation.llm.config import LlmConfig
+from inquest.foundation.llm.config import ResolvedLlm
 from inquest.foundation.llm.core.model import ChatRole, CompletionRequest, CompletionResult
 from inquest.foundation.llm.core.openai import (
     _as_dict,
@@ -26,20 +26,23 @@ _ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com"
 class AnthropicCompletionClient:
     """Anthropic messages API. System messages ride the top-level system field."""
 
-    def __init__(self, config: LlmConfig, client: httpx.AsyncClient | None = None) -> None:
-        self._config = config
+    def __init__(self, resolved: ResolvedLlm, client: httpx.AsyncClient | None = None) -> None:
+        self._resolved = resolved
         self._client = client or httpx.AsyncClient()
-        self._base_url = config.base_url or _ANTHROPIC_DEFAULT_BASE_URL
+        self._base_url = resolved.endpoint or _ANTHROPIC_DEFAULT_BASE_URL
 
     @traced("llm.complete")
     @timed("llm.complete")
     async def complete(self, request: CompletionRequest) -> CompletionResult:
         """POST one message. Message content never reaches the logs."""
-        model = request.model or self._config.model
+        model = request.model or self._resolved.model
         if not model:
             logger.warning("llm completion refused provider=anthropic reason=not_configured")
             raise NotConfiguredError("llm model is not configured")
-        max_tokens = request.max_tokens or self._config.default_max_tokens
+        max_tokens = request.max_tokens or self._resolved.max_tokens
+        temperature = (
+            request.temperature if request.temperature is not None else self._resolved.temperature
+        )
         logger.debug(
             "llm completion requested provider=anthropic model=%s messages=%d",
             model,
@@ -54,6 +57,7 @@ class AnthropicCompletionClient:
         body: dict[str, object] = {
             "model": model,
             "max_tokens": max_tokens,
+            "temperature": temperature,
             "messages": turns,
         }
         if system_parts:
@@ -63,10 +67,10 @@ class AnthropicCompletionClient:
                 self._client,
                 "POST",
                 f"{self._base_url}/v1/messages",
-                self._config.default_timeout_s,
+                self._resolved.timeout_s,
                 headers={
                     "x-api-key": self._api_key(),
-                    "anthropic-version": self._config.anthropic_version,
+                    "anthropic-version": self._resolved.api_version or "2023-06-01",
                 },
                 json=body,
             )
@@ -87,7 +91,7 @@ class AnthropicCompletionClient:
 
     def _api_key(self) -> str:
         """Provider key. Empty fails closed before any I/O."""
-        key = self._config.api_key.get_secret_value()
+        key = self._resolved.api_key.get_secret_value()
         if not key:
             raise NotConfiguredError("llm api key is not configured")
         return key

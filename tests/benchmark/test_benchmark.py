@@ -91,14 +91,13 @@ def test_out_of_corpus_questions_skip() -> None:
             )
         ]
         out: dict[str, object] = run_benchmark(questions, inventory, estate, corpus, runs=1)
-        assert out["summary"] == {
-            "total": 1,
-            "passed": 0,
-            "failed": 0,
-            "skipped": 1,
-            "pending_evidence": 0,
-            "hint_hit_rate": None,
-        }
+        assert out["summary"]["total"] == 1
+        assert out["summary"]["passed"] == 0
+        assert out["summary"]["failed"] == 0
+        assert out["summary"]["skipped"] == 1
+        assert out["summary"]["pending_evidence"] == 0
+        assert out["summary"]["hint_hit_rate"] is None
+        assert out["summary"]["total_ms"] >= 0
         assert out["skipped"] == [{"id": "Q9", "reason": "out-of-corpus"}]
 
 

@@ -7,10 +7,11 @@ import json
 
 import httpx
 import pytest
+from pydantic import SecretStr
 
-from inquest.foundation.llm.config import LlmConfig
+from inquest.foundation.llm.config import LlmConfig, ResolvedLlm
 from inquest.foundation.llm.core.anthropic import AnthropicCompletionClient
-from inquest.foundation.llm.core.factory import build_llm_client
+from inquest.foundation.llm.core.factory import build_llm_client, build_llm_client_for
 from inquest.foundation.llm.core.google import GoogleCompletionClient
 from inquest.foundation.llm.core.model import ChatMessage, ChatRole, CompletionRequest
 from inquest.foundation.llm.core.muse import MuseCompletionClient
@@ -35,6 +36,17 @@ def _run(coro: object) -> object:
     return asyncio.run(coro)  # type: ignore[arg-type]
 
 
+def _config(provider: str = "openai", **overrides: object) -> LlmConfig:
+    """Default config for one provider. Tests set keys, never real credentials."""
+    fields: dict[str, object] = {
+        "llm_default_provider": provider,
+        "llm_default_model": "test-model",
+        f"llm_{provider}_messaging_api_key": "test-key",
+    }
+    fields.update(overrides)
+    return LlmConfig(**fields)  # type: ignore[arg-type]
+
+
 def _client(
     handler: object, *, provider: str = "openai"
 ) -> tuple[LlmCompletionPort, list[httpx.Request]]:
@@ -45,8 +57,7 @@ def _client(
         return handler(request)  # type: ignore[operator]
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(_handle))
-    config = LlmConfig(provider=provider, model="test-model", api_key="test-key")  # type: ignore[arg-type]
-    return build_llm_client(config, http), seen
+    return build_llm_client(_config(provider), http), seen
 
 
 def _ok(body: object) -> httpx.Response:
@@ -56,27 +67,30 @@ def _ok(body: object) -> httpx.Response:
 def test_factory_builds_all_configured_providers() -> None:
     """Every named provider builds a port holder with no I/O."""
     for provider in ("openai", "anthropic", "google", "muse"):
-        config = LlmConfig(provider=provider, model="m", api_key="k")  # type: ignore[arg-type]
-        assert isinstance(build_llm_client(config), LlmCompletionPort)
+        assert isinstance(build_llm_client(_config(provider)), LlmCompletionPort)
 
 
 def test_factory_refuses_without_key() -> None:
     """Empty key fails closed at build, before any request exists."""
-    config = LlmConfig(provider="openai", model="m")
+    config = LlmConfig(llm_default_provider="openai", llm_default_model="m")
     with pytest.raises(NotConfiguredError):
         build_llm_client(config)
 
 
 def test_complete_refuses_without_model() -> None:
-    """Empty config model and no override fails closed at call time."""
-
-    async def scenario() -> None:
-        config = LlmConfig(provider="openai", api_key="k")
-        client = OpenAICompletionClient(config)
-        with pytest.raises(NotConfiguredError):
-            await client.complete(_request())
-
-    _run(scenario())
+    """Empty resolved model fails closed at call time."""
+    resolved = ResolvedLlm(
+        provider="openai",
+        model="",
+        endpoint="",
+        api_key=SecretStr("k"),
+        timeout_s=60.0,
+        temperature=0.5,
+        max_tokens=1024,
+    )
+    client = OpenAICompletionClient(resolved)
+    with pytest.raises(NotConfiguredError):
+        asyncio.run(client.complete(_request()))
 
 
 def test_contract_holds_for_scripted() -> None:
@@ -110,6 +124,7 @@ def test_openai_maps_body_and_result() -> None:
         assert body["model"] == "test-model"
         assert body["messages"] == [{"role": "user", "content": "why did checkout fail?"}]
         assert body["max_tokens"] == 1024
+        assert body["temperature"] == 0.5
 
     _run(scenario())
 
@@ -259,3 +274,68 @@ def test_retry_after_parsing() -> None:
     assert llm_retry_after_s(httpx.Response(429, headers={"retry-after": "soon"})) is None
     assert llm_retry_after_s(httpx.Response(429, headers={"retry-after": "-1"})) is None
     assert llm_retry_after_s(httpx.Response(429)) is None
+
+
+def test_request_temperature_overrides_instance_default() -> None:
+    """Explicit zero is honored; falsy does not fall back to the instance value."""
+
+    async def scenario() -> None:
+        client, seen = _client(lambda request: _ok({"choices": [{"message": {"content": "x"}}]}))
+        request = CompletionRequest(
+            messages=(ChatMessage(role=ChatRole.USER, content="hi"),), temperature=0.0
+        )
+        await client.complete(request)
+        body = json.loads(seen[0].content.decode())
+        assert body["temperature"] == 0.0
+
+    _run(scenario())
+
+
+def test_purpose_routing_selects_configured_provider() -> None:
+    """The routing purpose resolves its own provider, model, and key."""
+    config = LlmConfig(
+        llm_default_provider="openai",
+        llm_default_model="default-model",
+        llm_openai_messaging_api_key="unused",
+        llm_routing_provider="anthropic",
+        llm_routing_model="routing-model",
+        llm_anthropic_messaging_api_key="routing-key",
+    )
+    client = build_llm_client_for(config, "routing")
+    assert isinstance(client, AnthropicCompletionClient)
+
+
+def test_unknown_purpose_fails_closed() -> None:
+    """Undeclared purposes refuse by name instead of guessing a provider."""
+    with pytest.raises(NotConfiguredError):
+        build_llm_client_for(_config(), "rerank")
+
+
+def test_purpose_falls_back_to_defaults() -> None:
+    """Unset purpose fields inherit the top-level defaults."""
+    client = build_llm_client_for(_config("google"), "routing")
+    assert isinstance(client, GoogleCompletionClient)
+
+
+def test_purpose_without_model_fails_closed() -> None:
+    """Empty model everywhere refuses with the purpose named."""
+    config = LlmConfig(
+        llm_default_provider="openai",
+        llm_openai_messaging_api_key="k",
+    )
+    with pytest.raises(NotConfiguredError, match="routing"):
+        build_llm_client_for(config, "routing")
+
+
+def test_env_names_map_to_dotted_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dotted names read INQUEST_ upper-snake twins: dots become underscores."""
+    monkeypatch.setenv("INQUEST_LLM_ROUTING_PROVIDER", "google")
+    monkeypatch.setenv("INQUEST_LLM_ROUTING_MODEL", "env-model")
+    monkeypatch.setenv("INQUEST_LLM_ROUTING_TEMPERATURE", "0.2")
+    monkeypatch.setenv("INQUEST_LLM_GOOGLE_MESSAGING_API_KEY", "env-key")
+    config = LlmConfig()
+    assert config.llm_routing_provider == "google"
+    assert config.llm_routing_model == "env-model"
+    assert config.llm_routing_temperature == 0.2
+    client = build_llm_client_for(config, "routing")
+    assert isinstance(client, GoogleCompletionClient)

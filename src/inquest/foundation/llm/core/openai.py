@@ -9,7 +9,7 @@ from __future__ import annotations
 import httpx
 
 from inquest.foundation.http.core.fetch import fetch
-from inquest.foundation.llm.config import LlmConfig
+from inquest.foundation.llm.config import ResolvedLlm
 from inquest.foundation.llm.core.model import (
     ChatMessage,
     CompletionRequest,
@@ -114,20 +114,23 @@ def openai_result(payload: object, *, provider: str, model: str) -> CompletionRe
 class OpenAICompletionClient:
     """OpenAI chat completions over shared fetch. Timeouts and statuses are typed."""
 
-    def __init__(self, config: LlmConfig, client: httpx.AsyncClient | None = None) -> None:
-        self._config = config
+    def __init__(self, resolved: ResolvedLlm, client: httpx.AsyncClient | None = None) -> None:
+        self._resolved = resolved
         self._client = client or httpx.AsyncClient()
-        self._base_url = config.base_url or _OPENAI_DEFAULT_BASE_URL
+        self._base_url = resolved.endpoint or _OPENAI_DEFAULT_BASE_URL
 
     @traced("llm.complete")
     @timed("llm.complete")
     async def complete(self, request: CompletionRequest) -> CompletionResult:
         """POST one chat completion. Message content never reaches the logs."""
-        model = request.model or self._config.model
+        model = request.model or self._resolved.model
         if not model:
             logger.warning("llm completion refused provider=openai reason=not_configured")
             raise NotConfiguredError("llm model is not configured")
-        max_tokens = request.max_tokens or self._config.default_max_tokens
+        max_tokens = request.max_tokens or self._resolved.max_tokens
+        temperature = (
+            request.temperature if request.temperature is not None else self._resolved.temperature
+        )
         logger.debug(
             "llm completion requested provider=openai model=%s messages=%d",
             model,
@@ -137,13 +140,14 @@ class OpenAICompletionClient:
             "model": model,
             "messages": openai_messages(request.messages),
             "max_tokens": max_tokens,
+            "temperature": temperature,
         }
         try:
             response = await fetch(
                 self._client,
                 "POST",
                 f"{self._base_url}/chat/completions",
-                self._config.default_timeout_s,
+                self._resolved.timeout_s,
                 headers={"authorization": f"Bearer {self._api_key()}"},
                 json=body,
             )
@@ -164,7 +168,7 @@ class OpenAICompletionClient:
 
     def _api_key(self) -> str:
         """Provider key. Empty fails closed before any I/O."""
-        key = self._config.api_key.get_secret_value()
+        key = self._resolved.api_key.get_secret_value()
         if not key:
             raise NotConfiguredError("llm api key is not configured")
         return key

@@ -16,7 +16,7 @@ The router closes exactly this gap: frame in, ranked starting services out, hint
 - `src/inquest/intake/framing.py` — deterministic frame values (`frame_id`, kind, references) the router consumes; content-derived, tenant-scoped.
 - `src/inquest/intake/model.py` — `ProblemFrame`, `FrameReference`, closed kind vocabulary.
 - `src/inquest/evidence/model.py` — `EvidenceRequest` (`datasource_ids` hard scope), `EvidenceResult` (ranked rows, truncation flags, miss discipline), `EvidenceGatewayPort.retrieve`.
-- `src/inquest/foundation/llm/` — `LlmCompletionPort` plus factory-built drivers. Unused by the deterministic v1; consumed by the planner and reserved for the rerank follow-up through the same port shape.
+- `src/inquest/foundation/llm/` — `LlmCompletionPort` plus purpose-built drivers from `build_llm_client_for`. Consumed by the agent when wired; the deterministic path needs no model.
 - `src/inquest/reasoning/model.py` — `ProviderPort` (existing C02 provider stub) and turn/planner values the step-zero wiring builds against.
 - `docs/design/c08-intake-and-triage.md` — D1 one-problem-per-call; frames carry question identity, never service identity.
 
@@ -105,15 +105,17 @@ class RepoInventoryPort(Protocol):
 
 The planner's first action is `route`, and the hints flow into the step-zero evidence pull. No heuristic lives in the planner: a standalone agent is testable without a loop, a gateway, or a model; a planner-embedded first guess would be none of those. Rejected: planner-owned heuristic routing (burns turn budget on routing mistakes, unmeasurable in isolation) and a pre-reasoning C08 step (C08 frames questions deterministically and stays judgment-free; ranking is judgment, even when deterministic).
 
-### R2: Deterministic v1 over closed signals
+When an `LlmCompletionPort` is wired in, `route` renders the frame plus the snapshot into a prompt (`render_routing_prompt`), asks the model for up to three starting points, drops unknown datasource ids with a warning, and caps at three. Unparseable model output degrades to empty hints with a warning — the accepted cost of a wrong-or-silent judge is exactly today's blind search, never a failure. Typed provider failures propagate; an unwired LLM means the deterministic ranker decides. The `strategy` field on the answer records which engine produced the hints (`llm` vs `deterministic`), so the benchmark always knows what it is measuring.
 
-Score = sum of fired signals, ties broken by `repo_root` sort (stable, auditable). Closed signal set for v1:
+### R2: Deterministic v1 with corpus-derived signals
 
-1. **Reference hit** — a frame reference value (table name, `table:pk` head, investigation UUID excluded) matches an entry's owned nouns. Highest weight.
-2. **Name overlap** — normalized problem tokens intersect the entry's service-name tokens (`checkout` in problem × `checkout-service`). Bounded token lists, no stemming beyond casefolding.
-3. **Kind prior** — `lookup` kinds up-rank entries owning the referenced investigation's origin service when the frame carries one; otherwise no-op. Documented, small weight.
+Ranking is a pure function over the request plus the snapshot. Three signal families, all deterministic, all auditable from the reason string:
 
-Every hint carries the firing signal names in `reason` (`"ref:orders @ shop-checkout"`). No scores leave the agent — ranks and reasons only, so callers cannot over-fit to thresholds that v2 may reweight. Empty hints is a valid answer (no signal fired) and means exactly today's behavior downstream.
+1. **Reference hit** (weight 100) — a frame reference head matches an owned noun (`table:pk` grounds on the table; `investigation` UUIDs never match). Comparison is case-folded and stem-insensitive (`carts` grounds `cart`).
+2. **Name overlap** (weight 10) — query tokens intersect service-name *plus curated alias* tokens. Names split on case boundaries (`PaymentOrchestrationService` → payment + orchestration + service) as well as separators; tokens are stemmed; **corpus-stopwords are dropped** — any token present in more than half the inventory entries (e.g. `service` in a `*-service` estate) carries no signal. Remaining matches list the token (`name:checkout`).
+3. **Lookup boost** (weight 1) — `lookup` kinds up-rank entries that already fired a reference hit. Small, documented, never decisive alone.
+
+Ties break on `repo_root` sort. Every hint carries the firing signals (`"ref:orders + name:checkout"`); token lists in reasons are sorted and bounded. No scores leave the agent — only ranks and reasons — so callers cannot over-fit to weights a later version re-tunes. `aliases` is curated human knowledge on the entry (reviewed, operator-side), distinct from mined nouns: abbreviations and concatenated names (`consentorkstrtn` → consent) are undecidable from text alone, so they are asserted, never guessed. Empty hints is a valid answer and means today’s blind behavior downstream.
 
 ### R3: Hints are database-hint-like — performance only
 
@@ -135,9 +137,9 @@ The gateway fans out to all configured sources every pull — hints only change 
 
 v1 takes the repo inventory as a frozen input value (operator-provided snapshot of `RepoEntry` rows). The snapshot's content hash is logged at build/first-use and asserted in goldens, so a stale inventory is measured drift, not silent rot. No table, no migration, no RLS surface: inventory is configuration shaped like data, and it stays that way until something needs its history — at which point that need gets its own design note.
 
-### R6: LLM rerank is a second implementation, not a second port
+### R6: LLM judge is the primary path when wired; deterministic ranker is the floor
 
-If the benchmark reports top-k misses above the bar the run sets, a reranking implementation of `RepoGuidingAgentPort` (deterministic shortlist in, model-judged reorder out, reasons preserved plus model rationale) slots in behind the same contract, same goldens, same planner call. The Phase 0 `LlmCompletionPort` is its call path. No v1 code anticipates it beyond the port shape — which is the point of the port.
+The agent asks the model for up to three starting repos over the full snapshot (no shortlist — fifteen repos fit comfortably) and validates every id against the snapshot before returning. When no LLM is wired, when the inventory is empty, or when the model answer cannot be parsed, the deterministic ranker (R2) decides or the answer is empty — today's blind behavior, never an error. The deterministic core doubles as the benchmark's comparison baseline and as the no-LLM path, so it stays golden-tested regardless of which engine answers in production.
 
 ### R7: Planner wiring is a call, not a claim
 
@@ -158,9 +160,30 @@ Input and output schemas stay separate, never shared. `RoutingRequest` reference
 | `RepoGuidingAgentPort` | `route(request) -> RoutingResult` | New; deterministic v1, scripted fake for planner tests |
 | `RepoInventoryPort` | `list/add/remove` | New; file-backed v1, onboarding writes through the same seam later |
 | `EvidenceGatewayPort` | `retrieve(request) -> EvidenceResult` | Unchanged shape plus optional `scope_hints`; `datasource_ids` semantics untouched |
-| `LlmCompletionPort` | `complete(request) -> CompletionResult` | Phase 0 as-is; consumed by planner and reserved for rerank |
+| `LlmCompletionPort` | `complete(request) -> CompletionResult` | Phase 0 as-is; the agent calls it when wired, temperature 0.5 default |
 
-Builders land with services: `build_repo_guiding_agent(inventory)` returns the deterministic ranker; planner wiring is a call-site change (optional router on the loop and builder, hints into the step-zero pull), no new builder. No routes, no CLI, no new outbound clients.
+Builders land with services: `build_repo_guiding_agent(inventory, llm=None)` returns the deterministic ranker, or the LLM judge when a purpose-built client is passed in; planner wiring is a call-site change (optional router on the loop and builder, hints into the step-zero pull), no new builder. No routes, no CLI, no new outbound clients.
+
+### LLM configuration
+
+Dotted names are canonical; env vars replace `.` with `_` and uppercase (`inquest.llm.routing.model` reads `INQUEST_LLM_ROUTING_MODEL`). Mirrors the estate convention (`restclient.def.<client>.endpoint`): one flat variable per leaf, secrets via `SecretStr`, never logged.
+
+| Dotted name | Env var | Default |
+|---|---|---|
+| `inquest.llm.default-provider` | `INQUEST_LLM_DEFAULT_PROVIDER` | `openai` |
+| `inquest.llm.default-model` | `INQUEST_LLM_DEFAULT_MODEL` | `""` (fail-closed) |
+| `inquest.llm.default-timeout-s` | `INQUEST_LLM_DEFAULT_TIMEOUT_S` | `60.0` |
+| `inquest.llm.default-max-tokens` | `INQUEST_LLM_DEFAULT_MAX_TOKENS` | `1024` |
+| `inquest.llm.routing.provider` | `INQUEST_LLM_ROUTING_PROVIDER` | Falls back to default |
+| `inquest.llm.routing.model` | `INQUEST_LLM_ROUTING_MODEL` | Falls back to default |
+| `inquest.llm.routing.temperature` | `INQUEST_LLM_ROUTING_TEMPERATURE` | `0.5` |
+| `inquest.llm.routing.max-tokens` | `INQUEST_LLM_ROUTING_MAX_TOKENS` | Falls back to default |
+| `inquest.llm.<provider>.messaging.endpoint` | `INQUEST_LLM_<PROVIDER>_MESSAGING_ENDPOINT` | Provider default URL |
+| `inquest.llm.<provider>.messaging.api-key` | `INQUEST_LLM_<PROVIDER>_MESSAGING_API_KEY` | Required; fail-closed naming purpose and provider |
+| `inquest.llm.<provider>.messaging.api-version` | `INQUEST_LLM_<PROVIDER>_MESSAGING_API_VERSION` | Driver default (header or path per provider) |
+| `inquest.llm.<provider>.messaging.timeout-s` | `INQUEST_LLM_<PROVIDER>_MESSAGING_TIMEOUT_S` | Falls back to `default-timeout-s` |
+
+`build_llm_client_for(config, "routing")` resolves provider, model, connection, sampling, and timeout into one bound instance; unknown purposes and missing models or keys fail closed by name. Temperature 0.5 keeps judgments stable without pretending determinism — no seed pinning, since identical answers are not required, only identical contracts.
 
 ## Implementation Detail
 
@@ -170,6 +193,7 @@ Assembly order: routing values (`RepoEntry`, `ScopeHint`, `RoutingRequest`, `Rou
 graph TD
     F[C08 frame: kind + refs] --> R[RepoGuidingAgent.route]
     I[Static inventory snapshot] --> R
+    L[(LLM purpose client)] -.->|wired| R
     R --> H[Ranked ScopeHints + reasons]
     H --> P[Planner step zero: record hints]
     P --> G[C04 retrieve with scope_hints]

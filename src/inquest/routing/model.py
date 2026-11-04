@@ -6,7 +6,7 @@ imports intake, which would close a reasoning→routing→intake→reasoning cyc
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -34,6 +34,9 @@ class RepoEntry(BaseModel):
     )
     owns: tuple[str, ...] = Field(
         default=(), description="Owned nouns: tables, queues, API prefixes."
+    )
+    aliases: tuple[str, ...] = Field(
+        default=(), description="Curated alternate names; asserted, never mined."
     )
 
 
@@ -68,6 +71,9 @@ class RoutingResult(BaseModel):
 
     tenant_id: str = Field(min_length=1, description="Owning tenant, always enforced.")
     hints: tuple[ScopeHint, ...] = Field(default=(), description="Ranked, may be empty.")
+    strategy: Literal["llm", "deterministic"] = Field(
+        default="deterministic", description="Which engine produced the hints."
+    )
 
 
 @runtime_checkable

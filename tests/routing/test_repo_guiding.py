@@ -114,6 +114,53 @@ def test_no_signal_returns_empty_hints() -> None:
     assert rank_services(request, _inventory()).hints == ()
 
 
+def test_camel_split_matches_compound_service() -> None:
+    """CamelCase PaymentOrchestrationService splits into payment plus orchestration."""
+    inventory = (
+        RepoEntry(
+            repo_root="shop/pay",
+            service_names=("PaymentOrchestrationService",),
+            datasource_ids=("pay",),
+            owns=(),
+        ),
+    )
+    request = _request(references=(), query="payment orchestration circuit stays open")
+    result = rank_services(request, inventory)
+    assert [hint.datasource_id for hint in result.hints] == ["pay"]
+    assert result.hints[0].reason == "name:orchestration,payment"
+
+
+def test_plural_query_matches_singular_service() -> None:
+    """Plural carts stems to cart; pinned to the name path with no refs."""
+    request = _request(references=(), query="device selection carts")
+    result = rank_services(request, _inventory())
+    assert [hint.datasource_id for hint in result.hints] == ["cart"]
+    assert result.hints[0].reason == "name:carts"
+
+
+def test_corpus_stopword_alone_routes_blind() -> None:
+    """Corpus-wide service is a stopword; service alone fires no hint."""
+    request = _request(references=(), query="service status page")
+    assert rank_services(request, _inventory()).hints == ()
+
+
+def test_alias_match_routes_without_name_overlap() -> None:
+    """Curated alias consent fires with no service-name overlap possible."""
+    inventory = (
+        RepoEntry(
+            repo_root="shop/consent",
+            service_names=("privacy-vault",),
+            datasource_ids=("consent-store",),
+            owns=(),
+            aliases=("consent",),
+        ),
+    )
+    request = _request(references=(), query="consent record missing")
+    result = rank_services(request, inventory)
+    assert [hint.datasource_id for hint in result.hints] == ["consent-store"]
+    assert result.hints[0].reason == "name:consent"
+
+
 def test_replay_is_byte_equal() -> None:
     """Same frame plus same inventory replays identically."""
     first = rank_services(_request(), _inventory())
@@ -196,3 +243,92 @@ def test_static_inventory_round_trips_add_remove() -> None:
         raw = json.loads(path.read_text(encoding="utf-8"))
         assert raw["revision"] == "bench-1"
         assert raw["repos"] == []
+
+
+def _llm_agent(*entries: RepoEntry, text: str):
+    """RepoGuidingAgent wired to a scripted LLM answering canned JSON."""
+    from tests.doubles import ScriptedLlmCompletion
+
+    return build_repo_guiding_agent(
+        ScriptedRepoInventory(*entries), llm=ScriptedLlmCompletion(text)
+    )
+
+
+def test_prompt_renders_system_and_user() -> None:
+    """Prompt carries the rubric, the frame, and every inventory row verbatim."""
+    from inquest.routing.prompt import render_routing_prompt
+
+    system, user = render_routing_prompt(_request(), _inventory())
+    assert system.role.value == "system"
+    assert "JSON array" in system.content
+    assert user.role.value == "user"
+    assert "shop/checkout" in user.content
+    assert "checkout" in user.content
+    assert "orders:28000" in user.content
+    second = render_routing_prompt(_request(), _inventory())
+    assert (system, user) == second
+
+
+def test_agent_uses_llm_hints_verbatim() -> None:
+    """Wired LLM decides: valid ids keep model order, strategy reports llm."""
+
+    async def scenario() -> None:
+        agent = _llm_agent(
+            *_inventory(),
+            text='[{"datasource_id": "cart", "reason": "owns cart"},'
+            ' {"datasource_id": "checkout", "reason": "fallback"}]',
+        )
+        result = await agent.route(_request())
+        assert [(h.datasource_id, h.rank) for h in result.hints] == [
+            ("cart", 1),
+            ("checkout", 2),
+        ]
+        assert result.strategy == "llm"
+
+    asyncio.run(scenario())
+
+
+def test_agent_drops_unknown_ids_and_caps_at_three() -> None:
+    """Unknown datasource ids are skipped with a warning; hints cap at three."""
+
+    async def scenario() -> None:
+        agent = _llm_agent(
+            *_inventory(),
+            text="["
+            '{"datasource_id": "ghost", "reason": "hallucinated"},'
+            '{"datasource_id": "pricing", "reason": "owns price"},'
+            '{"datasource_id": "premiums", "reason": "owns premium"},'
+            '{"datasource_id": "cart", "reason": "owns cart"},'
+            '{"datasource_id": "checkout", "reason": "extra"}'
+            "]",
+        )
+        result = await agent.route(_request())
+        assert [h.datasource_id for h in result.hints] == ["pricing", "premiums", "cart"]
+        assert [h.rank for h in result.hints] == [1, 2, 3]
+        assert result.strategy == "llm"
+
+    asyncio.run(scenario())
+
+
+def test_agent_malformed_llm_falls_back_to_blind() -> None:
+    """Unparseable model output degrades to empty hints, never raises."""
+
+    async def scenario() -> None:
+        agent = _llm_agent(*_inventory(), text="not json at all")
+        result = await agent.route(_request())
+        assert result.hints == ()
+        assert result.strategy == "llm"
+
+    asyncio.run(scenario())
+
+
+def test_agent_without_llm_stays_deterministic() -> None:
+    """No LLM wired means the ranker decides and says so."""
+
+    async def scenario() -> None:
+        agent = build_repo_guiding_agent(ScriptedRepoInventory(*_inventory()))
+        result = await agent.route(_request())
+        assert result.hints[0].datasource_id == "checkout"
+        assert result.strategy == "deterministic"
+
+    asyncio.run(scenario())

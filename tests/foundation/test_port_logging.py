@@ -826,7 +826,11 @@ def test_llm_completion_logs_request_and_landmark(
 
     async def scenario() -> None:
         http = httpx.AsyncClient(transport=httpx.MockTransport(_handle))
-        config = LlmConfig(provider="openai", model="m", api_key="secret-key")
+        config = LlmConfig(
+            llm_default_provider="openai",
+            llm_default_model="m",
+            llm_openai_messaging_api_key="secret-key",
+        )
         client = build_llm_client(config, http)
         result = await client.complete(
             CompletionRequest(

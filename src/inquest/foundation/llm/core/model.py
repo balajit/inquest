@@ -33,7 +33,13 @@ class CompletionRequest(BaseModel):
         min_length=1, description="Ordered conversation, system first by convention."
     )
     max_tokens: int | None = Field(
-        default=None, gt=0, description="Completion ceiling; None takes the config default."
+        default=None, gt=1, description="Completion ceiling; None takes the instance default."
+    )
+    temperature: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=2.0,
+        description="Sampling temperature override; None takes the instance default.",
     )
     model: str | None = Field(
         default=None, description="Model override; None takes the config model."

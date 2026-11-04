@@ -60,16 +60,22 @@ def _utc_compact() -> str:
 
 
 def build_corpus(
-    estate_root: str | Path, repos: Sequence[RepoEntry]
+    estate_root: str | Path, inventory: Sequence[RepoEntry], *, include_facts: bool = False
 ) -> tuple[CheckoutCorpus, dict[str, int]]:
-    """Sweep each repo and merge into one corpus. Paths prefixed for provenance."""
+    """Sweep each repo and merge into one corpus. Paths prefixed for provenance.
+
+    facts_docs stay out by default: tree-sitter facts resolution segfaults on
+    estate-scale corpora (every estate repo crashes, single files resolve fine —
+    systemic, likely object lifetime across bridge threads). Re-enable when the
+    parser is hardened; TABLE-via-facts stays explicitly uncovered until then.
+    """
     root = Path(estate_root)
     documents: list[CodeSearchDocument] = []
     facts: list[object] = []
     ddl: list[object] = []
     skipped: list[str] = []
     per_repo: dict[str, int] = {}
-    for entry in repos:
+    for entry in inventory:
         checkout = read_checkout(root / entry.repo_root)
         count = 0
         for document in checkout.documents:
@@ -77,7 +83,7 @@ def build_corpus(
                 CodeSearchDocument(path=f"{entry.repo_root}/{document.path}", text=document.text)
             )
             count += 1
-        facts.extend(checkout.facts_docs)
+        facts.extend(checkout.facts_docs if include_facts else [])
         ddl.extend(checkout.ddl_docs)
         skipped.extend(f"{entry.repo_root}/{path}" for path in checkout.skipped)
         per_repo[entry.repo_root] = count
@@ -254,7 +260,11 @@ class BenchmarkHarness:
                 "evidence": evidence_ms,
                 "total": total_ms,
             },
-            "environment": {"corpus": "bench-estate", "revision": "bench-1"},
+            "environment": {
+                "corpus": "bench-estate",
+                "revision": "bench-1",
+                "facts_docs": "excluded",
+            },
         }
 
 
@@ -287,6 +297,7 @@ def run_benchmark(
     import asyncio
 
     async def _run() -> dict[str, object]:
+        run_started = time.time()
         run_id = uuid.uuid4().hex[:8]
         harness = BenchmarkHarness(estate_root, inventory)
         await harness.setup()
@@ -339,6 +350,7 @@ def run_benchmark(
                 "hint_hit_rate": (
                     len(hint_hits) / len(hint_applicable) if hint_applicable else None
                 ),
+                "total_ms": (time.time() - run_started) * 1000.0,
             }
             return {
                 "run_id": run_id,
