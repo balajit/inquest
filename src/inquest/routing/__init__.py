@@ -5,9 +5,11 @@ from inquest.routing.model import (
     RepoGuidingAgentPort,
     RepoInventoryError,
     RepoInventoryPort,
+    RoutingDecision,
     RoutingReference,
     RoutingRequest,
     RoutingResult,
+    RoutingStrategy,
     ScopeHint,
 )
 from inquest.routing.prompt import render_routing_prompt
@@ -24,9 +26,11 @@ __all__ = [
     "RepoGuidingAgentPort",
     "RepoInventoryError",
     "RepoInventoryPort",
+    "RoutingDecision",
     "RoutingReference",
     "RoutingRequest",
     "RoutingResult",
+    "RoutingStrategy",
     "ScopeHint",
     "build_repo_guiding_agent",
     "inventory_digest",

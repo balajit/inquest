@@ -50,6 +50,23 @@ class ScopeHint(BaseModel):
     reason: str = Field(min_length=1, description="Which signals fired, in one line.")
 
 
+RoutingStrategy = Literal["llm", "deterministic"]
+"""Which engine produced a routing answer. One table holds both; this tells them apart."""
+
+
+@runtime_checkable
+class RoutingDecisionStorePort(Protocol):
+    """Decision-store port. One row per engine keyed by tenant, investigation, turn, strategy."""
+
+    async def record(self, decision: RoutingDecision) -> RoutingDecision: ...
+    async def get(
+        self, tenant_id: str, investigation_id: str, turn_index: int, strategy: str
+    ) -> RoutingDecision | None: ...
+    async def list_for_investigation(
+        self, tenant_id: str, investigation_id: str
+    ) -> list[RoutingDecision]: ...
+
+
 class RoutingRequest(BaseModel):
     """One routing ask. Frame data by value; the loop resolves nothing inside."""
 
@@ -71,9 +88,29 @@ class RoutingResult(BaseModel):
 
     tenant_id: str = Field(min_length=1, description="Owning tenant, always enforced.")
     hints: tuple[ScopeHint, ...] = Field(default=(), description="Ranked, may be empty.")
-    strategy: Literal["llm", "deterministic"] = Field(
+    strategy: RoutingStrategy = Field(
         default="deterministic", description="Which engine produced the hints."
     )
+    model: str = Field(default="", description="Model id that answered; empty for deterministic.")
+    inventory_digest: str = Field(default="", description="Snapshot hash behind this answer.")
+
+
+class RoutingDecision(BaseModel):
+    """One persisted routing answer. Natural key adds strategy: a turn holds
+    one row per engine, so agentic and deterministic hints sit side by side."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tenant_id: str = Field(min_length=1, description="Owning tenant, always enforced.")
+    investigation_id: str = Field(min_length=1, description="Owning investigation.")
+    turn_index: int = Field(ge=0, description="Turn number in the run.")
+    frame_id: str = Field(min_length=1, description="C08 frame id, opaque to routing.")
+    strategy: RoutingStrategy = Field(description="Which engine produced the hints.")
+    model: str = Field(default="", description="Logical model; empty for deterministic.")
+    inventory_digest: str = Field(
+        default="", description="Snapshot hash; equal digests prove paired rows."
+    )
+    hints: tuple[ScopeHint, ...] = Field(default=(), description="Ranked, may be empty.")
 
 
 @runtime_checkable
@@ -111,8 +148,11 @@ __all__ = [
     "RepoGuidingAgentPort",
     "RepoInventoryError",
     "RepoInventoryPort",
+    "RoutingDecision",
+    "RoutingDecisionStorePort",
     "RoutingReference",
     "RoutingRequest",
     "RoutingResult",
+    "RoutingStrategy",
     "ScopeHint",
 ]

@@ -55,6 +55,8 @@ _LOGGERS = [
     "inquest.intake.accept",
     "inquest.intake.vocabulary",
     "inquest.routing.services",
+    "inquest.routing.persistence.repositories",
+    "inquest.routing.persistence.stores",
     "inquest.foundation.resiliency.core.breaker",
     "inquest.foundation.resiliency.core.retry",
     "inquest.foundation.llm.core.factory",
@@ -949,4 +951,117 @@ def test_intake_vocabulary_logs_request_and_landmark(
         and "tables=1" in line
         and "fp-1" in line
         for line in infos
+    )
+
+
+def test_routing_decision_logs_record_replay_and_unwritten(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Decision writes log one DEBUG; replay logs its hit; a failed write warns."""
+    import asyncio
+    import json
+
+    from inquest.evidence.model import EvidenceRow, EvidenceSource
+    from inquest.foundation.persistence import DatabaseName, EnginePool, InvestigationsBase
+    from inquest.foundation.resiliency import FailureKind, ResiliencyError
+    from inquest.profiles.model import SubjectRef, TenantProfile
+    from inquest.reasoning.compiler import ContextCompilerService
+    from inquest.reasoning.config import ReasoningConfig
+    from inquest.reasoning.loop import TurnLoopService
+    from inquest.reasoning.model import TurnRequest
+    from inquest.reasoning.persistence.stores import DbClaimStore, DbTurnStore
+    from inquest.routing.model import RoutingDecision, ScopeHint
+    from inquest.routing.persistence.stores import DbRoutingDecisionStore
+    from tests.doubles import (
+        PresetProfiles,
+        ScriptedEvidence,
+        ScriptedMemory,
+        ScriptedProvider,
+        ScriptedRepoGuidingAgent,
+    )
+
+    class _FailingDecisions:
+        async def record(self, decision: RoutingDecision) -> RoutingDecision:
+            raise ResiliencyError("store down", kind=FailureKind.UNAVAILABLE)
+
+    def _decision() -> RoutingDecision:
+        return RoutingDecision(
+            tenant_id="t",
+            investigation_id="i",
+            turn_index=0,
+            frame_id="f",
+            strategy="llm",
+            model="judge",
+            inventory_digest="digest-1",
+            hints=(ScopeHint(datasource_id="shop", rank=1, reason="judge reads trace"),),
+        )
+
+    async def scenario() -> None:
+        pool = EnginePool(
+            metadata_dsn="sqlite+aiosqlite:///:memory:",
+            investigations_dsn="sqlite+aiosqlite:///:memory:",
+        )
+        async with pool.engine(DatabaseName.INVESTIGATIONS).begin() as conn:
+            await conn.run_sync(InvestigationsBase.metadata.create_all)
+        try:
+            store = DbRoutingDecisionStore(pool)
+            await store.record(_decision())
+            await store.record(_decision())
+            service = TurnLoopService(
+                provider=ScriptedProvider(json.dumps({"action": "abstain"})),
+                compiler=ContextCompilerService(),
+                memory=ScriptedMemory(),
+                evidence=ScriptedEvidence(
+                    EvidenceRow(
+                        tenant_id="t",
+                        source=EvidenceSource.TABLE,
+                        datasource_id="shop",
+                        ref="orders",
+                        snippet="orders id",
+                    )
+                ),
+                profiles=PresetProfiles(
+                    TenantProfile(
+                        tenant_id="t",
+                        name="default",
+                        revision="r1",
+                        subjects=(SubjectRef(datasource_id="shop", system="catalog"),),
+                    )
+                ),
+                turns=DbTurnStore(pool),
+                claims=DbClaimStore(pool),
+                config=ReasoningConfig(),
+                router=ScriptedRepoGuidingAgent(
+                    ScopeHint(datasource_id="shop", rank=1, reason="judge reads trace"),
+                    strategy="llm",
+                ),
+                routing_decisions=_FailingDecisions(),  # type: ignore[arg-type]
+            )
+            result = await service.run_turn(
+                TurnRequest(
+                    tenant_id="t",
+                    investigation_id="i",
+                    frame_id="f",
+                    frame_version="v1",
+                    turn_index=0,
+                    query="orders",
+                )
+            )
+            assert result.action.value == "abstain"
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    warnings = _messages(_logs, _stdlib_logging.WARNING)
+    assert any(
+        "routing decision recorded" in line and "tenant_id=t" in line and "strategy=llm" in line
+        for line in debugs
+    )
+    assert any("routing decision replayed" in line and "turn_index=0" in line for line in debugs)
+    assert any(
+        "routing decision unwritten" in line
+        and "tenant_id=t" in line
+        and "investigation_id=i" in line
+        for line in warnings
     )

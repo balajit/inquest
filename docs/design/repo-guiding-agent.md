@@ -145,9 +145,13 @@ The agent asks the model for up to three starting repos over the full snapshot (
 
 Step zero calls `route`, records the returned hints on the turn, and passes them into evidence pulls as `scope_hints`. The planner never edits, reweights, or second-guesses hints — if hints are bad, the benchmark's hint-hit rate says so and R6 triggers. Planner judgment starts at step one, over evidence, not over routing.
 
+### R8: Routing decisions persist in their own table, one row per engine
+
+Each routed turn writes one `routing_decision` row per engine that ran, keyed `(tenant_id, investigation_id, turn_index, strategy)` (`RoutingDecisionStorePort`, `DbRoutingDecisionStore`, migration `0008`). Agentic mode writes the LLM row (engine of record) plus the deterministic control row over the same frame and inventory digest; deterministic mode writes one row; no router means no rows. Writes are best-effort — failure logs `routing decision unwritten` with traceback and the turn continues blind, because routing must never gate the investigation. A missing row means unwritten, and replaying the same engine key returns the recorded hints unchanged.
+
 ## Data Storage
 
-No migration. No new tables. The inventory snapshot is operator material (like the estate checkouts): versioned by content hash, referenced by value, never committed. The agent never holds it — it reads per call through `RepoInventoryPort`, today backed by a file store (`StaticRepoInventory` over the corpus file, read-modify-write under the blocking bridge); onboarding later adds and removes repos through the same port, which is why the write path exists now. Turn rows carry no hints in v1 — hints flow in-memory from the route call into the step-zero pull, and surface in the routing landmark log plus the benchmark's in-memory correlation. Persisting turn hints for audit is a follow-up, justified once measurement shows the routing worth auditing. The benchmark's hint-hit attribution derives from the retrieval ledger's per-service accounting, which Phase 3 establishes.
+The inventory snapshot stays operator material (like the estate checkouts): versioned by content hash, referenced by value, never committed. The agent never holds it — it reads per call through `RepoInventoryPort`, today backed by a file store (`StaticRepoInventory` over the corpus file, read-modify-write under the blocking bridge). Turn rows still carry no hints — routing decisions live in their own `routing_decision` table (`RoutingDecision` row: hints, model, inventory digest, strategy), one row per engine per turn, so the engine of record and the deterministic control sit side by side for later hint-hit attribution. The benchmark's hint-hit attribution derives from the retrieval ledger's per-service accounting, which Phase 3 establishes.
 
 ## Data Structures
 
@@ -211,7 +215,7 @@ graph TD
 
 ## Migrations
 
-None. No tables, no columns, no RLS predicates. If the inventory ever needs history, that design note justifies its own migration.
+`0008_routing_decision`: one table, one composite key. `routing_decision` keyed `(tenant_id, investigation_id, turn_index, strategy)` with the shared RLS predicate; `hints JSONB`, `model TEXT`, `inventory_digest TEXT`. If the inventory ever needs history, that design note justifies its own migration.
 
 ## Testing Philosophy
 
@@ -230,6 +234,10 @@ Same frame plus same inventory hash replays byte-equal rankings. Tenant-scoped i
 ### Contract and benchmark hookup
 
 `assert_repo_guiding_port_contract` with a scripted fake (canned ranking) and a record-replay fake (deterministic ranker over fixture inventories). The estate benchmark consumes the agent directly for hint-hit rate and consumes both gateway paths for the equality suites.
+
+### Decision persistence
+
+`tests/routing/test_routing_persistence.py` pins the store contract: both engines round-trip with hints intact, same-engine replay returns the recorded hints, listing is turn-major/engine-minor and tenant-scoped. The loop tests pin the wiring: an agentic turn writes the LLM row plus the deterministic control row with a shared digest, hints flow from the engine of record, and a failing store degrades to unwritten without halting the turn. Port logging asserts the `routing decision recorded` DEBUG and the `routing decision unwritten` warning.
 
 ## Documentation Plan
 

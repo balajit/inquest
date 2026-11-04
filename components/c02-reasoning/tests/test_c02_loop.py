@@ -30,7 +30,20 @@ from inquest.reasoning.model import (
     TurnRequest,
 )
 from inquest.reasoning.persistence.stores import DbClaimStore, DbTurnStore
-from tests.doubles import PresetProfiles, ScriptedEvidence, ScriptedMemory, ScriptedProvider
+from inquest.routing.model import (
+    RepoGuidingAgentPort,
+    RoutingDecision,
+    RoutingDecisionStorePort,
+    ScopeHint,
+)
+from inquest.routing.persistence.stores import DbRoutingDecisionStore
+from tests.doubles import (
+    PresetProfiles,
+    ScriptedEvidence,
+    ScriptedMemory,
+    ScriptedProvider,
+    ScriptedRepoGuidingAgent,
+)
 
 
 def _profile() -> TenantProfile:
@@ -81,6 +94,9 @@ def _service(
     rows: tuple[EvidenceRow, ...] | None = None,
     memory: ScriptedMemory | None = None,
     config: ReasoningConfig | None = None,
+    router: RepoGuidingAgentPort | None = None,
+    routing_control: RepoGuidingAgentPort | None = None,
+    routing_decisions: RoutingDecisionStorePort | None = None,
 ) -> tuple[TurnLoopService, DbTurnStore, DbClaimStore, ScriptedMemory]:
     mem = memory if memory is not None else ScriptedMemory()
     service = TurnLoopService(
@@ -92,6 +108,9 @@ def _service(
         turns=DbTurnStore(pool),
         claims=DbClaimStore(pool),
         config=config or ReasoningConfig(),
+        router=router,
+        routing_control=routing_control,
+        routing_decisions=routing_decisions,
     )
     return service, DbTurnStore(pool), DbClaimStore(pool), mem
 
@@ -539,3 +558,85 @@ def test_claim_proposal_validation() -> None:
     stripped = MemoryWriteProposal(region="planner", visited_refs=["y"])  # type: ignore[call-arg]
     assert not hasattr(stripped, "visited_refs")
     assert stripped.region == "planner"
+
+
+def test_route_hint_persists_engine_and_control_rows() -> None:
+    """Agentic turn writes one row per engine; hints come from the engine of record."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            record = ScriptedRepoGuidingAgent(
+                ScopeHint(datasource_id="shop", rank=1, reason="judge reads trace"),
+                strategy="llm",
+            )
+            control = ScriptedRepoGuidingAgent(
+                ScopeHint(datasource_id="pricing", rank=1, reason="ranker reads refs")
+            )
+            store = DbRoutingDecisionStore(pool)
+            service, _, _, _ = _service(
+                ScriptedProvider(_complete("abstain", done=False)),
+                pool,
+                router=record,
+                routing_control=control,
+                routing_decisions=store,
+            )
+            result = await service.run_turn(_request(investigation_id="i-route"))
+            assert result.action is AgentAction.ABSTAIN
+            assert len(record.calls) == 1 and len(control.calls) == 1
+            rows = await store.list_for_investigation("t", "i-route")
+            assert [(row.turn_index, row.strategy) for row in rows] == [
+                (0, "deterministic"),
+                (0, "llm"),
+            ]
+            by_strategy = {row.strategy: row for row in rows}
+            assert [hint.datasource_id for hint in by_strategy["llm"].hints] == ["shop"]
+            assert [hint.datasource_id for hint in by_strategy["deterministic"].hints] == [
+                "pricing"
+            ]
+            assert (
+                by_strategy["llm"].inventory_digest == by_strategy["deterministic"].inventory_digest
+            )
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_route_hint_continues_when_decision_store_fails() -> None:
+    """A failing decision store degrades to unwritten; the turn still completes."""
+
+    class _FailingDecisions:
+        async def record(self, decision: RoutingDecision) -> RoutingDecision:
+            raise ResiliencyError("store down", kind=FailureKind.UNAVAILABLE)
+
+        async def get(
+            self, tenant_id: str, investigation_id: str, turn_index: int, strategy: str
+        ) -> RoutingDecision | None:
+            return None
+
+        async def list_for_investigation(
+            self, tenant_id: str, investigation_id: str
+        ) -> list[RoutingDecision]:
+            return []
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            record = ScriptedRepoGuidingAgent(
+                ScopeHint(datasource_id="shop", rank=1, reason="judge reads trace"),
+                strategy="llm",
+            )
+            service, _, _, _ = _service(
+                ScriptedProvider(_complete("abstain", done=False)),
+                pool,
+                router=record,
+                routing_decisions=_FailingDecisions(),  # type: ignore[arg-type]
+            )
+            result = await service.run_turn(_request(investigation_id="i-blind"))
+            assert result.action is AgentAction.ABSTAIN
+            assert len(record.calls) == 1
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())

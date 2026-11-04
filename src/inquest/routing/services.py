@@ -123,7 +123,13 @@ class RepoGuidingAgent:
                 request.frame_id,
                 digest,
             )
-            return RoutingResult(tenant_id=request.tenant_id, hints=(), strategy="llm")
+            return RoutingResult(
+                tenant_id=request.tenant_id,
+                hints=(),
+                strategy="llm",
+                model=completion.model or "",
+                inventory_digest=digest,
+            )
         top = hints[0].datasource_id if hints else "-"
         logger.info(
             "routing completed tenant_id=%s frame_id=%s hints=%d top=%s digest=%s strategy=llm",
@@ -133,7 +139,13 @@ class RepoGuidingAgent:
             top,
             digest,
         )
-        return RoutingResult(tenant_id=request.tenant_id, hints=tuple(hints), strategy="llm")
+        return RoutingResult(
+            tenant_id=request.tenant_id,
+            hints=tuple(hints),
+            strategy="llm",
+            model=completion.model or "",
+            inventory_digest=digest,
+        )
 
     async def _route_deterministic(
         self, request: RoutingRequest, entries: tuple[RepoEntry, ...], digest: str, reason: str
@@ -152,7 +164,10 @@ class RepoGuidingAgent:
             reason,
         )
         return RoutingResult(
-            tenant_id=result.tenant_id, hints=result.hints, strategy="deterministic"
+            tenant_id=result.tenant_id,
+            hints=result.hints,
+            strategy="deterministic",
+            inventory_digest=digest,
         )
 
 

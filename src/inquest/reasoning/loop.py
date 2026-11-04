@@ -43,7 +43,14 @@ from inquest.reasoning.model import (
     WorkingHypothesis,
 )
 from inquest.reasoning.persistence.stores import DbClaimStore, DbTurnStore
-from inquest.routing.model import RepoGuidingAgentPort, RoutingRequest, ScopeHint
+from inquest.routing.model import (
+    RepoGuidingAgentPort,
+    RoutingDecision,
+    RoutingDecisionStorePort,
+    RoutingRequest,
+    RoutingResult,
+    ScopeHint,
+)
 
 logger = get_logger(__name__)
 
@@ -151,6 +158,8 @@ class TurnLoopService:
         claims: DbClaimStore,
         config: ReasoningConfig | None = None,
         router: RepoGuidingAgentPort | None = None,
+        routing_control: RepoGuidingAgentPort | None = None,
+        routing_decisions: RoutingDecisionStorePort | None = None,
     ) -> None:
         if not isinstance(evidence, EvidenceGatewayPort):
             raise TurnError("evidence must implement EvidenceGatewayPort")
@@ -163,6 +172,8 @@ class TurnLoopService:
         self._claims = claims
         self._config = config or ReasoningConfig()
         self._router = router
+        self._routing_control = routing_control
+        self._routing_decisions = routing_decisions
 
     @traced("reasoning.turn.run")
     @timed("reasoning.turn.run")
@@ -629,7 +640,8 @@ class TurnLoopService:
         return self._finish(request, AgentAction.DRAFT_CLAIM, False, note, draft)
 
     async def _route_hint(self, request: TurnRequest) -> tuple[ScopeHint, ...]:
-        """Step zero: rank starting services. Absent router means today's blind pull."""
+        """Step zero: rank starting services. Persists the engine of record plus
+        the deterministic control best-effort; an unwritten row never halts the turn."""
         if self._router is None:
             return ()
         routed = await self._router.route(
@@ -641,7 +653,46 @@ class TurnLoopService:
                 query=request.query,
             )
         )
+        await self._persist_decision(request, routed)
+        if self._routing_control is not None:
+            control = await self._routing_control.route(
+                RoutingRequest(
+                    tenant_id=request.tenant_id,
+                    frame_id=request.frame_id,
+                    kind=request.kind,
+                    references=request.references,
+                    query=request.query,
+                )
+            )
+            await self._persist_decision(request, control)
         return routed.hints
+
+    async def _persist_decision(self, request: TurnRequest, routed: RoutingResult) -> None:
+        """Best-effort decision write. Failure is logged with traceback; the turn
+        continues blind, and a missing row means unwritten — never silent."""
+        if self._routing_decisions is None:
+            return
+        try:
+            await self._routing_decisions.record(
+                RoutingDecision(
+                    tenant_id=request.tenant_id,
+                    investigation_id=request.investigation_id,
+                    turn_index=request.turn_index,
+                    frame_id=request.frame_id,
+                    strategy=routed.strategy,
+                    model=routed.model,
+                    inventory_digest=routed.inventory_digest,
+                    hints=routed.hints,
+                )
+            )
+        except Exception:
+            logger.warning(
+                "routing decision unwritten tenant_id=%s investigation_id=%s turn_index=%d",
+                request.tenant_id,
+                request.investigation_id,
+                request.turn_index,
+                exc_info=True,
+            )
 
     async def _load_memory(
         self, request: TurnRequest

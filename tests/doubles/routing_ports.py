@@ -19,14 +19,19 @@ from inquest.routing.model import (
 class ScriptedRepoGuidingAgent:
     """Guiding port fake keyed by frame. Records requests, replays canned hints."""
 
-    def __init__(self, *hints: ScopeHint) -> None:
+    def __init__(self, *hints: ScopeHint, strategy: str = "deterministic") -> None:
         self._hints = hints
+        self._strategy = strategy
         self.calls: list[RoutingRequest] = []
 
     async def route(self, request: RoutingRequest) -> RoutingResult:
         """Record one request. Same hints every call."""
         self.calls.append(request)
-        return RoutingResult(tenant_id=request.tenant_id, hints=self._hints)
+        return RoutingResult(
+            tenant_id=request.tenant_id,
+            hints=self._hints,
+            strategy=self._strategy,  # type: ignore[arg-type]
+        )
 
 
 def assert_repo_guiding_port_contract(make: Callable[[], RepoGuidingAgentPort]) -> None:
