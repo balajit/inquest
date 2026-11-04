@@ -15,7 +15,7 @@ from pydantic_settings import SettingsConfigDict
 
 from inquest.foundation.config import InquestBaseSettings
 
-LlmProvider = Literal["openai", "anthropic", "google", "muse"]
+LlmProvider = Literal["openai", "anthropic", "google", "muse", "azure"]
 """Closed provider vocabulary. New providers add a driver plus a block below."""
 
 
@@ -35,6 +35,22 @@ class LlmConfig(InquestBaseSettings):
     )
     llm_default_max_tokens: int = Field(
         default=1024, ge=1, description="Canonical: inquest.llm.default-max-tokens."
+    )
+    llm_default_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="Canonical: inquest.llm.default-api-key. Azure connection key.",
+    )
+    llm_default_end_point: str = Field(
+        default="",
+        description="Canonical: inquest.llm.default-end-point. Azure resource URL.",
+    )
+    llm_default_deployment: str = Field(
+        default="",
+        description="Canonical: inquest.llm.default-deployment. Azure deployment name.",
+    )
+    llm_default_api_version: str = Field(
+        default="2024-02-01",
+        description="Canonical: inquest.llm.default-api-version. Azure api-version query.",
     )
     llm_routing_provider: LlmProvider | None = Field(
         default=None, description="Canonical: inquest.llm.routing.provider. Falls back to default."
@@ -110,6 +126,9 @@ class ResolvedLlm(BaseModel):
     provider: str = Field(description="Driver name that answered.")
     model: str = Field(description="Model id to call.")
     endpoint: str = Field(description="Base URL; empty means the driver default.")
+    deployment: str = Field(
+        default="", description="Azure deployment name; empty for other providers."
+    )
     api_key: SecretStr = Field(description="Provider key for this instance.")
     api_version: str = Field(default="", description="Version token; empty means driver default.")
     timeout_s: float = Field(gt=0.0, description="Per-call deadline for this instance.")

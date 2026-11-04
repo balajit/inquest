@@ -11,6 +11,7 @@ from pydantic import SecretStr
 
 from inquest.foundation.llm.config import LlmConfig, ResolvedLlm
 from inquest.foundation.llm.core.anthropic import AnthropicCompletionClient
+from inquest.foundation.llm.core.azure import AzureCompletionClient
 from inquest.foundation.llm.core.factory import build_llm_client, build_llm_client_for
 from inquest.foundation.llm.core.google import GoogleCompletionClient
 from inquest.foundation.llm.core.model import ChatMessage, ChatRole, CompletionRequest
@@ -38,11 +39,20 @@ def _run(coro: object) -> object:
 
 def _config(provider: str = "openai", **overrides: object) -> LlmConfig:
     """Default config for one provider. Tests set keys, never real credentials."""
-    fields: dict[str, object] = {
-        "llm_default_provider": provider,
-        "llm_default_model": "test-model",
-        f"llm_{provider}_messaging_api_key": "test-key",
-    }
+    if provider == "azure":
+        fields: dict[str, object] = {
+            "llm_default_provider": provider,
+            "llm_default_model": "test-model",
+            "llm_default_api_key": "test-key",
+            "llm_default_end_point": "https://test-resource.openai.azure.com",
+            "llm_default_deployment": "test-deployment",
+        }
+    else:
+        fields = {
+            "llm_default_provider": provider,
+            "llm_default_model": "test-model",
+            f"llm_{provider}_messaging_api_key": "test-key",
+        }
     fields.update(overrides)
     return LlmConfig(**fields)  # type: ignore[arg-type]
 
@@ -66,7 +76,7 @@ def _ok(body: object) -> httpx.Response:
 
 def test_factory_builds_all_configured_providers() -> None:
     """Every named provider builds a port holder with no I/O."""
-    for provider in ("openai", "anthropic", "google", "muse"):
+    for provider in ("openai", "anthropic", "google", "muse", "azure"):
         assert isinstance(build_llm_client(_config(provider)), LlmCompletionPort)
 
 
@@ -339,3 +349,71 @@ def test_env_names_map_to_dotted_config(monkeypatch: pytest.MonkeyPatch) -> None
     assert config.llm_routing_temperature == 0.2
     client = build_llm_client_for(config, "routing")
     assert isinstance(client, GoogleCompletionClient)
+
+
+def test_azure_targets_deployment_url_with_api_key_header() -> None:
+    """Azure posts to the deployment path with api-version query and api-key header."""
+
+    async def scenario() -> None:
+        client, seen = _client(
+            lambda request: _ok(
+                {
+                    "choices": [
+                        {
+                            "message": {"content": "checkout timed out"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 3},
+                }
+            ),
+            provider="azure",
+        )
+        result = await client.complete(_request())
+        assert result.text == "checkout timed out"
+        assert result.provider == "azure"
+        assert result.model == "test-model"
+        request = seen[0]
+        assert request.url.path == "/openai/deployments/test-deployment/chat/completions"
+        assert request.url.params["api-version"] == "2024-02-01"
+        assert request.headers["api-key"] == "test-key"
+        assert "authorization" not in request.headers
+        body = json.loads(request.content.decode())
+        assert body["model"] == "test-deployment"
+        assert body["messages"] == [{"role": "user", "content": "why did checkout fail?"}]
+
+    _run(scenario())
+
+
+def test_azure_refuses_each_missing_connection_piece() -> None:
+    """Azure fails closed naming the missing endpoint, deployment, or key."""
+    with pytest.raises(NotConfiguredError, match="endpoint"):
+        build_llm_client(_config("azure", llm_default_end_point=""))
+    with pytest.raises(NotConfiguredError, match="deployment"):
+        build_llm_client(_config("azure", llm_default_deployment=""))
+    with pytest.raises(NotConfiguredError, match="api key"):
+        build_llm_client(_config("azure", llm_default_api_key=""))
+
+
+def test_azure_env_names_map_to_default_level_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The operator's Azure keys land on the default-level connection fields."""
+    monkeypatch.setenv("INQUEST_LLM_DEFAULT_PROVIDER", "azure")
+    monkeypatch.setenv("INQUEST_LLM_DEFAULT_MODEL", "env-model")
+    monkeypatch.setenv("INQUEST_LLM_DEFAULT_API_KEY", "env-key")
+    monkeypatch.setenv("INQUEST_LLM_DEFAULT_END_POINT", "https://env-resource.openai.azure.com")
+    monkeypatch.setenv("INQUEST_LLM_DEFAULT_DEPLOYMENT", "env-deployment")
+    config = LlmConfig()
+    assert config.llm_default_provider == "azure"
+    assert config.llm_default_end_point == "https://env-resource.openai.azure.com"
+    assert config.llm_default_deployment == "env-deployment"
+    assert config.llm_default_api_version == "2024-02-01"
+    client = build_llm_client(config)
+    assert isinstance(client, AzureCompletionClient)
+
+
+def test_azure_api_version_env_overrides_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pinned api-version wins over the driver default."""
+    monkeypatch.setenv("INQUEST_LLM_DEFAULT_API_VERSION", "2025-01-01-preview")
+    assert LlmConfig().llm_default_api_version == "2025-01-01-preview"

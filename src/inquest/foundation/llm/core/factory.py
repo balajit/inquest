@@ -6,6 +6,7 @@ import httpx
 
 from inquest.foundation.llm.config import LlmConfig, ResolvedLlm
 from inquest.foundation.llm.core.anthropic import AnthropicCompletionClient
+from inquest.foundation.llm.core.azure import AzureCompletionClient
 from inquest.foundation.llm.core.google import GoogleCompletionClient
 from inquest.foundation.llm.core.muse import MuseCompletionClient
 from inquest.foundation.llm.core.openai import OpenAICompletionClient
@@ -37,6 +38,8 @@ def _resolve(config: LlmConfig, purpose: str | None) -> ResolvedLlm:
         label = purpose
     if not model:
         raise NotConfiguredError(f"llm model is not configured for '{label}'")
+    if provider == "azure":
+        return _resolve_azure(config, provider, model, temperature, max_tokens, label)
     endpoint = getattr(config, f"llm_{provider}_messaging_endpoint", "")
     api_key = getattr(config, f"llm_{provider}_messaging_api_key", None)
     api_version = getattr(config, f"llm_{provider}_messaging_api_version", "")
@@ -50,6 +53,39 @@ def _resolve(config: LlmConfig, purpose: str | None) -> ResolvedLlm:
         api_key=api_key,
         api_version=api_version or "",
         timeout_s=timeout or config.llm_default_timeout_s,
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )
+
+
+def _resolve_azure(
+    config: LlmConfig,
+    provider: str,
+    model: str,
+    temperature: float,
+    max_tokens: int,
+    label: str,
+) -> ResolvedLlm:
+    """Bind the Azure connection. Endpoint, key, and deployment live at the
+    default level (one Azure resource per topology); sampling still varies
+    per purpose. Each missing piece fails closed by name."""
+    api_key = config.llm_default_api_key
+    if not api_key.get_secret_value():
+        raise NotConfiguredError(f"llm api key is not configured for '{label}'")
+    endpoint = config.llm_default_end_point.rstrip("/")
+    if not endpoint:
+        raise NotConfiguredError(f"llm azure endpoint is not configured for '{label}'")
+    deployment = config.llm_default_deployment
+    if not deployment:
+        raise NotConfiguredError(f"llm azure deployment is not configured for '{label}'")
+    return ResolvedLlm(
+        provider=provider,
+        model=model,
+        endpoint=endpoint,
+        deployment=deployment,
+        api_key=api_key,
+        api_version=config.llm_default_api_version,
+        timeout_s=config.llm_default_timeout_s,
         temperature=temperature,
         max_tokens=max_tokens,
     )
@@ -92,6 +128,8 @@ def _build(resolved: ResolvedLlm, client: httpx.AsyncClient | None) -> LlmComple
         return AnthropicCompletionClient(resolved, client)
     if resolved.provider == "google":
         return GoogleCompletionClient(resolved, client)
+    if resolved.provider == "azure":
+        return AzureCompletionClient(resolved, client)
     return MuseCompletionClient(resolved, client)
 
 

@@ -174,6 +174,10 @@ Dotted names are canonical; env vars replace `.` with `_` and uppercase (`inques
 | `inquest.llm.default-model` | `INQUEST_LLM_DEFAULT_MODEL` | `""` (fail-closed) |
 | `inquest.llm.default-timeout-s` | `INQUEST_LLM_DEFAULT_TIMEOUT_S` | `60.0` |
 | `inquest.llm.default-max-tokens` | `INQUEST_LLM_DEFAULT_MAX_TOKENS` | `1024` |
+| `inquest.llm.default-api-key` | `INQUEST_LLM_DEFAULT_API_KEY` | Required for Azure; fail-closed naming purpose and provider |
+| `inquest.llm.default-end-point` | `INQUEST_LLM_DEFAULT_END_POINT` | Required for Azure (note the `END_POINT` spelling); trailing `/` stripped |
+| `inquest.llm.default-deployment` | `INQUEST_LLM_DEFAULT_DEPLOYMENT` | Required for Azure; rides the URL path and the `model` body field |
+| `inquest.llm.default-api-version` | `INQUEST_LLM_DEFAULT_API_VERSION` | `2024-02-01`; pinned per resource |
 | `inquest.llm.routing.provider` | `INQUEST_LLM_ROUTING_PROVIDER` | Falls back to default |
 | `inquest.llm.routing.model` | `INQUEST_LLM_ROUTING_MODEL` | Falls back to default |
 | `inquest.llm.routing.temperature` | `INQUEST_LLM_ROUTING_TEMPERATURE` | `0.5` |
@@ -183,7 +187,7 @@ Dotted names are canonical; env vars replace `.` with `_` and uppercase (`inques
 | `inquest.llm.<provider>.messaging.api-version` | `INQUEST_LLM_<PROVIDER>_MESSAGING_API_VERSION` | Driver default (header or path per provider) |
 | `inquest.llm.<provider>.messaging.timeout-s` | `INQUEST_LLM_<PROVIDER>_MESSAGING_TIMEOUT_S` | Falls back to `default-timeout-s` |
 
-`build_llm_client_for(config, "routing")` resolves provider, model, connection, sampling, and timeout into one bound instance; unknown purposes and missing models or keys fail closed by name. Temperature 0.5 keeps judgments stable without pretending determinism — no seed pinning, since identical answers are not required, only identical contracts.
+`build_llm_client_for(config, "routing")` resolves provider, model, connection, sampling, and timeout into one bound instance; unknown purposes and missing models or keys fail closed by name. The `azure` provider posts the OpenAI chat shape to `{endpoint}/openai/deployments/{deployment}/chat/completions?api-version=...` with the `api-key` header — same envelope as the reference SDK client, raw `httpx` underneath. Its connection (key, end-point, deployment, api-version) lives at the default level, one Azure resource per topology; sampling still varies per purpose. Temperature 0.5 keeps judgments stable without pretending determinism — no seed pinning, since identical answers are not required, only identical contracts.
 
 ## Implementation Detail
 
