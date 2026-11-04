@@ -101,6 +101,49 @@ def test_out_of_corpus_questions_skip() -> None:
         assert out["skipped"] == [{"id": "Q9", "reason": "out-of-corpus"}]
 
 
+def test_llm_router_wires_through_harness() -> None:
+    """Scripted judge answers through the full harness; traces record the engine."""
+    import tempfile
+
+    from tests.doubles import ScriptedLlmCompletion
+
+    with tempfile.TemporaryDirectory() as tmp:
+        estate = Path(tmp) / "estate"
+        _estate(estate)
+        inventory = example_inventory()
+        corpus, _ = build_corpus(estate, inventory)
+        llm = ScriptedLlmCompletion('[{"datasource_id": "shop", "reason": "owns orders"}]')
+        out: dict[str, object] = run_benchmark(
+            example_questions(), inventory, estate, corpus, runs=1, router_llm=llm
+        )
+        assert len(llm.calls) == 3
+        traces = out["traces"]
+        assert isinstance(traces, list) and len(traces) == 3
+        for trace in traces:
+            assert isinstance(trace, dict)
+            routing = trace["routing"]
+            assert isinstance(routing, dict)
+            assert routing["strategy"] == "llm"
+            assert routing["hints"] == [
+                {"datasource_id": "shop", "rank": 1, "reason": "owns orders"}
+            ]
+            assert routing["inventory_digest"] != ""
+            control = routing["control"]
+            assert isinstance(control, dict)
+            assert control["strategy"] == "deterministic"
+            assert control["inventory_digest"] == routing["inventory_digest"]
+            environment = trace["environment"]
+            assert isinstance(environment, dict)
+            assert environment["router"] == "llm"
+        verdicts = out["verdicts"]
+        assert isinstance(verdicts, list)
+        first = next(v for v in verdicts if isinstance(v, dict) and v.get("question_id") == "E01")
+        assert isinstance(first, dict)
+        checks = first["checks"]
+        assert isinstance(checks, dict)
+        assert checks["top_k_hit"] is True
+
+
 def test_goldens_load() -> None:
     """Committed example goldens parse and select correctly."""
     root = Path(__file__).parent / "goldens" / "example.json"

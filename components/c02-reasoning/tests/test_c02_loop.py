@@ -582,6 +582,8 @@ def test_route_hint_persists_engine_and_control_rows() -> None:
             )
             result = await service.run_turn(_request(investigation_id="i-route"))
             assert result.action is AgentAction.ABSTAIN
+            assert result.routing_strategy == "llm"
+            assert [hint.datasource_id for hint in result.scope_hints] == ["shop"]
             assert len(record.calls) == 1 and len(control.calls) == 1
             rows = await store.list_for_investigation("t", "i-route")
             assert [(row.turn_index, row.strategy) for row in rows] == [

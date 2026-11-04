@@ -20,6 +20,7 @@ from inquest.evidence.fanout import (
 )
 from inquest.evidence.inventory import StaticRepoInventory
 from inquest.evidence.model import EvidenceRequest
+from inquest.foundation.llm.interface import LlmCompletionPort
 from inquest.foundation.logging import get_logger
 from inquest.foundation.persistence import DatabaseName, EnginePool, InvestigationsBase
 from inquest.intake.framing import extract_references
@@ -32,7 +33,7 @@ from inquest.reasoning.persistence.models import (
 )
 from inquest.reasoning.persistence.stores import DbClaimStore, DbMemoryStore, DbTurnStore
 from inquest.reasoning.services import build_turn_loop_services
-from inquest.routing.model import RepoEntry, RoutingReference, RoutingRequest, ScopeHint
+from inquest.routing.model import RepoEntry, RoutingReference, RoutingRequest
 from inquest.routing.services import build_repo_guiding_agent
 from inquest.runtime.checkout import CheckoutCorpus, read_checkout
 from inquest.runtime.logs import InMemoryLogSearchService
@@ -106,16 +107,23 @@ def _references(query: str) -> tuple[RoutingReference, ...]:
 class BenchmarkHarness:
     """One wired stack per run. Scratch DBs, scripted provider, real corpus."""
 
-    def __init__(self, estate_root: str | Path, inventory: Sequence[RepoEntry]) -> None:
+    def __init__(
+        self,
+        estate_root: str | Path,
+        inventory: Sequence[RepoEntry],
+        *,
+        router_llm: LlmCompletionPort | None = None,
+    ) -> None:
         self._estate_root = Path(estate_root)
         self._inventory = StaticRepoInventory(":memory:")
         self._inventory_entries = tuple(inventory)
+        self._router_llm = router_llm
         self._pool = EnginePool(
             metadata_dsn="sqlite+aiosqlite:///:memory:",
             investigations_dsn="sqlite+aiosqlite:///:memory:",
         )
         self._ledger = InMemoryLedger()
-        self._agent = build_repo_guiding_agent(_ScriptedInventory(list(inventory)))
+        self._control = build_repo_guiding_agent(_ScriptedInventory(list(inventory)))
 
     async def setup(self) -> None:
         """Create scratch tables. Idempotent per harness."""
@@ -159,7 +167,9 @@ class BenchmarkHarness:
             profiles=profiles,
             turns=DbTurnStore(self._pool),
             claims=DbClaimStore(self._pool),
-            router=build_repo_guiding_agent(_ScriptedInventory(list(self._inventory_entries))),
+            router=build_repo_guiding_agent(
+                _ScriptedInventory(list(self._inventory_entries)), llm=self._router_llm
+            ),
         )
 
     async def _row_counts(self) -> dict[str, int]:
@@ -188,9 +198,7 @@ class BenchmarkHarness:
             references=references,
             query=question.query,
         )
-        routed = await self._agent.route(route_request)
-        hints = [hint.model_dump(mode="json") for hint in routed.hints]
-        routed_ms = (time.perf_counter() - started) * 1000.0
+        control = await self._control.route(route_request)
 
         gateway = self._gateway(corpus)
         loop = self._loop(gateway)
@@ -214,7 +222,7 @@ class BenchmarkHarness:
             EvidenceRequest(
                 tenant_id=_TENANT,
                 query=question.query,
-                scope_hints=tuple(ScopeHint.model_validate(hint) for hint in hints),
+                scope_hints=result.scope_hints,
             )
         )
         evidence_ms = (time.perf_counter() - evidence_started) * 1000.0
@@ -225,8 +233,14 @@ class BenchmarkHarness:
             "run_id": run_id,
             "question": question.model_dump(mode="json"),
             "routing": {
-                "hints": hints,
-                "inventory_digest": "see-agent-log",
+                "hints": [hint.model_dump(mode="json") for hint in result.scope_hints],
+                "strategy": result.routing_strategy,
+                "inventory_digest": control.inventory_digest,
+                "control": {
+                    "hints": [hint.model_dump(mode="json") for hint in control.hints],
+                    "strategy": control.strategy,
+                    "inventory_digest": control.inventory_digest,
+                },
             },
             "evidence": {
                 "entries": [
@@ -255,7 +269,6 @@ class BenchmarkHarness:
                 for entry in ledger_slice
             ],
             "timings_ms": {
-                "route": routed_ms,
                 "turn": turn_ms,
                 "evidence": evidence_ms,
                 "total": total_ms,
@@ -264,6 +277,7 @@ class BenchmarkHarness:
                 "corpus": "bench-estate",
                 "revision": "bench-1",
                 "facts_docs": "excluded",
+                "router": "llm" if self._router_llm is not None else "deterministic",
             },
         }
 
@@ -292,6 +306,7 @@ def run_benchmark(
     estate_root: str | Path,
     corpus: CheckoutCorpus,
     runs: int = 2,
+    router_llm: LlmCompletionPort | None = None,
 ) -> dict[str, object]:
     """Run every question twice; determinism gate plus verdicts. Async entry below."""
     import asyncio
@@ -299,7 +314,7 @@ def run_benchmark(
     async def _run() -> dict[str, object]:
         run_started = time.time()
         run_id = uuid.uuid4().hex[:8]
-        harness = BenchmarkHarness(estate_root, inventory)
+        harness = BenchmarkHarness(estate_root, inventory, router_llm=router_llm)
         await harness.setup()
         try:
             traces: list[dict[str, object]] = []

@@ -1060,6 +1060,14 @@ def test_routing_decision_logs_record_replay_and_unwritten(
     )
     assert any("routing decision replayed" in line and "turn_index=0" in line for line in debugs)
     assert any(
+        "routing requested" in line and "frame_id=f" in line and "orders" not in line
+        for line in debugs
+    )
+    assert any(
+        "routing answered" in line and "strategy=llm" in line and "datasources=shop" in line
+        for line in debugs
+    )
+    assert any(
         "routing decision unwritten" in line
         and "tenant_id=t" in line
         and "investigation_id=i" in line

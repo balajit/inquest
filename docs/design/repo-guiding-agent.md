@@ -143,7 +143,7 @@ The agent asks the model for up to three starting repos over the full snapshot (
 
 ### R7: Planner wiring is a call, not a claim
 
-Step zero calls `route`, records the returned hints on the turn, and passes them into evidence pulls as `scope_hints`. The planner never edits, reweights, or second-guesses hints — if hints are bad, the benchmark's hint-hit rate says so and R6 triggers. Planner judgment starts at step one, over evidence, not over routing.
+Step zero calls `route`, records the returned hints on the turn, and passes them into evidence pulls as `scope_hints`. The planner never edits, reweights, or second-guesses hints — if hints are bad, the benchmark's hint-hit rate says so and R6 triggers. The turn's `TurnResult` carries the consumed guidance (`scope_hints` plus `routing_strategy`, empty when unrouted) so callers read it from the return value, not the table; the routing request and the routing answer are both DEBUG-logged at the call site (request by frame/kind/counts, never raw query text), and the terminal turn landmark carries `strategy` plus hint count. Planner judgment starts at step one, over evidence, not over routing.
 
 ### R8: Routing decisions persist in their own table, one row per engine
 
