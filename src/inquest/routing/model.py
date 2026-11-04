@@ -1,0 +1,112 @@
+"""Routing values. Frozen; requests and results never shared across ports.
+
+Plain strings throughout: routing consumes frame data by value and never
+imports intake, which would close a reasoning→routing→intake→reasoning cycle.
+"""
+
+from __future__ import annotations
+
+from typing import Protocol, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class RoutingReference(BaseModel):
+    """One frame reference as plain data. Kinds are tokens, never an enum import."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: str = Field(min_length=1, description="Reference kind token.")
+    value: str = Field(min_length=1, description="UUID, grounded name, or extracted term.")
+
+
+class RepoEntry(BaseModel):
+    """One inventory row. Frozen, operator-supplied, hash-versioned."""
+
+    model_config = ConfigDict(frozen=True)
+
+    repo_root: str = Field(min_length=1, description="Checkout anchor.")
+    service_names: tuple[str, ...] = Field(
+        min_length=1, description="Services hosted here; usually one."
+    )
+    datasource_ids: tuple[str, ...] = Field(
+        min_length=1, description="Gateway scope keys for those services."
+    )
+    owns: tuple[str, ...] = Field(
+        default=(), description="Owned nouns: tables, queues, API prefixes."
+    )
+
+
+class ScopeHint(BaseModel):
+    """One ranked candidate. Gateway consumes datasource_id plus rank order."""
+
+    model_config = ConfigDict(frozen=True)
+
+    datasource_id: str = Field(min_length=1, description="Gateway scope key.")
+    rank: int = Field(ge=1, description="1-based position in this answer.")
+    reason: str = Field(min_length=1, description="Which signals fired, in one line.")
+
+
+class RoutingRequest(BaseModel):
+    """One routing ask. Frame data by value; the loop resolves nothing inside."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tenant_id: str = Field(min_length=1, description="Owning tenant, always enforced.")
+    frame_id: str = Field(min_length=1, description="C08 frame id, opaque to routing.")
+    kind: str = Field(default="", description="Investigation kind token; empty unknown.")
+    references: tuple[RoutingReference, ...] = Field(
+        default=(), description="Frame references as plain data."
+    )
+    query: str = Field(default="", description="Turn focus text for name overlap.")
+
+
+class RoutingResult(BaseModel):
+    """One routing answer. Ordered hints; empty means route blind."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tenant_id: str = Field(min_length=1, description="Owning tenant, always enforced.")
+    hints: tuple[ScopeHint, ...] = Field(default=(), description="Ranked, may be empty.")
+
+
+@runtime_checkable
+class RepoGuidingAgentPort(Protocol):
+    """Rank starting services. Deterministic: same frame plus inventory, same ranking."""
+
+    async def route(self, request: RoutingRequest) -> RoutingResult:
+        """Return ranked candidates with reasons. Empty hints means route blind."""
+        ...
+
+
+class RepoInventoryError(ValueError):
+    """Inventory store failure. Unknown roots and unreadable stores fail here."""
+
+
+@runtime_checkable
+class RepoInventoryPort(Protocol):
+    """Serve the repo inventory. Reads power routing; writes power onboarding."""
+
+    async def list_repos(self, tenant_id: str) -> tuple[RepoEntry, ...]:
+        """Return the snapshot in stored order. Empty store routes blind."""
+        ...
+
+    async def add_or_update(self, entry: RepoEntry) -> None:
+        """Upsert one entry keyed by repo_root. Onboarding writes through here."""
+        ...
+
+    async def remove(self, repo_root: str) -> None:
+        """Delete one entry by repo_root. Unknown roots raise RepoInventoryError."""
+        ...
+
+
+__all__ = [
+    "RepoEntry",
+    "RepoGuidingAgentPort",
+    "RepoInventoryError",
+    "RepoInventoryPort",
+    "RoutingReference",
+    "RoutingRequest",
+    "RoutingResult",
+    "ScopeHint",
+]

@@ -1,0 +1,75 @@
+"""C06 investigations tables. Catalog snapshots plus the diagnostic query bank."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import JSON, BigInteger, DateTime, Index, String, Text, UniqueConstraint, func
+from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.types import Uuid
+
+from inquest.foundation.persistence.core.base import InvestigationsBase
+
+
+class DatasourceCatalogRow(InvestigationsBase):
+    """Stored datasource catalog. One current row per (tenant_id, datasource_id)."""
+
+    __tablename__ = "datasource_catalog_snapshot"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "datasource_id", name="uq_catalog_tenant_source"),
+        Index("ix_catalog_tenant_source", "tenant_id", "datasource_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    datasource_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    dialect: Mapped[str] = mapped_column(String(16), nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    snapshot: Mapped[list[dict[str, object]]] = mapped_column(JSON, nullable=False, default=list)
+    reflected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class DiagnosticQueryRow(InvestigationsBase):
+    """Banked diagnostic template. Templates only; literal values never persist."""
+
+    __tablename__ = "diagnostic_query_bank"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "query_id", name="uq_query_bank_tenant_query"),
+        Index("ix_query_bank_tenant_count", "tenant_id", "execution_count"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    query_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    template: Mapped[str] = mapped_column(Text, nullable=False)
+    tables: Mapped[list[dict[str, object]]] = mapped_column(JSON, nullable=False, default=list)
+    dialect: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str] = mapped_column(String(16), nullable=False)
+    execution_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    catalog_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+    last_executed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+__all__ = ["DatasourceCatalogRow", "DiagnosticQueryRow"]

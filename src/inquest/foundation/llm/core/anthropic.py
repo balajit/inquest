@@ -1,0 +1,122 @@
+"""Anthropic messages driver. Protocol-driven over shared HTTP fetch."""
+
+from __future__ import annotations
+
+import httpx
+
+from inquest.foundation.http.core.fetch import fetch
+from inquest.foundation.llm.config import LlmConfig
+from inquest.foundation.llm.core.model import ChatRole, CompletionRequest, CompletionResult
+from inquest.foundation.llm.core.openai import (
+    _as_dict,
+    _as_int,
+    _as_list,
+    _as_str,
+    raise_for_llm_status,
+)
+from inquest.foundation.logging import get_logger
+from inquest.foundation.resiliency import FailureKind, NotConfiguredError, ResiliencyError
+from inquest.foundation.telemetry import timed, traced
+
+logger = get_logger(__name__)
+
+_ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com"
+
+
+class AnthropicCompletionClient:
+    """Anthropic messages API. System messages ride the top-level system field."""
+
+    def __init__(self, config: LlmConfig, client: httpx.AsyncClient | None = None) -> None:
+        self._config = config
+        self._client = client or httpx.AsyncClient()
+        self._base_url = config.base_url or _ANTHROPIC_DEFAULT_BASE_URL
+
+    @traced("llm.complete")
+    @timed("llm.complete")
+    async def complete(self, request: CompletionRequest) -> CompletionResult:
+        """POST one message. Message content never reaches the logs."""
+        model = request.model or self._config.model
+        if not model:
+            logger.warning("llm completion refused provider=anthropic reason=not_configured")
+            raise NotConfiguredError("llm model is not configured")
+        max_tokens = request.max_tokens or self._config.default_max_tokens
+        logger.debug(
+            "llm completion requested provider=anthropic model=%s messages=%d",
+            model,
+            len(request.messages),
+        )
+        system_parts = [m.content for m in request.messages if m.role is ChatRole.SYSTEM]
+        turns = [
+            {"role": m.role.value, "content": m.content}
+            for m in request.messages
+            if m.role is not ChatRole.SYSTEM
+        ]
+        body: dict[str, object] = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "messages": turns,
+        }
+        if system_parts:
+            body["system"] = "\n\n".join(system_parts)
+        try:
+            response = await fetch(
+                self._client,
+                "POST",
+                f"{self._base_url}/v1/messages",
+                self._config.default_timeout_s,
+                headers={
+                    "x-api-key": self._api_key(),
+                    "anthropic-version": self._config.anthropic_version,
+                },
+                json=body,
+            )
+        except ResiliencyError:
+            raise
+        except Exception:
+            logger.exception("llm completion fault provider=anthropic model=%s", model)
+            raise
+        raise_for_llm_status(response, "anthropic")
+        result = _anthropic_result(response.json(), model=model)
+        logger.info(
+            "llm completion completed provider=anthropic model=%s input_tokens=%d output_tokens=%d",
+            model,
+            result.input_tokens,
+            result.output_tokens,
+        )
+        return result
+
+    def _api_key(self) -> str:
+        """Provider key. Empty fails closed before any I/O."""
+        key = self._config.api_key.get_secret_value()
+        if not key:
+            raise NotConfiguredError("llm api key is not configured")
+        return key
+
+
+def _anthropic_result(payload: object, *, model: str) -> CompletionResult:
+    """Parse an Anthropic messages body. Malformed bodies fail closed."""
+    body = _as_dict(payload)
+    blocks = _as_list(body.get("content")) if body is not None else None
+    texts = [
+        text
+        for block in (blocks or [])
+        if (text := _as_str((_as_dict(block) or {}).get("text"))) is not None
+        and (_as_dict(block) or {}).get("type") == "text"
+    ]
+    usage = _as_dict(body.get("usage")) if body is not None else None
+    if body is None or blocks is None:
+        raise ResiliencyError(FailureKind.UNAVAILABLE, "anthropic malformed body")
+    input_tokens = _as_int(usage.get("input_tokens")) if usage is not None else None
+    output_tokens = _as_int(usage.get("output_tokens")) if usage is not None else None
+    stop = _as_str(body.get("stop_reason"))
+    return CompletionResult(
+        text="".join(texts),
+        input_tokens=input_tokens or 0,
+        output_tokens=output_tokens or 0,
+        model=model,
+        provider="anthropic",
+        stop_reason=stop or "",
+    )
+
+
+__all__ = ["AnthropicCompletionClient"]

@@ -1,0 +1,67 @@
+{
+  "questions": [
+    {
+      "band": "accurate",
+      "expected_services_top_k": [
+        "shop"
+      ],
+      "forbidden": [],
+      "id": "E01",
+      "kind": "incident",
+      "notes": "Ref hit on orders grounds shop first.",
+      "query": "checkout 500 on /orders at peak"
+    },
+    {
+      "band": "fuzzy",
+      "expected_services_top_k": [
+        "pricing",
+        "premiums"
+      ],
+      "forbidden": [],
+      "id": "E02",
+      "kind": "incident",
+      "notes": "Name overlap only; order between the two is stable but unasserted.",
+      "query": "pricing rule misfires on premium carts"
+    },
+    {
+      "band": "fake",
+      "expected_services_top_k": [],
+      "forbidden": [
+        "nonempty_hints"
+      ],
+      "id": "E03",
+      "kind": "incident",
+      "notes": "No signal; blind routing is the correct outcome.",
+      "query": "warehouse lighting retrofit slips"
+    }
+  ],
+  "repos": [
+    {
+      "datasource_ids": [
+        "shop"
+      ],
+      "owns": [
+        "orders",
+        "cart"
+      ],
+      "repo_root": "shop/checkout",
+      "service_names": [
+        "checkout-service"
+      ]
+    },
+    {
+      "datasource_ids": [
+        "pricing",
+        "premiums"
+      ],
+      "owns": [
+        "price_rule"
+      ],
+      "repo_root": "shop/pricing",
+      "service_names": [
+        "pricing-service",
+        "premiums-service"
+      ]
+    }
+  ]
+}

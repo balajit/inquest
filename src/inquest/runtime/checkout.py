@@ -1,0 +1,116 @@
+"""Checkout reading. Bounded corpus assembly from an operator-pinned root.
+
+Reads code and DDL files into the per-port document shapes C05 consumes.
+Skips oversized, unreadable, and non-matching files with a TRACE summary —
+never per-file log lines. Binary detection is cheap: NUL byte in the head.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from inquest.code_intel.facts import CodeFactsDocument
+from inquest.code_intel.search import CodeSearchDocument
+from inquest.code_intel.tables import CodeDdlDocument
+from inquest.foundation.logging import bounded, get_logger
+from inquest.foundation.telemetry import timed, traced
+
+logger = get_logger(__name__)
+
+DEFAULT_MAX_FILES = 200
+DEFAULT_MAX_BYTES = 524288
+DEFAULT_CODE_SUFFIXES = (".py", ".java")
+DEFAULT_DDL_SUFFIXES = (".sql",)
+_PEEK_BYTES = 8192
+
+
+class CheckoutCorpus(BaseModel):
+    """One bounded checkout snapshot. Owned by the checkout reader, never shared."""
+
+    model_config = ConfigDict(frozen=True)
+
+    documents: tuple[CodeSearchDocument, ...] = Field(default=())
+    facts_docs: tuple[CodeFactsDocument, ...] = Field(default=())
+    ddl_docs: tuple[CodeDdlDocument, ...] = Field(default=())
+    skipped: tuple[str, ...] = Field(default=(), description="Relative paths skipped and why-not.")
+
+
+def _is_text(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            return b"\x00" not in handle.read(_PEEK_BYTES)
+    except OSError:
+        return False
+
+
+@traced("runtime.checkout.read")
+@timed("runtime.checkout.read")
+def read_checkout(
+    root: Path,
+    *,
+    max_files: int = DEFAULT_MAX_FILES,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    code_suffixes: tuple[str, ...] = DEFAULT_CODE_SUFFIXES,
+    ddl_suffixes: tuple[str, ...] = DEFAULT_DDL_SUFFIXES,
+) -> CheckoutCorpus:
+    """Sweep a checkout into per-port documents. Sorted for determinism, capped, quiet."""
+    documents: list[CodeSearchDocument] = []
+    facts_docs: list[CodeFactsDocument] = []
+    ddl_docs: list[CodeDdlDocument] = []
+    skipped: list[str] = []
+    if not root.is_dir():
+        raise NotADirectoryError(f"checkout root is not a directory: {root}")
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = str(path.relative_to(root))
+        suffix = path.suffix.lower()
+        if suffix in code_suffixes:
+            is_ddl = False
+        elif suffix in ddl_suffixes:
+            is_ddl = True
+        else:
+            continue
+        if len(documents) + len(ddl_docs) >= max_files:
+            skipped.append(rel)
+            continue
+        try:
+            if path.stat().st_size > max_bytes or not _is_text(path):
+                skipped.append(rel)
+                continue
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            skipped.append(rel)
+            continue
+        if is_ddl:
+            ddl_docs.append(CodeDdlDocument(path=rel, text=text))
+        else:
+            documents.append(CodeSearchDocument(path=rel, text=text))
+            facts_docs.append(CodeFactsDocument(path=rel, text=text))
+    logger.debug(
+        "checkout read root=%s docs=%d ddl=%d skipped=%d",
+        root.name,
+        len(documents),
+        len(ddl_docs),
+        len(skipped),
+    )
+    if skipped:
+        logger.trace("checkout skipped files=%s", bounded(skipped))
+    return CheckoutCorpus(
+        documents=tuple(documents),
+        facts_docs=tuple(facts_docs),
+        ddl_docs=tuple(ddl_docs),
+        skipped=tuple(skipped),
+    )
+
+
+__all__ = [
+    "CheckoutCorpus",
+    "DEFAULT_CODE_SUFFIXES",
+    "DEFAULT_DDL_SUFFIXES",
+    "DEFAULT_MAX_BYTES",
+    "DEFAULT_MAX_FILES",
+    "read_checkout",
+]

@@ -1,0 +1,596 @@
+"""Static DDL catalog and code-to-table linking.
+
+Parses ``CREATE TABLE`` statements checked into the repo into ``TableSchema``
+records, then validates code-to-table operations against that catalog. A link
+is confirmed when its table resolves in the catalog; anything else lands in
+``unlinked_tables``. Catalog absence never rewrites the operation — the SQL
+fact stands, only the table is unknown — so absence stays distinguishable
+from a missed parse.
+
+Covered, with reasons:
+- quoted identifiers (double quotes, backticks, brackets) and ``IF NOT EXISTS``.
+- column and table-level primary keys; inline and table-level foreign keys;
+  ``ALTER TABLE ... ADD FOREIGN KEY`` and ``ADD COLUMN`` for migration files.
+- statement splitting and comment stripping aware of string literals, so a
+  semicolon or comma inside ``DEFAULT 'a,b'`` never splits a definition.
+
+Skipped, with reasons:
+- indexes, checks, triggers, and views: no ``TableSchema`` field needs them.
+- duplicate table definitions merge column-first-wins; the catalog describes
+  shape, not migration order.
+- name matching tries the name as written, then its last dotted segment, then
+  case-insensitive forms, ignoring quoting throughout; the first catalog
+  hit wins, deterministically.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Protocol, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from inquest.code_intel.model import (
+    ColumnSchema,
+    DbOperationRef,
+    ForeignKeyRef,
+    RevisionScope,
+    TableRef,
+    TableSchema,
+)
+from inquest.foundation.logging import bounded, get_logger
+from inquest.foundation.telemetry import timed, traced
+
+logger = get_logger(__name__)
+
+_CREATE_TABLE = re.compile(
+    r"^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+|GLOBAL\s+TEMPORARY\s+|UNLOGGED\s+)?TABLE\s+"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>.+?)\s*\(",
+    re.IGNORECASE | re.DOTALL,
+)
+_ALTER_TABLE = re.compile(
+    r"^\s*ALTER\s+TABLE\s+(?P<name>\S+)\s+(?P<rest>.*)$", re.IGNORECASE | re.DOTALL
+)
+_CONSTRAINT_LEAD = re.compile(r"^\s*CONSTRAINT\s+\S+\s+(?P<rest>.*)$", re.IGNORECASE | re.DOTALL)
+_TABLE_PK = re.compile(r"^\s*PRIMARY\s+KEY\s*\((?P<cols>[^)]*)\)\s*$", re.IGNORECASE | re.DOTALL)
+_TABLE_FK = re.compile(
+    r"^\s*FOREIGN\s+KEY\s*\((?P<cols>[^)]*)\)\s*REFERENCES\s*(?P<rest>.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_IDENT = r"(?:[A-Za-z_][\w$]*|\"[^\"]*\"|`[^`]*`|\[[^\]]*\])"
+_DOTTED = _IDENT + r"(?:\s*\.\s*" + _IDENT + r")*"
+_INLINE_REF = re.compile(
+    r"\bREFERENCES\s*(?P<table>" + _DOTTED + r")\s*(?:\((?P<cols>[^)]*)\))?",
+    re.IGNORECASE,
+)
+_TYPE_TAIL = re.compile(
+    r"\b(?:NOT\s+NULL|NULL|PRIMARY\s+KEY|REFERENCES|UNIQUE|CHECK\s*\(|DEFAULT|"
+    r"COLLATE|GENERATED|AUTO_INCREMENT|AUTOINCREMENT)\b",
+    re.IGNORECASE,
+)
+
+_QUOTE_CHARS = "\"'`"
+
+
+def _strip_identifier(raw: str) -> str:
+    """Unquote one identifier and trim whitespace."""
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned[0] in _QUOTE_CHARS and cleaned[-1] == cleaned[0]:
+        return cleaned[1:-1]
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        return cleaned[1:-1]
+    return cleaned
+
+
+def _split_name(raw: str) -> str:
+    """Last dotted segment of a possibly qualified name, unquoted."""
+    return _strip_identifier(raw.rsplit(".", 1)[-1].strip())
+
+
+def _strip_comments(text: str) -> str:
+    """Remove line and block comments outside string literals."""
+    out: list[str] = []
+    index = 0
+    quote: str | None = None
+    bracket = False
+    while index < len(text):
+        char = text[index]
+        two = text[index : index + 2]
+        if quote is not None:
+            out.append(char)
+            if char == quote:
+                if text[index + 1 : index + 2] == quote:
+                    out.append(quote)
+                    index += 1
+                else:
+                    quote = None
+            index += 1
+            continue
+        if bracket:
+            out.append(char)
+            if char == "]":
+                bracket = False
+            index += 1
+            continue
+        if char in ("'", '"', "`"):
+            quote = char
+            out.append(char)
+            index += 1
+            continue
+        if char == "[":
+            bracket = True
+            out.append(char)
+            index += 1
+            continue
+        if two == "--":
+            end = text.find("\n", index)
+            index = len(text) if end == -1 else end
+            continue
+        if two == "/*":
+            end = text.find("*/", index + 2)
+            index = len(text) if end == -1 else end + 2
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _split_statements(text: str) -> list[str]:
+    """Split on semicolons outside literals and parentheses."""
+    statements: list[str] = []
+    depth = 0
+    quote: str | None = None
+    bracket = False
+    current: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote is not None:
+            current.append(char)
+            if char == quote:
+                if text[index + 1 : index + 2] == quote:
+                    current.append(quote)
+                    index += 1
+                else:
+                    quote = None
+            index += 1
+            continue
+        if bracket:
+            current.append(char)
+            if char == "]":
+                bracket = False
+            index += 1
+            continue
+        if char in ("'", '"', "`"):
+            quote = char
+            current.append(char)
+        elif char == "[":
+            bracket = True
+            current.append(char)
+        elif char == "(":
+            depth += 1
+            current.append(char)
+        elif char == ")":
+            depth = max(0, depth - 1)
+            current.append(char)
+        elif char == ";" and depth == 0:
+            statement = "".join(current).strip()
+            if statement:
+                statements.append(statement)
+            current = []
+        else:
+            current.append(char)
+        index += 1
+    tail = "".join(current).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def _split_definitions(body: str) -> list[str]:
+    """Split a parenthesized column list on top-level commas."""
+    parts: list[str] = []
+    depth = 0
+    quote: str | None = None
+    current: list[str] = []
+    for index, char in enumerate(body):
+        if quote is not None:
+            current.append(char)
+            if char == quote:
+                nxt = body[index + 1 : index + 2]
+                if nxt == quote:
+                    current.append(nxt)
+                else:
+                    quote = None
+            continue
+        if char in ("'", '"', "`"):
+            quote = char
+            current.append(char)
+        elif char == "(":
+            depth += 1
+            current.append(char)
+        elif char == ")":
+            depth = max(0, depth - 1)
+            current.append(char)
+        elif char == "," and depth == 0:
+            part = "".join(current).strip()
+            if part:
+                parts.append(part)
+            current = []
+        else:
+            current.append(char)
+    tail = "".join(current).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _column_list(raw: str) -> tuple[str, ...]:
+    """Split a parenthesized column list, unquoting each name."""
+    return tuple(_strip_identifier(part) for part in raw.split(",") if part.strip())
+
+
+def _parse_column(definition: str) -> tuple[ColumnSchema, bool, ForeignKeyRef | None]:
+    """Parse one column definition into its schema, PK flag, and inline FK."""
+    head, _, rest = definition.partition(" ")
+    name = _strip_identifier(head.strip())
+    tail = rest.strip()
+    type_match = _TYPE_TAIL.search(tail)
+    data_type = tail[: type_match.start()].strip() if type_match else tail
+    data_type = re.sub(r"\s+", " ", data_type) or "TEXT"
+    upper = tail.upper()
+    nullable = "NOT NULL" not in upper and "PRIMARY KEY" not in upper
+    is_pk = "PRIMARY KEY" in upper
+    foreign: ForeignKeyRef | None = None
+    ref_match = _INLINE_REF.search(tail)
+    if ref_match is not None:
+        parent = _split_name(ref_match.group("table"))
+        columns = _column_list(ref_match.group("cols") or "")
+        foreign = ForeignKeyRef(columns=(name,), ref_table=parent, ref_columns=columns)
+    return ColumnSchema(name=name, data_type=data_type, nullable=nullable), is_pk, foreign
+
+
+def _empty_schema(table: str, datasource_id: str) -> TableSchema:
+    """Blank schema a definition merges into."""
+    return TableSchema(
+        table_ref=TableRef(datasource_id=datasource_id, table_name=table),
+        columns=(),
+        primary_key=(),
+        foreign_keys=(),
+    )
+
+
+def _merge_column(schema: TableSchema, column: ColumnSchema) -> TableSchema:
+    """Add a column unless the name already merged. First definition wins."""
+    if any(existing.name == column.name for existing in schema.columns):
+        return schema
+    return schema.model_copy(update={"columns": (*schema.columns, column)})
+
+
+def _merge_key(schema: TableSchema, key: tuple[str, ...]) -> TableSchema:
+    """Set the primary key when none merged yet."""
+    if schema.primary_key or not key:
+        return schema
+    return schema.model_copy(update={"primary_key": key})
+
+
+def _merge_foreign(schema: TableSchema, foreign: ForeignKeyRef) -> TableSchema:
+    """Append a foreign key unless an identical one already merged."""
+    if foreign in schema.foreign_keys:
+        return schema
+    return schema.model_copy(update={"foreign_keys": (*schema.foreign_keys, foreign)})
+
+
+def _parse_create(statement: str, tables: dict[str, TableSchema], datasource_id: str) -> None:
+    """Fold one CREATE TABLE statement into the catalog, merging repeats."""
+    match = _CREATE_TABLE.match(statement)
+    if match is None:
+        return
+    raw_name = match.group("name").strip()
+    if not raw_name or "(" in raw_name:
+        return
+    table = _split_name(raw_name)
+    body_start = match.end() - 1
+    depth = 0
+    end = body_start
+    for index in range(body_start, len(statement)):
+        if statement[index] == "(":
+            depth += 1
+        elif statement[index] == ")":
+            depth -= 1
+            if depth == 0:
+                end = index
+                break
+    body = statement[body_start + 1 : end]
+    schema = tables.get(table, _empty_schema(table, datasource_id))
+    for definition in _split_definitions(body):
+        constrained = _CONSTRAINT_LEAD.match(definition)
+        text = constrained.group("rest").strip() if constrained else definition.strip()
+        pk_match = _TABLE_PK.match(text)
+        if pk_match is not None:
+            schema = _merge_key(schema, _column_list(pk_match.group("cols")))
+            continue
+        fk_match = _TABLE_FK.match(text)
+        if fk_match is not None:
+            ref_match = _INLINE_REF.search(fk_match.group(0))
+            parent = ref_match.group("table") if ref_match else ""
+            columns = ref_match.group("cols") or "" if ref_match else ""
+            schema = _merge_foreign(
+                schema,
+                ForeignKeyRef(
+                    columns=_column_list(fk_match.group("cols")),
+                    ref_table=_split_name(parent),
+                    ref_columns=_column_list(columns),
+                ),
+            )
+            continue
+        column, is_pk, foreign = _parse_column(definition)
+        schema = _merge_column(schema, column)
+        if is_pk:
+            schema = _merge_key(schema, (column.name,))
+        if foreign is not None:
+            schema = _merge_foreign(schema, foreign)
+    tables[table] = schema
+
+
+def _parse_alter(statement: str, tables: dict[str, TableSchema], datasource_id: str) -> None:
+    """Fold ADD FOREIGN KEY and ADD COLUMN clauses into the catalog."""
+    match = _ALTER_TABLE.match(statement)
+    if match is None:
+        return
+    table = _split_name(match.group("name"))
+    rest = match.group("rest").strip()
+    if not re.match(r"^ADD\s+", rest, re.IGNORECASE):
+        return
+    body = re.sub(r"^ADD\s+(?:CONSTRAINT\s+\S+\s+)?", "", rest, flags=re.IGNORECASE)
+    body = re.sub(r"^COLUMN\s+", "", body, flags=re.IGNORECASE)
+    schema = tables.get(table, _empty_schema(table, datasource_id))
+    fk_match = _TABLE_FK.match(body)
+    if fk_match is not None:
+        ref_match = _INLINE_REF.search(fk_match.group(0))
+        parent = ref_match.group("table") if ref_match else ""
+        columns = ref_match.group("cols") or "" if ref_match else ""
+        schema = _merge_foreign(
+            schema,
+            ForeignKeyRef(
+                columns=_column_list(fk_match.group("cols")),
+                ref_table=_split_name(parent),
+                ref_columns=_column_list(columns),
+            ),
+        )
+        tables[table] = schema
+        return
+    pk_match = _TABLE_PK.match(body)
+    if pk_match is not None:
+        schema = _merge_key(schema, _column_list(pk_match.group("cols")))
+        tables[table] = schema
+        return
+    if not body:
+        return
+    column, is_pk, foreign = _parse_column(body)
+    schema = _merge_column(schema, column)
+    if is_pk:
+        schema = _merge_key(schema, (column.name,))
+    if foreign is not None:
+        schema = _merge_foreign(schema, foreign)
+    tables[table] = schema
+
+
+def _parse_into(text: str, tables: dict[str, TableSchema], datasource_id: str) -> None:
+    """Fold one DDL text into a shared catalog, merging repeat definitions."""
+    cleaned = _strip_comments(text)
+    for statement in _split_statements(cleaned):
+        if re.match(r"^\s*CREATE\s+", statement, re.IGNORECASE):
+            _parse_create(statement, tables, datasource_id)
+        elif re.match(r"^\s*ALTER\s+TABLE\s+", statement, re.IGNORECASE):
+            _parse_alter(statement, tables, datasource_id)
+
+
+def parse_ddl(text: str, datasource_id: str = "default") -> list[TableSchema]:
+    """Parse DDL text into table schemas, in first-definition order."""
+    logger.debug("ddl parse requested text_chars=%d datasource_id=%s", len(text), datasource_id)
+    tables: dict[str, TableSchema] = {}
+    _parse_into(text, tables, datasource_id)
+    return list(tables.values())
+
+
+def _plain_dotted(name: str) -> str:
+    """Strip quoting per dotted segment so `"order"` matches `order`."""
+    return ".".join(_strip_identifier(part) for part in name.split("."))
+
+
+def _match_table(tables: list[TableSchema], name: str) -> TableSchema | None:
+    """Match a referenced table: as written, then last segment, then case.
+
+    Quoting is ignored throughout: a quoted reference resolves to the same
+    catalog entry as its bare spelling.
+    """
+    plain = _plain_dotted(name)
+    candidates = [plain, plain.rsplit(".", 1)[-1]]
+    for candidate in candidates:
+        for schema in tables:
+            if schema.table_ref.table_name == candidate:
+                return schema
+    lowered = [candidate.lower() for candidate in candidates]
+    for schema in tables:
+        if schema.table_ref.table_name.lower() in lowered:
+            return schema
+    return None
+
+
+class CodeDdlDocument(BaseModel):
+    """One DDL source file. Owned by the table-link port."""
+
+    model_config = ConfigDict(frozen=True)
+
+    path: str = Field(min_length=1, description="Repo-relative file path.")
+    text: str = Field(default="", description="Full DDL text.")
+
+
+class CodeTableLinkRequest(BaseModel):
+    """Link code-to-table operations against a static DDL catalog."""
+
+    model_config = ConfigDict(frozen=True)
+
+    scope: RevisionScope = Field(description="Pinned checkout being linked.")
+    ddl_documents: list[CodeDdlDocument] = Field(default_factory=list)
+    operations: list[DbOperationRef] = Field(default_factory=list)
+    datasource_id: str = Field(
+        default="default", min_length=1, description="Datasource owning catalog tables."
+    )
+
+
+class CodeTableLinkResult(BaseModel):
+    """Catalog plus split operations. Absence never rewrites the operation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tables: list[TableSchema] = Field(default_factory=list)
+    linked: list[DbOperationRef] = Field(default_factory=list)
+    unlinked_tables: list[str] = Field(default_factory=list)
+
+
+@runtime_checkable
+class CodeTableLinkPort(Protocol):
+    """Build a static DDL catalog and split operations against it."""
+
+    def link(self, request: CodeTableLinkRequest) -> CodeTableLinkResult:
+        """Return the catalog with linked operations and unknown tables."""
+        ...
+
+
+class CodeHubScore(BaseModel):
+    """One ranked table. Code witness only; liveness needs runtime rows."""
+
+    model_config = ConfigDict(frozen=True)
+
+    table: TableRef = Field(description="Ranked table identity.")
+    score: float = Field(description="fan_in + 0.5 * fan_out, halved for link tables.")
+    fan_in: int = Field(description="Code operations plus inbound foreign keys.")
+    fan_out: int = Field(description="Outbound foreign keys.")
+    is_link_table: bool = Field(description="Junction shape: keys only, two or more FKs.")
+    dormant: bool = Field(
+        default=False,
+        description="Always false statically; liveness needs runtime row counts.",
+    )
+
+
+def is_link_table(schema: TableSchema) -> bool:
+    """Junction shape: two or more FKs and every column key-involved."""
+    if len(schema.foreign_keys) < 2:
+        return False
+    keyed = set(schema.primary_key)
+    for foreign in schema.foreign_keys:
+        keyed.update(foreign.columns)
+    return all(column.name in keyed for column in schema.columns)
+
+
+def rank_hubs(tables: list[TableSchema], operations: list[DbOperationRef]) -> list[CodeHubScore]:
+    """Rank catalog tables by code fan-in plus foreign-key topology.
+
+    Score mirrors the hub formula without the row-count term, which only
+    runtime evidence can supply: fan_in counts linked operations plus
+    inbound foreign keys, fan_out counts outbound foreign keys, and link
+    tables score half. Ties break by table name for determinism.
+    """
+    logger.debug(
+        "hub ranking requested table_count=%d operation_count=%d",
+        len(tables),
+        len(operations),
+    )
+    inbound: dict[str, int] = {}
+    for schema in tables:
+        for foreign in schema.foreign_keys:
+            parent = _match_table(tables, foreign.ref_table)
+            if parent is not None:
+                inbound[parent.table_ref.table_name] = (
+                    inbound.get(parent.table_ref.table_name, 0) + 1
+                )
+    code_hits: dict[str, int] = {}
+    for operation in operations:
+        matched = _match_table(tables, operation.table_ref.table_name)
+        if matched is not None:
+            name = matched.table_ref.table_name
+            code_hits[name] = code_hits.get(name, 0) + 1
+    scored: list[CodeHubScore] = []
+    for schema in tables:
+        name = schema.table_ref.table_name
+        fan_in = code_hits.get(name, 0) + inbound.get(name, 0)
+        fan_out = len(schema.foreign_keys)
+        score = fan_in + 0.5 * fan_out
+        link = is_link_table(schema)
+        if link:
+            score *= 0.5
+        scored.append(
+            CodeHubScore(
+                table=schema.table_ref,
+                score=score,
+                fan_in=fan_in,
+                fan_out=fan_out,
+                is_link_table=link,
+            )
+        )
+    scored.sort(key=lambda entry: (-entry.score, entry.table.table_name))
+    return scored
+
+
+@traced("code.link_tables")
+@timed("code.link_tables")
+def link_tables(request: CodeTableLinkRequest) -> CodeTableLinkResult:
+    """Parse DDL documents, then split operations by catalog membership."""
+    logger.debug(
+        "tables request received ddl_docs=%d operations=%d datasource_id=%s",
+        len(request.ddl_documents),
+        len(request.operations),
+        request.datasource_id,
+    )
+    catalog: dict[str, TableSchema] = {}
+    for document in request.ddl_documents:
+        _parse_into(document.text, catalog, request.datasource_id)
+    tables = list(catalog.values())
+    linked: list[DbOperationRef] = []
+    unlinked: set[str] = set()
+    for operation in request.operations:
+        if _match_table(tables, operation.table_ref.table_name) is None:
+            unlinked.add(operation.table_ref.table_name)
+        else:
+            linked.append(operation)
+    return CodeTableLinkResult(tables=tables, linked=linked, unlinked_tables=sorted(unlinked))
+
+
+class CodeTableLinkService:
+    """Table-link port implementation. Parsing and linking are in-memory."""
+
+    @traced("code.tables.link")
+    @timed("code.tables.link")
+    def link(self, request: CodeTableLinkRequest) -> CodeTableLinkResult:
+        """Build the catalog, then split operations. Pure function of inputs."""
+        result = link_tables(request)
+        if result.unlinked_tables:
+            logger.warning(
+                "operations unlinked names=%s datasource_id=%s",
+                bounded(result.unlinked_tables),
+                request.datasource_id,
+            )
+        logger.info(
+            "tables linked datasource_id=%s tables=%d linked=%d unlinked=%d",
+            request.datasource_id,
+            len(result.tables),
+            len(result.linked),
+            len(result.unlinked_tables),
+        )
+        return result
+
+
+__all__ = [
+    "CodeDdlDocument",
+    "CodeHubScore",
+    "CodeTableLinkPort",
+    "CodeTableLinkRequest",
+    "CodeTableLinkResult",
+    "CodeTableLinkService",
+    "is_link_table",
+    "link_tables",
+    "parse_ddl",
+    "rank_hubs",
+]

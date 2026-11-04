@@ -1,0 +1,541 @@
+"""C02 slice-3 tests: turn loop behavior over scripted ports and sqlite stores."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+from pydantic import ValidationError
+
+from inquest.evidence.model import EvidenceRow, EvidenceSource
+from inquest.foundation.persistence import DatabaseName, EnginePool, InvestigationsBase
+from inquest.foundation.resiliency import AuthFailedError, FailureKind, ResiliencyError
+from inquest.profiles.model import SubjectRef, TenantProfile
+from inquest.reasoning.compiler import ContextCompilerService, compile_context
+from inquest.reasoning.config import ReasoningConfig
+from inquest.reasoning.loop import (
+    TurnLoopService,
+    normalize_confidence,
+    render_prompt,
+    summarize_provability,
+)
+from inquest.reasoning.model import (
+    AgentAction,
+    ClaimDraft,
+    ClaimProposal,
+    CompileRequest,
+    MemoryWriteProposal,
+    ProvabilityStatus,
+    TurnRequest,
+)
+from inquest.reasoning.persistence.stores import DbClaimStore, DbTurnStore
+from tests.doubles import PresetProfiles, ScriptedEvidence, ScriptedMemory, ScriptedProvider
+
+
+def _profile() -> TenantProfile:
+    return TenantProfile(
+        tenant_id="t",
+        name="default",
+        revision="r1",
+        subjects=(SubjectRef(datasource_id="shop", system="catalog"),),
+    )
+
+
+def _row(source: EvidenceSource, ref: str, snippet: str) -> EvidenceRow:
+    return EvidenceRow(tenant_id="t", source=source, datasource_id="shop", ref=ref, snippet=snippet)
+
+
+def _orders_rows() -> tuple[EvidenceRow, ...]:
+    return (
+        _row(EvidenceSource.TABLE, "orders", "orders id offer_id"),
+        _row(EvidenceSource.CATALOG, "product", "product id offer_id"),
+        _row(EvidenceSource.ROW, "orders:28000", "id=1 offer_id=28000 orders"),
+    )
+
+
+async def _pool() -> EnginePool:
+    pool = EnginePool(
+        metadata_dsn="sqlite+aiosqlite:///:memory:",
+        investigations_dsn="sqlite+aiosqlite:///:memory:",
+    )
+    async with pool.engine(DatabaseName.INVESTIGATIONS).begin() as conn:
+        await conn.run_sync(InvestigationsBase.metadata.create_all)
+    return pool
+
+
+def _request(turn_index: int = 0, query: str = "", investigation_id: str = "i") -> TurnRequest:
+    return TurnRequest(
+        tenant_id="t",
+        investigation_id=investigation_id,
+        frame_id="f",
+        frame_version="v1",
+        turn_index=turn_index,
+        query=query,
+    )
+
+
+def _service(
+    provider: ScriptedProvider,
+    pool: EnginePool,
+    rows: tuple[EvidenceRow, ...] | None = None,
+    memory: ScriptedMemory | None = None,
+    config: ReasoningConfig | None = None,
+) -> tuple[TurnLoopService, DbTurnStore, DbClaimStore, ScriptedMemory]:
+    mem = memory if memory is not None else ScriptedMemory()
+    service = TurnLoopService(
+        provider=provider,
+        compiler=ContextCompilerService(),
+        memory=mem,
+        evidence=ScriptedEvidence(*(_orders_rows() if rows is None else rows)),
+        profiles=PresetProfiles(_profile()),
+        turns=DbTurnStore(pool),
+        claims=DbClaimStore(pool),
+        config=config or ReasoningConfig(),
+    )
+    return service, DbTurnStore(pool), DbClaimStore(pool), mem
+
+
+def _complete(action: str, **fields: object) -> str:
+    return json.dumps({"action": action, **fields})
+
+
+def test_abstain_records_turn_and_transcript() -> None:
+    """Abstain stores the turn row and the immutable per-turn transcript."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            service, turns, _, mem = _service(
+                ScriptedProvider(_complete("abstain", done=False)), pool
+            )
+            result = await service.run_turn(_request())
+            assert result.action is AgentAction.ABSTAIN and result.done is False
+            assert len(await turns.list_for_investigation("t", "i")) == 1
+            entries = await mem.read("t", "i")
+            assert [entry.key for entry in entries if entry.key == "working:turn:0"]
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_budget_max_turns_stops_without_record() -> None:
+    """Exhausted turn budget returns done without writing another row."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            service, turns, _, _ = _service(
+                ScriptedProvider(_complete("abstain", done=False)),
+                pool,
+                config=ReasoningConfig(max_turns=1),
+            )
+            first = await service.run_turn(_request(turn_index=0))
+            assert first.done is False
+            second = await service.run_turn(_request(turn_index=1))
+            assert second.done is True and "budget" in second.note
+            assert len(await turns.list_for_investigation("t", "i")) == 1
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_token_ceiling_stops() -> None:
+    """Spent tokens at the ceiling halt the next turn unrecorded."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            service, turns, _, _ = _service(
+                ScriptedProvider(_complete("abstain"), tokens_used=10),
+                pool,
+                config=ReasoningConfig(token_ceiling=5),
+            )
+            await service.run_turn(_request(turn_index=0))
+            second = await service.run_turn(_request(turn_index=1))
+            assert second.done is True and "tokens" in second.note
+            assert len(await turns.list_for_investigation("t", "i")) == 1
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_provider_failure_halts_with_kind() -> None:
+    """Typed provider failure records the halt and drafts nothing."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            for index, (failure, kind) in enumerate(
+                [
+                    (ResiliencyError(FailureKind.TIMEOUT, "down"), "timeout"),
+                    (AuthFailedError("bad creds"), "auth_failed"),
+                ]
+            ):
+                service, turns, claims, _ = _service(ScriptedProvider(failure=failure), pool)
+                result = await service.run_turn(_request(investigation_id=f"halt-{index}"))
+                assert result.done is True and result.claim is None
+                recorded = await turns.list_for_investigation("t", f"halt-{index}")
+                assert recorded[-1].error_kind == kind
+                assert await claims.list_for_investigation("t", f"halt-{index}") == []
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_replay_returns_recorded_without_rerun() -> None:
+    """Same turn twice executes once; the second call returns the record."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            provider = ScriptedProvider(_complete("abstain", done=False))
+            service, turns, _, _ = _service(provider, pool)
+            first = await service.run_turn(_request(turn_index=0))
+            second = await service.run_turn(_request(turn_index=0))
+            assert first == second
+            assert len(provider.executed) == 1
+            assert len(await turns.list_for_investigation("t", "i")) == 1
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_malformed_and_unknown_proposals_continue() -> None:
+    """Bad JSON and unknown actions abstain with a note; the run survives."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            for index, (content, note) in enumerate(
+                [
+                    ("not json {", "malformed proposal"),
+                    (_complete("teleport"), "unknown action"),
+                ]
+            ):
+                investigation_id = f"bad-{index}"
+                service, _, _, mem = _service(ScriptedProvider(content), pool)
+                result = await service.run_turn(_request(investigation_id=investigation_id))
+                assert result.action is AgentAction.ABSTAIN
+                assert result.done is False and result.note == note
+                assert any(
+                    entry.key == "working:turn:0" for entry in await mem.read("t", investigation_id)
+                )
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_write_memory_planner_keeps_bookkeeping() -> None:
+    """Agent agenda lands; loop-owned visited refs survive the write."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            mem = ScriptedMemory()
+            service, _, _, _ = _service(
+                ScriptedProvider(
+                    _complete(
+                        "write_memory",
+                        region="planner",
+                        agenda=[{"item": "check product", "for_hypotheses": []}],
+                        focus_terms=["product"],
+                        last_turn_summary="saw orders",
+                        visited_refs=["forged"],
+                    )
+                ),
+                pool,
+                memory=mem,
+            )
+            result = await service.run_turn(_request())
+            assert result.action is AgentAction.WRITE_MEMORY
+            stored = {entry.key: entry for entry in await mem.read("t", "i")}
+            payload = json.loads(stored["planner"].payload)
+            assert payload["agenda"][0]["item"] == "check product"
+            assert payload["focus_terms"] == ["product"]
+            assert "forged" not in payload["visited_refs"]
+            assert "orders" in payload["visited_refs"]
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_write_memory_working_normalizes_and_prunes() -> None:
+    """0.85 becomes high with raw kept; nonsense records drop with a note."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            service, _, _, mem = _service(
+                ScriptedProvider(
+                    _complete(
+                        "write_memory",
+                        region="working",
+                        hypotheses=[
+                            {"id": "h1", "statement": "typo", "confidence": "0.85"},
+                            {"id": "h2", "statement": "stale", "confidence": "medium"},
+                            {"id": "h3", "statement": "ghost", "confidence": "nonsense"},
+                        ],
+                    )
+                ),
+                pool,
+            )
+            result = await service.run_turn(_request())
+            assert result.action is AgentAction.WRITE_MEMORY
+            assert "h3" in result.note
+            stored = {entry.key: entry for entry in await mem.read("t", "i")}
+            saved = json.loads(stored["working"].payload)["hypotheses"]
+            by_id = {item["id"]: item for item in saved}
+            assert by_id["h1"]["confidence"] == "high"
+            assert by_id["h1"]["confidence_raw"] == "0.85"
+            assert by_id["h2"]["confidence"] == "medium"
+            assert "h3" not in by_id
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_dangling_agenda_refs_refuse() -> None:
+    """Agenda items pointing at unknown hypotheses refuse the write."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            mem = ScriptedMemory()
+            service, _, _, _ = _service(
+                ScriptedProvider(
+                    _complete(
+                        "write_memory",
+                        region="planner",
+                        agenda=[{"item": "check x", "for_hypotheses": ["ghost"]}],
+                    )
+                ),
+                pool,
+                memory=mem,
+            )
+            result = await service.run_turn(_request())
+            assert result.action is AgentAction.ABSTAIN
+            assert "dangling agenda refs" in result.note
+            stored = {entry.key: entry for entry in await mem.read("t", "i")}
+            assert json.loads(stored["planner"].payload)["agenda"] == []
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_claim_cited_partial_uncited() -> None:
+    """Citations against this turn's evidence grade the claim; counts accumulate."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            cited = _complete(
+                "draft_claim",
+                statement="orders missing",
+                citations=[{"source": "table", "datasource_id": "shop", "ref": "orders"}],
+            )
+            partial = _complete(
+                "draft_claim",
+                statement="mixed",
+                citations=[
+                    {"source": "table", "datasource_id": "shop", "ref": "orders"},
+                    {"source": "table", "datasource_id": "shop", "ref": "ghost"},
+                ],
+            )
+            bare = _complete("draft_claim", statement="hunch")
+            service, _, claims, mem = _service(ScriptedProvider(cited), pool)
+            first = await service.run_turn(_request(turn_index=0))
+            assert first.claim is not None
+            assert first.claim.provability.value == "cited"
+            service._provider = ScriptedProvider(partial)
+            second = await service.run_turn(_request(turn_index=1))
+            assert second.claim is not None
+            assert second.claim.provability.value == "partial"
+            assert "ghost" in second.note
+            service._provider = ScriptedProvider(bare)
+            third = await service.run_turn(_request(turn_index=2))
+            assert third.claim is not None
+            assert third.claim.provability.value == "uncited"
+            stored = {entry.key: entry for entry in await mem.read("t", "i")}
+            assert json.loads(stored["planner"].payload)["provability"] == {
+                "cited": 1,
+                "partial": 1,
+                "uncited": 1,
+            }
+            assert [
+                claim.provability.value for claim in await claims.list_for_investigation("t", "i")
+            ] == [
+                "cited",
+                "partial",
+                "uncited",
+            ]
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_pull_evidence_merges_visited() -> None:
+    """An agent pull records refs without recompiling this turn."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            service, _, _, mem = _service(
+                ScriptedProvider(_complete("pull_evidence", query_terms=["product"])),
+                pool,
+            )
+            result = await service.run_turn(_request())
+            assert result.action is AgentAction.PULL_EVIDENCE
+            assert "rows=1" in result.note
+            stored = {entry.key: entry for entry in await mem.read("t", "i")}
+            assert "product" in json.loads(stored["planner"].payload)["visited_refs"]
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_transcript_capped() -> None:
+    """Per-turn transcript stores the completion up to the ceiling."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            long_text = _complete("abstain", done=False) + "x" * 9000
+            service, _, _, mem = _service(ScriptedProvider(long_text), pool)
+            result = await service.run_turn(_request())
+            assert result.action is AgentAction.ABSTAIN
+            stored = {entry.key: entry for entry in await mem.read("t", "i")}
+            assert len(stored["working:turn:0"].payload) == 4096
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_missing_profile_fails_fast() -> None:
+    """No tenant profile is misconfiguration, not an empty turn."""
+    from inquest.reasoning.loop import TurnError
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            service = TurnLoopService(
+                provider=ScriptedProvider(_complete("abstain")),
+                compiler=ContextCompilerService(),
+                memory=ScriptedMemory(),
+                evidence=ScriptedEvidence(*_orders_rows()),
+                profiles=PresetProfiles(),
+                turns=DbTurnStore(pool),
+                claims=DbClaimStore(pool),
+            )
+            with pytest.raises(TurnError, match="no profile"):
+                await service.run_turn(_request())
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_normalize_confidence_buckets() -> None:
+    """Numerics bucket at 0.4/0.7; words map; garbage returns None."""
+    assert normalize_confidence("0.85")[0].value == "high"
+    assert normalize_confidence("70%")[0].value == "medium"
+    assert normalize_confidence("0.4")[0].value == "medium"
+    assert normalize_confidence("highly confident")[0].value == "high"
+    assert normalize_confidence("unlikely")[0].value == "low"
+    assert normalize_confidence("nonsense") is None
+
+
+def test_render_prompt_is_deterministic() -> None:
+    """Golden prompt shape: instructions, sections, absences, truncation flag."""
+    from inquest.evidence.model import EvidenceResult, MissedSource
+
+    request = CompileRequest(
+        tenant_id="t",
+        investigation_id="i",
+        frame_id="f",
+        frame_version="v1",
+        evidence=EvidenceResult(
+            entries=_orders_rows(),
+            misses=(MissedSource(source=EvidenceSource.LOG, reason="empty"),),
+            total=3,
+        ),
+        profile=_profile(),
+        limit=50,
+    )
+    first = render_prompt(compile_context(request))
+    assert render_prompt(compile_context(request)) == first
+    assert "Respond with exactly one JSON object" in first
+    assert "[absence:log]" in first
+
+
+def test_summarize_provability_counts() -> None:
+    """Run account tallies claims by status."""
+    claims = [
+        ClaimDraft(
+            tenant_id="t",
+            investigation_id="i",
+            statement="a",
+            provability=ProvabilityStatus.CITED,
+        ),
+        ClaimDraft(
+            tenant_id="t",
+            investigation_id="i",
+            statement="b",
+            provability=ProvabilityStatus.CITED,
+        ),
+        ClaimDraft(
+            tenant_id="t",
+            investigation_id="i",
+            statement="c",
+            provability=ProvabilityStatus.UNCITED,
+        ),
+    ]
+    assert summarize_provability(claims) == {"cited": 2, "partial": 0, "uncited": 1}
+
+
+def test_claim_may_cite_merged_member_ref() -> None:
+    """Merged member rows were pulled too, so citing them is honest."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            rows = (
+                _row(EvidenceSource.TABLE, "orders", "orders id"),
+                _row(EvidenceSource.ROW, "orders:1", "id=1 orders"),
+            )
+            proposal = _complete(
+                "draft_claim",
+                statement="live row",
+                citations=[{"source": "row", "datasource_id": "shop", "ref": "orders:1"}],
+            )
+            service, _, _, _ = _service(ScriptedProvider(proposal), pool, rows)
+            result = await service.run_turn(_request())
+            assert result.claim is not None
+            assert result.claim.provability.value == "cited"
+            assert result.claim.citations[0].ref == "orders:1"
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_claim_proposal_validation() -> None:
+    """Claim and memory proposals validate shapes; unknown keys strip."""
+    assert ClaimProposal(statement="x").citations == ()
+    with pytest.raises(ValidationError):
+        ClaimProposal(statement="")
+    stripped = MemoryWriteProposal(region="planner", visited_refs=["y"])  # type: ignore[call-arg]
+    assert not hasattr(stripped, "visited_refs")
+    assert stripped.region == "planner"

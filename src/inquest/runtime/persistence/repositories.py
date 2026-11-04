@@ -1,0 +1,262 @@
+"""Catalog snapshot repository. Thin row mapper over a checked-out session.
+
+Translation only: grant checks, reflection, and fingerprinting live in the
+service. The repository takes its session, owns no engines, and never commits:
+callers own commit or rollback. SQLite returns naive datetimes, so reads
+reattach UTC.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from inquest.code_intel.model import TableRef, TableSchema
+from inquest.foundation.logging import get_logger
+from inquest.foundation.telemetry import timed, traced
+from inquest.runtime.db import DatabaseDialect, StoredCatalog
+from inquest.runtime.diagnostics import PlanReason
+from inquest.runtime.persistence.models import DatasourceCatalogRow, DiagnosticQueryRow
+from inquest.runtime.querybank import BANK_HARD_CAP, QueryBankFullError, SavedQuery
+
+logger = get_logger(__name__)
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    """Attach UTC to naive SQLite timestamps. Postgres values pass through."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value
+
+
+def _to_domain(row: DatasourceCatalogRow) -> StoredCatalog:
+    """Translate one row. Corrupt enums fail closed rather than guessing."""
+    reflected = _utc(row.reflected_at)
+    checked = _utc(row.checked_at)
+    assert reflected is not None and checked is not None
+    return StoredCatalog(
+        tenant_id=row.tenant_id,
+        datasource_id=row.datasource_id,
+        dialect=DatabaseDialect(row.dialect),
+        fingerprint=row.fingerprint,
+        tables=tuple(TableSchema.model_validate(document) for document in row.snapshot),
+        reflected_at=reflected,
+        checked_at=checked,
+    )
+
+
+class CatalogSnapshotRepository:
+    """Catalog snapshot rows keyed by (tenant_id, datasource_id)."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    @traced("runtime.db.snapshot.put")
+    @timed("runtime.db.snapshot.put")
+    async def put(self, snapshot: StoredCatalog) -> StoredCatalog:
+        """Upsert by key. Returns the snapshot as stored."""
+        row = await self._row(snapshot.tenant_id, snapshot.datasource_id)
+        payload = [table.model_dump(mode="json") for table in snapshot.tables]
+        if row is None:
+            self._session.add(
+                DatasourceCatalogRow(
+                    tenant_id=snapshot.tenant_id,
+                    datasource_id=snapshot.datasource_id,
+                    dialect=snapshot.dialect.value,
+                    fingerprint=snapshot.fingerprint,
+                    snapshot=payload,
+                    reflected_at=snapshot.reflected_at,
+                    checked_at=snapshot.checked_at,
+                )
+            )
+        else:
+            row.dialect = snapshot.dialect.value
+            row.fingerprint = snapshot.fingerprint
+            row.snapshot = payload
+            row.reflected_at = snapshot.reflected_at
+            row.checked_at = snapshot.checked_at
+        await self._session.flush()
+        logger.debug(
+            "catalog row stored tenant_id=%s datasource_id=%s tables=%d",
+            snapshot.tenant_id,
+            snapshot.datasource_id,
+            len(snapshot.tables),
+        )
+        return snapshot
+
+    @traced("runtime.db.snapshot.get")
+    @timed("runtime.db.snapshot.get")
+    async def get(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
+        """Return the stored snapshot, or None when absent."""
+        row = await self._row(tenant_id, datasource_id)
+        if row is None:
+            logger.debug(
+                "catalog row read tenant_id=%s datasource_id=%s found=False",
+                tenant_id,
+                datasource_id,
+            )
+            return None
+        logger.debug(
+            "catalog row read tenant_id=%s datasource_id=%s found=True",
+            tenant_id,
+            datasource_id,
+        )
+        return _to_domain(row)
+
+    @traced("runtime.db.snapshot.touch")
+    @timed("runtime.db.snapshot.touch")
+    async def touch(self, tenant_id: str, datasource_id: str, at: datetime) -> None:
+        """Mark a rescan that left the snapshot unchanged."""
+        row = await self._row(tenant_id, datasource_id)
+        if row is None:
+            return
+        row.checked_at = at
+        await self._session.flush()
+        logger.debug("catalog row touched tenant_id=%s datasource_id=%s", tenant_id, datasource_id)
+
+    async def _row(self, tenant_id: str, datasource_id: str) -> DatasourceCatalogRow | None:
+        return (
+            await self._session.execute(
+                select(DatasourceCatalogRow).where(
+                    DatasourceCatalogRow.tenant_id == tenant_id,
+                    DatasourceCatalogRow.datasource_id == datasource_id,
+                )
+            )
+        ).scalar_one_or_none()
+
+
+def _query_to_domain(row: DiagnosticQueryRow) -> SavedQuery:
+    """Translate one bank row. Corrupt enums fail closed rather than guessing."""
+    tables = tuple(
+        TableRef.model_validate(document) for document in row.tables if isinstance(document, dict)
+    )
+    created = row.created_at
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=UTC)
+    executed = row.last_executed_at
+    if executed is not None and executed.tzinfo is None:
+        executed = executed.replace(tzinfo=UTC)
+    return SavedQuery(
+        id=row.query_id,
+        tenant_id=row.tenant_id,
+        template=row.template,
+        tables=tables,
+        dialect=DatabaseDialect(row.dialect),
+        reason=PlanReason(row.reason),
+        created=created,
+        execution_count=row.execution_count,
+        catalog_hash=row.catalog_hash,
+        last_executed_at=executed,
+    )
+
+
+class QueryBankRepository:
+    """Diagnostic query bank rows keyed by (tenant_id, query_id)."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    @traced("runtime.db.bank.put")
+    @timed("runtime.db.bank.put")
+    async def put(self, entry: SavedQuery) -> SavedQuery:
+        """Upsert by key. Existing ids return stored (counters preserved)."""
+        row = await self._row(entry.tenant_id, entry.id)
+        if row is None:
+            existing = await self._count(entry.tenant_id)
+            if existing >= BANK_HARD_CAP:
+                raise QueryBankFullError(entry.tenant_id)
+            self._session.add(
+                DiagnosticQueryRow(
+                    tenant_id=entry.tenant_id,
+                    query_id=entry.id,
+                    template=entry.template,
+                    tables=[table.model_dump(mode="json") for table in entry.tables],
+                    dialect=entry.dialect.value,
+                    reason=entry.reason.value,
+                    execution_count=entry.execution_count,
+                    catalog_hash=entry.catalog_hash,
+                    last_executed_at=entry.last_executed_at,
+                )
+            )
+        else:
+            row.template = entry.template
+            row.tables = [table.model_dump(mode="json") for table in entry.tables]
+            row.dialect = entry.dialect.value
+            row.reason = entry.reason.value
+            row.catalog_hash = entry.catalog_hash
+        await self._session.flush()
+        logger.debug(
+            "query bank stored tenant_id=%s query_id=%s",
+            entry.tenant_id,
+            entry.id[:12],
+        )
+        stored = await self._row(entry.tenant_id, entry.id)
+        assert stored is not None
+        return _query_to_domain(stored)
+
+    @traced("runtime.db.bank.record")
+    @timed("runtime.db.bank.record")
+    async def record(
+        self, tenant_id: str, query_id: str, at: datetime, catalog_hash: str
+    ) -> SavedQuery | None:
+        """Atomic increment plus stamp. None when the template is absent."""
+        row = await self._row(tenant_id, query_id)
+        if row is None:
+            return None
+        row.execution_count = row.execution_count + 1
+        row.last_executed_at = at
+        row.catalog_hash = catalog_hash
+        await self._session.flush()
+        return _query_to_domain(row)
+
+    @traced("runtime.db.bank.get")
+    @timed("runtime.db.bank.get")
+    async def get(self, tenant_id: str, query_id: str) -> SavedQuery | None:
+        """Return one template, or None when absent."""
+        row = await self._row(tenant_id, query_id)
+        return _query_to_domain(row) if row is not None else None
+
+    @traced("runtime.db.bank.list")
+    @timed("runtime.db.bank.list")
+    async def list(self, tenant_id: str, limit: int = 100) -> list[SavedQuery]:
+        """Hottest first: execution count desc, created asc."""
+        rows = (
+            await self._session.execute(
+                select(DiagnosticQueryRow)
+                .where(DiagnosticQueryRow.tenant_id == tenant_id)
+                .order_by(
+                    DiagnosticQueryRow.execution_count.desc(),
+                    DiagnosticQueryRow.created_at.asc(),
+                )
+                .limit(max(1, limit))
+            )
+        ).scalars()
+        return [_query_to_domain(row) for row in rows]
+
+    async def _count(self, tenant_id: str) -> int:
+        from sqlalchemy import func as _func
+
+        return int(
+            (
+                await self._session.execute(
+                    select(_func.count()).where(DiagnosticQueryRow.tenant_id == tenant_id)
+                )
+            ).scalar_one()
+        )
+
+    async def _row(self, tenant_id: str, query_id: str) -> DiagnosticQueryRow | None:
+        return (
+            await self._session.execute(
+                select(DiagnosticQueryRow).where(
+                    DiagnosticQueryRow.tenant_id == tenant_id,
+                    DiagnosticQueryRow.query_id == query_id,
+                )
+            )
+        ).scalar_one_or_none()
+
+
+__all__ = ["QueryBankRepository", "CatalogSnapshotRepository"]

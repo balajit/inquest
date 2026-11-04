@@ -1,0 +1,134 @@
+"""Database-backed catalog snapshot store. Sync signatures, async sessions.
+
+One store method per snapshot-port operation. Each method opens one session on
+the shared bridge loop — the same loop C11 stores use, so the process keeps a
+single loop thread — runs the repository call, commits, and returns.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from inquest.foundation.logging import get_logger
+from inquest.foundation.persistence import DatabaseName, EnginePool
+from inquest.foundation.telemetry import timed, traced
+from inquest.profiles.persistence.bridge import run_await
+from inquest.runtime.db import StoredCatalog
+from inquest.runtime.persistence.repositories import CatalogSnapshotRepository, QueryBankRepository
+from inquest.runtime.querybank import SavedQuery
+
+logger = get_logger(__name__)
+
+_SavedQueryList = list["SavedQuery"]
+
+
+class DbCatalogStore:
+    """CatalogSnapshotPort backed by the investigations database."""
+
+    def __init__(self, pool: EnginePool) -> None:
+        self._pool = pool
+
+    @traced("runtime.store.catalog.get")
+    @timed("runtime.store.catalog.get")
+    def get(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
+        """Return the stored snapshot, or None when absent."""
+        return run_await(self._get(tenant_id, datasource_id))
+
+    async def _get(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            return await CatalogSnapshotRepository(session).get(tenant_id, datasource_id)
+
+    @traced("runtime.store.catalog.put")
+    @timed("runtime.store.catalog.put")
+    def put(self, snapshot: StoredCatalog) -> StoredCatalog:
+        """Upsert one snapshot. Returns it as stored."""
+        stored = run_await(self._put(snapshot))
+        logger.info(
+            "catalog snapshot stored tenant_id=%s datasource_id=%s tables=%d",
+            stored.tenant_id,
+            stored.datasource_id,
+            len(stored.tables),
+        )
+        return stored
+
+    async def _put(self, snapshot: StoredCatalog) -> StoredCatalog:
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            stored = await CatalogSnapshotRepository(session).put(snapshot)
+            await session.commit()
+            return stored
+
+    @traced("runtime.store.catalog.touch")
+    @timed("runtime.store.catalog.touch")
+    def touch(self, tenant_id: str, datasource_id: str, at: datetime) -> None:
+        """Mark a rescan that left the snapshot unchanged."""
+        run_await(self._touch(tenant_id, datasource_id, at))
+
+    async def _touch(self, tenant_id: str, datasource_id: str, at: datetime) -> None:
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            await CatalogSnapshotRepository(session).touch(tenant_id, datasource_id, at)
+            await session.commit()
+
+
+class DbQueryBankStore:
+    """QueryBankPort backed by the investigations database."""
+
+    def __init__(self, pool: EnginePool) -> None:
+        self._pool = pool
+
+    @traced("runtime.store.bank.put")
+    @timed("runtime.store.bank.put")
+    def save(self, entry: SavedQuery) -> SavedQuery:
+        """Upsert one template. Existing ids return stored (counters preserved)."""
+        return run_await(self._save(entry))
+
+    async def _save(self, entry: SavedQuery) -> SavedQuery:
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            stored = await QueryBankRepository(session).put(entry)
+            await session.commit()
+            logger.info(
+                "query bank stored tenant_id=%s tables=%d",
+                stored.tenant_id,
+                len(stored.tables),
+            )
+            return stored
+
+    @traced("runtime.store.bank.record")
+    @timed("runtime.store.bank.record")
+    def record_execution(
+        self, tenant_id: str, query_id: str, at: datetime, catalog_hash: str
+    ) -> SavedQuery | None:
+        """Atomic increment plus stamp. None when the template is absent."""
+        return run_await(self._record(tenant_id, query_id, at, catalog_hash))
+
+    async def _record(
+        self, tenant_id: str, query_id: str, at: datetime, catalog_hash: str
+    ) -> SavedQuery | None:
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            stored = await QueryBankRepository(session).record(
+                tenant_id, query_id, at, catalog_hash
+            )
+            await session.commit()
+            return stored
+
+    @traced("runtime.store.bank.get")
+    @timed("runtime.store.bank.get")
+    def get(self, tenant_id: str, query_id: str) -> SavedQuery | None:
+        """Return one template, or None when absent."""
+        return run_await(self._get(tenant_id, query_id))
+
+    async def _get(self, tenant_id: str, query_id: str) -> SavedQuery | None:
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            return await QueryBankRepository(session).get(tenant_id, query_id)
+
+    @traced("runtime.store.bank.list")
+    @timed("runtime.store.bank.list")
+    def list(self, tenant_id: str, limit: int = 100) -> _SavedQueryList:
+        """Hottest templates first: execution count desc, created asc."""
+        return run_await(self._list(tenant_id, limit))
+
+    async def _list(self, tenant_id: str, limit: int) -> _SavedQueryList:
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            return await QueryBankRepository(session).list(tenant_id, limit)
+
+
+__all__ = ["DbQueryBankStore", "DbCatalogStore"]

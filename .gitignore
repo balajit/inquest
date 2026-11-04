@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+.uv/
+*.egg-info/
+dist/
+build/
+
+# Tooling
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Scratch (gitignored by contract; never referenced from docs/code/config/tests)
+tmp/
+
+# Operator material (gitignored by contract; estate identifiers live here only)
+operator/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+
+# Env / secrets (never committed)
+.env
+.env.*
+*.pem
+*.key
+# Donor reference (symlink to directory outside the repo; never committed)
+investigation-agent-platform

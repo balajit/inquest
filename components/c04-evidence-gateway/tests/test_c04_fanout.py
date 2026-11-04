@@ -1,0 +1,471 @@
+"""C04 fan-out gateway: live adapters behind the port, failures as misses."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+
+import pytest
+from pydantic import SecretStr
+
+from inquest.code_intel.facts import CodeFactsService
+from inquest.code_intel.model import (
+    RevisionScope,
+    TableRef,
+    TableSchema,
+)
+from inquest.code_intel.search import CodeSearchDocument, CodeSearchService
+from inquest.code_intel.tables import CodeDdlDocument, CodeTableLinkService
+from inquest.evidence import (
+    EvidenceGatewayPort,
+    EvidenceRequest,
+    EvidenceSource,
+)
+from inquest.evidence.config import EvidenceGatewayConfig
+from inquest.evidence.fanout import (
+    FannedOutEvidenceGateway,
+    GatewayProviders,
+    build_fanned_out_gateway,
+)
+from inquest.foundation.decoration.interface import BudgetEntry
+from inquest.foundation.resiliency import FailureKind, ResiliencyError
+from inquest.runtime.checkout import CheckoutCorpus
+from inquest.runtime.config import DiagnosticQueryConfig
+from inquest.runtime.db import (
+    DatabaseDialect,
+    DatasourceRef,
+)
+from inquest.runtime.logs import (
+    InMemoryLogSearchService,
+    LogHit,
+    LogSearchRequest,
+    LogSearchResult,
+)
+from tests.doubles import (
+    AllowAllGrants,
+    DenyAllGrants,
+    FailingMcpQuery,
+    ScriptedCatalog,
+    ScriptedMcpQuery,
+    ScriptedQueryBank,
+)
+from tests.doubles.fake_ledger import InMemoryLedger
+
+
+def _scope() -> RevisionScope:
+    return RevisionScope(repo_ref="checkout", revision="rev-1")
+
+
+def _corpus() -> CheckoutCorpus:
+    return CheckoutCorpus(
+        documents=(CodeSearchDocument(path="shop.py", text="def checkout_orders():\n    pass\n"),),
+        facts_docs=(),
+        ddl_docs=(
+            CodeDdlDocument(
+                path="schema.sql",
+                text="CREATE TABLE orders (id INTEGER PRIMARY KEY);",
+            ),
+        ),
+        skipped=(),
+    )
+
+
+def _catalog_source() -> DatasourceRef:
+    return DatasourceRef(
+        datasource_id="shop",
+        dialect=DatabaseDialect.POSTGRESQL,
+        dsn=SecretStr("postgresql+asyncpg://u:p@localhost/db"),
+    )
+
+
+def _providers(
+    grants=None,
+    log_search=None,
+    catalog=None,
+    config_table_ds: str = "shop",
+    log_index: str = "app",
+) -> GatewayProviders:
+    logs = log_search or InMemoryLogSearchService(
+        hits=[
+            LogHit(
+                id="1",
+                index="app",
+                timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                message="orders checkout failed",
+                tenant_id="t",
+                fields={},
+            )
+        ]
+    )
+    uni = catalog or ScriptedCatalog(
+        TableSchema(
+            table_ref=TableRef(datasource_id="shop", table_name="orders"),
+            columns=(),
+            primary_key=(),
+            foreign_keys=(),
+        ),
+        tenant_id="t",
+        datasource_id="shop",
+    )
+    from inquest.runtime.diagnostics import DiagnosticRunner
+
+    resolved_grants = grants or AllowAllGrants()
+    source = _catalog_source()
+    runner = DiagnosticRunner(
+        resolved_grants,
+        uni,
+        CodeFactsService(),
+        {"shop": ScriptedMcpQuery({"a": 1})},
+        {"shop": "crystal-it"},
+        ScriptedQueryBank(),
+        DiagnosticQueryConfig(),
+    )
+    return GatewayProviders(
+        grants=resolved_grants,
+        code_search=CodeSearchService(),
+        code_facts=CodeFactsService(),
+        code_tables=CodeTableLinkService(),
+        log_search=logs,
+        catalog=uni,
+        corpus=_corpus(),
+        scope=_scope(),
+        table_datasource_id=config_table_ds,
+        log_index=log_index,
+        catalog_sources=(source,),
+        diagnostic=runner,
+        diagnostic_sources=(source,),
+    )
+
+
+def test_fanout_joins_families_round_robin() -> None:
+    """One row per family interleaves in consult order with no misses."""
+    gateway = FannedOutEvidenceGateway(_providers())
+    result = asyncio.run(gateway.retrieve(EvidenceRequest(tenant_id="t", query="orders")))
+    assert result.total == 5
+    assert result.misses == ()
+    assert [row.source for row in result.entries] == [
+        EvidenceSource.CODE,
+        EvidenceSource.TABLE,
+        EvidenceSource.CATALOG,
+        EvidenceSource.LOG,
+        EvidenceSource.ROW,
+    ]
+    assert all(row.tenant_id == "t" for row in result.entries)
+
+
+def test_code_grant_refusal_becomes_miss() -> None:
+    """Refused code family reports ungranted while other families still serve."""
+    gateway = FannedOutEvidenceGateway(_providers(grants=DenyAllGrants()))
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.CODE,)))
+    )
+    assert result.entries == ()
+    assert len(result.misses) == 1
+    assert result.misses[0].source is EvidenceSource.CODE
+    assert result.misses[0].reason.startswith("ungranted:")
+
+
+def test_log_grant_refusal_becomes_miss() -> None:
+    """Refused log family reports ungranted without failing the pull."""
+    gateway = FannedOutEvidenceGateway(_providers(grants=DenyAllGrants()))
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.LOG,)))
+    )
+    assert result.entries == ()
+    assert result.misses[0].reason.startswith("ungranted:")
+
+
+def test_table_grant_refusal_becomes_miss() -> None:
+    """Refused tables report ungranted when no table passes the grant."""
+    gateway = FannedOutEvidenceGateway(_providers(grants=DenyAllGrants()))
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.TABLE,)))
+    )
+    assert result.entries == ()
+    assert result.misses[0].reason.startswith("ungranted:")
+
+
+def test_provider_failure_becomes_miss_not_error() -> None:
+    """Unavailable log adapter yields a miss; the pull itself succeeds."""
+
+    class _FailingLogs:
+        async def search(self, request: LogSearchRequest) -> LogSearchResult:
+            _ = request
+            raise ResiliencyError(FailureKind.UNAVAILABLE, "down")
+
+    gateway = FannedOutEvidenceGateway(_providers(log_search=_FailingLogs()))  # type: ignore[arg-type]
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.LOG,)))
+    )
+    assert result.entries == ()
+    assert result.misses[0].reason == "unavailable"
+
+
+def test_rate_limited_maps_to_miss() -> None:
+    """Rate-limited adapter surfaces its kind as the miss reason."""
+
+    class _ThrottledLogs:
+        async def search(self, request: LogSearchRequest) -> LogSearchResult:
+            _ = request
+            raise ResiliencyError(FailureKind.RATE_LIMITED, "slow down")
+
+    gateway = FannedOutEvidenceGateway(_providers(log_search=_ThrottledLogs()))  # type: ignore[arg-type]
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.LOG,)))
+    )
+    assert result.misses[0].reason == "rate_limited"
+
+
+def test_timeout_becomes_miss() -> None:
+    """Slow family exceeding the deadline reports timeout."""
+
+    class _SlowLogs:
+        async def search(self, request: LogSearchRequest) -> LogSearchResult:
+            _ = request
+            await asyncio.sleep(0.5)
+            return LogSearchResult(hits=[], total=0)
+
+    providers = _providers(log_search=_SlowLogs())  # type: ignore[arg-type]
+    gateway = FannedOutEvidenceGateway(providers, EvidenceGatewayConfig(provider_timeout_s=0.01))
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.LOG,)))
+    )
+    assert result.entries == ()
+    assert result.misses[0].reason == "timeout"
+
+
+def test_datasource_filter_scopes_families() -> None:
+    """Datasource ids select families; excluded code reports empty."""
+    gateway = FannedOutEvidenceGateway(_providers())
+    result = asyncio.run(gateway.retrieve(EvidenceRequest(tenant_id="t", datasource_ids=("shop",))))
+    by_source = {row.source for row in result.entries}
+    assert EvidenceSource.TABLE in by_source
+    assert EvidenceSource.CATALOG in by_source
+    code_misses = [m for m in result.misses if m.source is EvidenceSource.CODE]
+    assert code_misses and code_misses[0].reason == "empty"
+
+
+def test_truncation_marks_limitation() -> None:
+    """Ceilings cut the interleaved page and say so with the full count kept."""
+    gateway = FannedOutEvidenceGateway(_providers(), EvidenceGatewayConfig(max_limit=1))
+    result = asyncio.run(gateway.retrieve(EvidenceRequest(tenant_id="t", limit=10, query="orders")))
+    assert len(result.entries) == 1
+    assert result.total == 5
+    assert result.truncated is True
+    assert result.limitation_code == "truncated"
+
+
+def test_builder_exposes_port_and_ledger() -> None:
+    """Builder returns the port; budgeted wrapper records rows without changing pages."""
+    ledger = InMemoryLedger()
+    gateway = build_fanned_out_gateway(_providers(), ledger=ledger)
+    assert isinstance(gateway, EvidenceGatewayPort)
+    assert isinstance(gateway, FannedOutEvidenceGateway)
+    result = asyncio.run(gateway.retrieve(EvidenceRequest(tenant_id="t", query="orders")))
+    assert result.total == 5
+    assert len(ledger.entries) == 1
+    entry: BudgetEntry = ledger.entries[0]
+    assert entry.operation == "evidence.retrieve"
+    assert entry.ok is True
+    assert entry.rows == 5
+
+
+def test_empty_catalog_sources_report_unconfigured() -> None:
+    """No catalog sources wired is a configuration miss, not an empty catalog."""
+    base = _providers()
+    providers = GatewayProviders(
+        grants=base.grants,
+        code_search=base.code_search,
+        code_facts=base.code_facts,
+        code_tables=base.code_tables,
+        log_search=base.log_search,
+        catalog=base.catalog,
+        corpus=base.corpus,
+        scope=base.scope,
+        table_datasource_id=base.table_datasource_id,
+        log_index=base.log_index,
+        catalog_sources=(),
+    )
+    gateway = FannedOutEvidenceGateway(providers)
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.CATALOG,)))
+    )
+    assert result.entries == ()
+    assert result.misses[0].reason == "unconfigured"
+
+
+def test_auth_failure_maps_to_miss() -> None:
+    """Credentials failure blocks the leg as a typed miss, never an error."""
+    from inquest.foundation.resiliency import AuthFailedError
+
+    class _DeniedLogs:
+        async def search(self, request: LogSearchRequest) -> LogSearchResult:
+            _ = request
+            raise AuthFailedError("bad credentials")
+
+    gateway = FannedOutEvidenceGateway(_providers(log_search=_DeniedLogs()))  # type: ignore[arg-type]
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.LOG,)))
+    )
+    assert result.misses[0].reason == "auth_failed"
+
+
+def test_request_validation() -> None:
+    """Tenant identity stays mandatory through the fanned-out path."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        EvidenceRequest(tenant_id="", query="x")
+
+
+def test_catalog_allowlist_scopes_live_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gateway allowlist reaches the catalog request, cutting full-catalog cost."""
+    from inquest.runtime.db import (
+        DatabaseCatalogService,
+        InMemoryCatalogStore,
+        ReflectedColumn,
+        ReflectedTable,
+    )
+
+    seen: list[object] = []
+
+    async def _fake_reflect(
+        source: DatasourceRef, table_allowlist: tuple[str, ...] | None = None
+    ) -> list[ReflectedTable]:
+        seen.append(source.datasource_id)
+        _ = table_allowlist
+        columns = (ReflectedColumn(name="id", data_type="INTEGER", nullable=False),)
+        return [
+            ReflectedTable(name="orders", columns=columns),
+            ReflectedTable(name="product", columns=columns),
+            ReflectedTable(name="audit_log", columns=columns),
+        ]
+
+    service = DatabaseCatalogService(AllowAllGrants(), InMemoryCatalogStore())
+    monkeypatch.setattr(service, "_reflect", _fake_reflect)
+    base = _providers(catalog=service)
+    providers = GatewayProviders(
+        grants=base.grants,
+        code_search=base.code_search,
+        code_facts=base.code_facts,
+        code_tables=base.code_tables,
+        log_search=base.log_search,
+        catalog=service,
+        corpus=base.corpus,
+        scope=base.scope,
+        table_datasource_id=base.table_datasource_id,
+        log_index=base.log_index,
+        catalog_sources=base.catalog_sources,
+        catalog_table_allowlist=("orders",),
+    )
+    gateway = FannedOutEvidenceGateway(providers)
+    result = asyncio.run(
+        gateway.retrieve(
+            EvidenceRequest(tenant_id="t", query="", sources=(EvidenceSource.CATALOG,))
+        )
+    )
+    assert seen == ["shop"]
+    assert [row.ref for row in result.entries] == ["orders"]
+
+
+def test_row_family_joins_planned_rows() -> None:
+    """Wired diagnostic plans orders and returns its rows as ROW evidence."""
+    gateway = FannedOutEvidenceGateway(_providers())
+    result = asyncio.run(
+        gateway.retrieve(
+            EvidenceRequest(tenant_id="t", query="orders", sources=(EvidenceSource.ROW,))
+        )
+    )
+    assert result.entries
+    assert all(row.source is EvidenceSource.ROW for row in result.entries)
+    assert result.misses == ()
+
+
+def test_row_family_empty_without_question() -> None:
+    """An empty query plans nothing: a miss, not an error."""
+    gateway = FannedOutEvidenceGateway(_providers())
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", query="", sources=(EvidenceSource.ROW,)))
+    )
+    assert result.entries == ()
+    assert len(result.misses) == 1
+    assert result.misses[0].source is EvidenceSource.ROW
+    assert result.misses[0].reason == "empty"
+
+
+def test_row_family_grant_refusal_fails_pull() -> None:
+    """A refused diagnostic table fails the pull loudly instead of degrading."""
+    from inquest.runtime.db import DatasourceRefusedError
+
+    gateway = FannedOutEvidenceGateway(_providers(grants=DenyAllGrants()))
+    with pytest.raises(DatasourceRefusedError):
+        asyncio.run(
+            gateway.retrieve(
+                EvidenceRequest(tenant_id="t", query="orders", sources=(EvidenceSource.ROW,))
+            )
+        )
+
+
+def test_row_family_exhaustion_fails_pull() -> None:
+    """Spent retry budget raises instead of returning a degraded page."""
+    from inquest.foundation.resiliency import ResiliencyError
+    from inquest.runtime.diagnostics import DiagnosticRunner
+
+    base = _providers()
+    failing_port = FailingMcpQuery()
+    runner = DiagnosticRunner(
+        base.grants,
+        base.catalog,
+        base.code_facts,
+        {"shop": failing_port},  # type: ignore[dict-item]
+        {"shop": "crystal-it"},
+        ScriptedQueryBank(),
+        DiagnosticQueryConfig(max_attempts=2, base_delay_s=0.0, jitter_s=0.0),
+    )
+    providers = GatewayProviders(
+        grants=base.grants,
+        code_search=base.code_search,
+        code_facts=base.code_facts,
+        code_tables=base.code_tables,
+        log_search=base.log_search,
+        catalog=base.catalog,
+        corpus=base.corpus,
+        scope=base.scope,
+        table_datasource_id=base.table_datasource_id,
+        log_index=base.log_index,
+        catalog_sources=base.catalog_sources,
+        diagnostic=runner,
+        diagnostic_sources=base.catalog_sources,
+    )
+    gateway = FannedOutEvidenceGateway(providers)
+    with pytest.raises(ResiliencyError):
+        asyncio.run(
+            gateway.retrieve(
+                EvidenceRequest(tenant_id="t", query="orders", sources=(EvidenceSource.ROW,))
+            )
+        )
+    assert failing_port.executed
+
+
+def test_hinted_sources_consult_in_rank_order() -> None:
+    """Hinted catalog sources first in rank order; unknown ids ignored, rest keep order."""
+    from inquest.evidence.fanout import order_hinted_sources
+    from inquest.routing.model import ScopeHint
+
+    def _source(datasource_id: str) -> DatasourceRef:
+        return DatasourceRef(
+            datasource_id=datasource_id,
+            dialect=DatabaseDialect.POSTGRESQL,
+            dsn=SecretStr("postgresql+asyncpg://u:p@localhost/db"),
+        )
+
+    sources = [_source("a"), _source("b"), _source("c")]
+    hints = (
+        ScopeHint(datasource_id="c", rank=2, reason="ref:x"),
+        ScopeHint(datasource_id="b", rank=1, reason="name:b"),
+        ScopeHint(datasource_id="ghost", rank=1, reason="name:ghost"),
+    )
+    assert [s.datasource_id for s in order_hinted_sources(sources, hints)] == ["b", "c", "a"]
+    assert [s.datasource_id for s in order_hinted_sources(sources, ())] == ["a", "b", "c"]

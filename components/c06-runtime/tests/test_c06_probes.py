@@ -1,0 +1,238 @@
+"""C06 probe tests: SELECT 1 and info ping mapping, runners, builders."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from pydantic import SecretStr
+
+from inquest.foundation.secrets.core.refs import SecretRef
+from inquest.profiles.model import ProfilePort, SubjectRef, TenantProfile
+from inquest.profiles.probes import ProbeDefinition, ProbePort, ProbeStatus
+from inquest.runtime import (
+    DatabaseDialect,
+    DatasourceRef,
+    run_database_probe,
+    run_search_probe,
+)
+from inquest.runtime.probes import (
+    DatabaseProbeRunner,
+    SearchProbeRunner,
+    build_database_probe_runner,
+    build_search_probe_runner,
+)
+from tests.doubles import PresetProfiles
+
+
+def _definition(**overrides: object) -> ProbeDefinition:
+    fields: dict[str, object] = {
+        "name": "shop-db",
+        "datasource_id": "shop",
+        "system": "catalog",
+    }
+    fields.update(overrides)
+    return ProbeDefinition(**fields)  # type: ignore[arg-type]
+
+
+def _pg_source() -> DatasourceRef:
+    return DatasourceRef(
+        datasource_id="shop",
+        dialect=DatabaseDialect.POSTGRESQL,
+        dsn=SecretStr("postgresql+asyncpg://u:p@localhost/db"),
+    )
+
+
+def _oracle_source() -> DatasourceRef:
+    return DatasourceRef(
+        datasource_id="shop",
+        dialect=DatabaseDialect.ORACLE,
+        dsn=SecretStr("oracle+oracledb://u:p@localhost/db"),
+    )
+
+
+def _profiles() -> ProfilePort:
+    return PresetProfiles(
+        TenantProfile(
+            tenant_id="t",
+            name="checkout",
+            subjects=(SubjectRef(datasource_id="shop", system="catalog"),),
+            revision="rev-1",
+        )
+    )
+
+
+def _secret(ref: SecretRef) -> SecretStr | None:
+    if ref.key == "datasource/shop":
+        return SecretStr("postgresql+asyncpg://u:p@localhost/db")
+    return None
+
+
+class _OkSearch:
+    async def info(self) -> dict[str, object]:
+        return {"ok": True}
+
+
+class _SlowSearch:
+    async def info(self) -> dict[str, object]:
+        await asyncio.sleep(0.5)
+        return {}
+
+
+class _StubStatus(Exception):
+    def __init__(self, status: int) -> None:
+        super().__init__(f"stub {status}")
+        self.status_code = status
+
+
+def test_database_probe_pass_measures_latency(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A answering database returns PASS with a measured budget."""
+
+    async def _ok(source: DatasourceRef, timeout_s: float) -> None:
+        _ = (source, timeout_s)
+
+    monkeypatch.setattr("inquest.runtime.probes._select_postgres", _ok)
+    result = asyncio.run(run_database_probe("shop-db", _pg_source(), 5.0))
+    assert result.status is ProbeStatus.PASS
+    assert result.probe == "shop-db"
+    assert result.latency_ms is not None and result.latency_ms >= 0
+    assert result.detail == "ok"
+
+
+def test_database_probe_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An over-budget SELECT maps to TIMEOUT, never an error."""
+
+    async def _slow(source: DatasourceRef, timeout_s: float) -> None:
+        _ = (source, timeout_s)
+        await asyncio.sleep(0.5)
+
+    monkeypatch.setattr("inquest.runtime.probes._select_postgres", _slow)
+    result = asyncio.run(run_database_probe("shop-db", _pg_source(), 0.01))
+    assert result.status is ProbeStatus.TIMEOUT
+    assert result.detail == "timeout"
+
+
+def test_database_probe_auth_is_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Credential refusal is definitively unhealthy, not unknown."""
+
+    async def _denied(source: DatasourceRef, timeout_s: float) -> None:
+        _ = (source, timeout_s)
+        raise PermissionError("bad password")
+
+    monkeypatch.setattr("inquest.runtime.probes._select_postgres", _denied)
+    result = asyncio.run(run_database_probe("shop-db", _pg_source(), 5.0))
+    assert result.status is ProbeStatus.FAIL
+    assert result.detail == "auth_failed"
+
+
+def test_database_probe_unavailable_is_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refused connections are unhealthy with the kind attached."""
+
+    async def _down(source: DatasourceRef, timeout_s: float) -> None:
+        _ = (source, timeout_s)
+        raise ConnectionError("refused")
+
+    monkeypatch.setattr("inquest.runtime.probes._select_postgres", _down)
+    result = asyncio.run(run_database_probe("shop-db", _pg_source(), 5.0))
+    assert result.status is ProbeStatus.FAIL
+    assert result.detail == "unavailable"
+
+
+def test_database_probe_oracle_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Oracle dialects ride the sync bridge instead of the async engine."""
+    called: list[str] = []
+
+    def _oracle(source: DatasourceRef) -> None:
+        called.append(source.datasource_id)
+
+    monkeypatch.setattr("inquest.runtime.probes._select_oracle_sync", _oracle)
+    result = asyncio.run(run_database_probe("shop-db", _oracle_source(), 5.0))
+    assert result.status is ProbeStatus.PASS
+    assert called == ["shop"]
+
+
+def test_search_probe_pass() -> None:
+    """An answering cluster returns PASS with latency."""
+    result = asyncio.run(run_search_probe("logs", _OkSearch(), 5.0))  # type: ignore[arg-type]
+    assert result.status is ProbeStatus.PASS
+    assert result.detail == "ok"
+    assert result.latency_ms is not None and result.latency_ms >= 0
+
+
+def test_search_probe_timeout() -> None:
+    """A slow info ping maps to TIMEOUT."""
+    result = asyncio.run(run_search_probe("logs", _SlowSearch(), 0.01))  # type: ignore[arg-type]
+    assert result.status is ProbeStatus.TIMEOUT
+
+
+def test_search_probe_auth_is_fail() -> None:
+    """A 401 from the cluster is unhealthy, not unknown."""
+
+    class _Denied:
+        async def info(self) -> dict[str, object]:
+            raise _StubStatus(401)
+
+    result = asyncio.run(run_search_probe("logs", _Denied(), 5.0))  # type: ignore[arg-type]
+    assert result.status is ProbeStatus.FAIL
+    assert result.detail == "auth_failed"
+
+
+def test_search_probe_never_raises() -> None:
+    """Unexpected backend shapes return a status instead of raising."""
+
+    class _Boom:
+        async def info(self) -> dict[str, object]:
+            raise RuntimeError("boom")
+
+    result = asyncio.run(run_search_probe("logs", _Boom(), 5.0))  # type: ignore[arg-type]
+    assert result.status is ProbeStatus.FAIL
+
+
+def test_database_runner_resolves_and_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The runner resolves the ref through profiles plus secrets, then probes."""
+
+    async def _ok(source: DatasourceRef, timeout_s: float) -> None:
+        _ = (source, timeout_s)
+
+    monkeypatch.setattr("inquest.runtime.probes._select_postgres", _ok)
+    runner = DatabaseProbeRunner(_profiles(), _secret, "t", "checkout")
+    assert isinstance(runner, ProbePort)
+    result = runner.run(_definition())
+    assert result.status is ProbeStatus.PASS
+    assert result.probe == "shop-db"
+
+
+def test_database_runner_unknown_on_missing_profile() -> None:
+    """No profile in scope cannot attempt; UNKNOWN names the configuration gap."""
+    runner = DatabaseProbeRunner(PresetProfiles(), _secret, "t", "checkout")
+    result = runner.run(_definition())
+    assert result.status is ProbeStatus.UNKNOWN
+    assert result.detail == "unconfigured"
+
+
+def test_database_runner_unknown_on_missing_secret() -> None:
+    """A missing DSN secret cannot attempt; UNKNOWN, never a traceback."""
+
+    def _missing(ref: SecretRef) -> SecretStr | None:
+        _ = ref
+        return None
+
+    runner = DatabaseProbeRunner(_profiles(), _missing, "t", "checkout")
+    result = runner.run(_definition())
+    assert result.status is ProbeStatus.UNKNOWN
+
+
+def test_search_runner_passes() -> None:
+    """The search runner pings the cluster and reports the outcome."""
+    runner = SearchProbeRunner(_OkSearch())  # type: ignore[arg-type]
+    assert isinstance(runner, ProbePort)
+    result = runner.run(_definition(name="logs", datasource_id="logs", system="cluster"))
+    assert result.status is ProbeStatus.PASS
+
+
+def test_builders_return_ports() -> None:
+    """Builders wire dependencies into port implementations."""
+    db_runner = build_database_probe_runner(_profiles(), _secret, "t", "checkout")
+    search_runner = build_search_probe_runner(_OkSearch())  # type: ignore[arg-type]
+    assert isinstance(db_runner, ProbePort)
+    assert isinstance(search_runner, ProbePort)
