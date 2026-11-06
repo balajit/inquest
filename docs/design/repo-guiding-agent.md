@@ -32,8 +32,8 @@ The router closes exactly this gap: frame in, ranked starting services out, hint
 
 **Non-Goals:**
 
-- MCP server for repo-graph tools — deferred to a later task (R9); tools ship in-process only.
 - Google provider for tool calling — excluded until driver parity (R6).
+- Capability grants and audit logging on the MCP server — not yet; calls are tenant-scoped reads only.
 - Static repo inventory — v1 reads an operator-provided snapshot (content-hash versioned); a table arrives only if the snapshot needs history.
 - Multi-service fan-out planning, ownership inference, dependency-graph routing — the agent ranks starting points; traversal stays with C05/C07.
 - Database-backed signals (catalog volumes, log shapes, grant maps) — excluded by the source-only run scope; the signal set grows when Oracle/logs land.
@@ -184,9 +184,9 @@ Step zero calls `route`, resolves repo hints to gateway scope via `resolve_scope
 
 Each routed turn writes one `routing_decision` row per engine that ran, keyed `(tenant_id, investigation_id, turn_index, strategy)` (`RoutingDecisionStorePort`, `DbRoutingDecisionStore`, migration `0008`). Rows store the engine's repo hints (not resolved scope — resolution is deterministic from the digest-pinned snapshot). Agentic mode writes the LLM row (engine of record) plus the deterministic control row over the same frame and inventory digest; deterministic mode writes one row; no router means no rows. Agentic rows also record the tool-call sequence (names plus arguments, never message text) for replay. Writes are best-effort — failure logs `routing decision unwritten` with traceback and the turn continues blind, because routing must never gate the investigation. A missing row means unwritten, and replaying the same engine key returns the recorded hints unchanged.
 
-### R9: Repo-graph tools ship in-process; MCP server is deferred
+### R9: Repo-graph tools ship in-process and over MCP
 
-The tool implementations in R6 are plain functions over cached registry plus route-map artifacts, called directly by `RepoGuidingAgent.route`. No MCP transport, no new service, no new auth surface. A later task may expose the same functions as an MCP server (`repos.list`, `owns.lookup`, `services.neighbors`, and peers) for external agents; that task owns the transport, capability grants, and audit logging. Until then, tools are in-process only and never leave the routing call.
+The tool implementations in R6 are plain functions over cached registry plus route-map artifacts, called directly by `RepoGuidingAgent.route`. The same nine reads are also served externally by `routing/mcp_server.py`: stdio for spawned use and SSE (`GET /sse` plus `POST /messages`) for networked use, both speaking JSON-RPC with the protocol version the handshake announces. Every tool takes a required `tenant_id` that scopes inventory, route-map, and detail reads; `submit_repo_ranking` is judge-terminal and never exposed. No capability grants or audit logging yet — a later task owns that surface.
 
 ### R10: Curated text stays curated; services and edges never rewrite it
 
