@@ -17,6 +17,7 @@ from dataclasses import field as dc_field
 from pydantic import BaseModel, ConfigDict, Field
 from tree_sitter import Node
 
+from inquest.code_intel.capabilities import CapabilityDescriptor
 from inquest.code_intel.grammars import LanguageName, get_parser
 from inquest.code_intel.java.boundary import ServerMapping
 
@@ -331,4 +332,18 @@ def extract_python_boundary(path: str, text: str) -> PythonBoundaryResult:
     return PythonBoundaryResult(servers=tuple(servers), calls=tuple(calls))
 
 
-__all__ = ["PythonBoundaryResult", "PythonCallSite", "extract_python_boundary"]
+__all__ = [
+    "PythonBoundaryResult",
+    "PythonCallSite",
+    "SUPPORTS",
+    "extract_python_boundary",
+]
+
+
+SUPPORTS = CapabilityDescriptor(
+    languages=("python",),
+    servers=("fastapi", "starlette", "flask", "aiohttp"),
+    clients=("httpx", "requests"),
+    kinds=("route", "client", "server"),
+)
+"""What this extractor understands. The registry aggregates it; never hand-edit elsewhere."""

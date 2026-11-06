@@ -20,8 +20,11 @@ htmlcov/
 tmp/
 logs/
 
-# Operator material (gitignored by contract; estate identifiers live here only, never in the repo)
-operator/
+# Operator material (gitignored by contract; estate identifiers live here only, never in the repo).
+# Anchored to root on purpose: a bare "operator/" pattern would also swallow
+# src/inquest/operator/ (the C00 package), which must stay tracked.
+# See recommendations log 2026-11-07 entry for the incident.
+/operator/
 
 # OS / editor
 .DS_Store

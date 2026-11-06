@@ -292,19 +292,26 @@ This document. The agent contract, the gateway seam, and the measurement story l
 
 - C02 turn-loop note: planner step-zero call when that slice lands (no turn-row change).
 - C04 gateway work: `scope_hints` field, hint-ordered fan-out, and the equality suites when the gateway slice lands.
-- `docs/plans/recommendations.log`: design `PLANNED` now, `IMPLEMENTED` with gate counts at build.
+- `docs/plans/recommendations.md`: design `PLANNED` now, `IMPLEMENTED` with gate counts at build.
 
 ### `docs/architecture/component-build-map.md` changes
 
 None. The router is pre-reasoning orchestration over existing seams (C08 frames in, C04 pulls out); it adds no component edge. If the LLM rerank lands, it consumes the Phase 0 port — still no map change.
 
-## Measurement (100-question set over a 15-repo inventory)
+## Measurement
 
-Repo-first cutover, inventory digest `4ccff59c346035f8` (descriptions included):
+### Historical baseline — 100-question set over a 15-repo inventory (pre-R6, archived)
+
+Repo-first cutover, inventory digest `4ccff59c346035f8` (descriptions included). Not comparable with later runs: different question set, different inventory shape, no tools, description-based prompt.
 
 - Deterministic ranker: **21/100** top-k. Accurate 8/20, fuzzy 3/70, fake 10/10 (empty answers where ungrounded, including both referenced fakes).
 - LLM judge (temperature 0, approved repo prompt): **17/100**. Accurate 5/20, fuzzy 2/70, fake 10/10. Zero `routing dropped unknown` warnings across 100 calls — the judge stayed inside the inventory vocabulary. Typical route_ms 300–1200.
 - Description signal: the only verdict change versus the no-description baseline (22/100) is one lexically ambiguous question (two repos own the two queried nouns). Before, the expected repo won a 10-point tie on `repo_root` sort luck; description reinforcement on competing repos moves it to rank 5. Recorded as ambiguity, not tuned around. No other question flips either way; the description signal adds recall (more repos fire) with no further verdict movement.
+
+### Current — R6 tool loop (operator cvg-2 set, 60 questions, 11-repo inventory)
+
+- Deterministic ranker: **46/60**. LLM judge (gpt-4.1 via Azure, full tool set): **56/60**. Combined verdicts 102/120.
+- First multi-turn tool use observed live (owns.lookup chains, parallel repos.get calls); the Azure wire-shape fix for tool history was forced by this run.
 
 ## Risks / Trade-offs
 

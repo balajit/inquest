@@ -503,7 +503,7 @@ D4 and the risks section point at this design doc, closing the recorded follow-u
 
 The boundary contract names this design doc as the vocabulary record and keeps batch intake as the remaining deferred follow-up. One paragraph, no restructuring.
 
-### `docs/plans/recommendations.log`
+### `docs/plans/recommendations.md`
 
 **Audience:** Session continuity.
 

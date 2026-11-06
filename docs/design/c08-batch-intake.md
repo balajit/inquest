@@ -202,7 +202,7 @@ Two forward pointers, no rewrites: the non-goals line naming batch intake as def
 
 The batch-deferred line points here and records the landed shape (separate port, two passes, sequential, no migration) in one paragraph. The vocabulary paragraph stays untouched.
 
-### `docs/plans/recommendations.log`
+### `docs/plans/recommendations.md`
 
 The OPEN batch entry moves to PLANNED on design landing, then IMPLEMENTED with gate counts when the build lands. No other entries change.
 

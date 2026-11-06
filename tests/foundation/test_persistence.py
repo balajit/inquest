@@ -59,6 +59,15 @@ def test_bases_split_chains() -> None:
         "probe_run",
         "dispatch_intent",
         "advisory_input",
+        "operator",
+        "tenant",
+        "inquest_user",
+        "tenant_membership",
+        "operator_record",
+        "application_profile",
+        "tenant_credential",
+        "tenant_key",
+        "profile_change",
     }
     assert set(InvestigationsBase.metadata.tables) == {
         "outbox",

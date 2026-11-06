@@ -12,6 +12,8 @@ import re
 import yaml  # type: ignore[import-untyped]
 from pydantic import BaseModel, ConfigDict, Field
 
+from inquest.code_intel.capabilities import CapabilityDescriptor
+
 _SECRET_KEY_RE = re.compile(
     r"(secret|passwd|password|pwd|token|api[_-]?key|client[_-]?secret"
     r"|private[_-]?key|credential)",
@@ -142,6 +144,7 @@ def resolve_placeholder(value: str, lookup: dict[str, str]) -> tuple[str, str]:
 __all__ = [
     "CodeConfigDocument",
     "ConfigEntry",
+    "SUPPORTS",
     "merge_configs",
     "order_configs",
     "parse_properties",
@@ -149,3 +152,10 @@ __all__ = [
     "redact_value",
     "resolve_placeholder",
 ]
+
+
+SUPPORTS = CapabilityDescriptor(
+    config_formats=("properties", "yaml"),
+    kinds=("config-key",),
+)
+"""What this extractor understands. The registry aggregates it; never hand-edit elsewhere."""

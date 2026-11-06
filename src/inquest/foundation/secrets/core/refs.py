@@ -14,3 +14,6 @@ class SecretRef(BaseModel):
     version: str | None = Field(
         default=None, description="Store version, when the store supports it."
     )
+    tenant_id: str = Field(
+        default="", description="Owning tenant for tenant-scoped stores; empty means unscoped."
+    )

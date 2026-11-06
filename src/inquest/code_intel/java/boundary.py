@@ -18,6 +18,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 from tree_sitter import Node
 
+from inquest.code_intel.capabilities import CapabilityDescriptor
 from inquest.code_intel.grammars import LanguageName, get_parser
 
 _MAPPING_ANNOTATIONS = frozenset(
@@ -1518,4 +1519,15 @@ __all__ = [
     "TypeDecl",
     "extract_java_boundary",
     "extract_java_boundary_fallback",
+    "SUPPORTS",
 ]
+
+
+SUPPORTS = CapabilityDescriptor(
+    languages=("java",),
+    servers=("spring-mvc", "jax-rs"),
+    clients=("microprofile-restclient", "feign", "rest-template", "bean", "soap"),
+    doc_annotations=("springfox", "microprofile-openapi", "springdoc-hidden"),
+    kinds=("route", "client", "server", "config-binding"),
+)
+"""What this extractor understands. The registry aggregates it; never hand-edit elsewhere."""

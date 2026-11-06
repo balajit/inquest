@@ -30,6 +30,7 @@ from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from inquest.code_intel.capabilities import CapabilityDescriptor
 from inquest.code_intel.model import (
     ColumnSchema,
     DbOperationRef,
@@ -589,8 +590,16 @@ __all__ = [
     "CodeTableLinkRequest",
     "CodeTableLinkResult",
     "CodeTableLinkService",
+    "SUPPORTS",
     "is_link_table",
     "link_tables",
     "parse_ddl",
     "rank_hubs",
 ]
+
+
+SUPPORTS = CapabilityDescriptor(
+    ddl_dialects=("generic-create-table",),
+    kinds=("table", "column", "foreign-key"),
+)
+"""What this extractor understands. The registry aggregates it; never hand-edit elsewhere."""

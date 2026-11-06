@@ -43,7 +43,7 @@ Innate knowledge is stale until verified. Check docs, code, and live behavior be
 - Operator run material (tenant profiles, seed artifacts, probe outputs) stays in the operator directory and never enters the repo. Reference operator findings only as anonymized successors.
 - Analyzed external systems are referenced by technology/role only — never names, hosts, schemas, or paths — unless the owner gives explicit per-instance direction recorded in the session log.
 - No external repository or source identifiers in inquest documentation, ever. Paths, repo names, org names, hostnames, URLs, and datasource names stay out of `docs/`, READMEs, the diary, the ledger, code comments, and log messages — role descriptions only, with no pointer back. Override records note the direction's date, scope, and reason; the literal strings are never written down.
-- Recommendations ledger: `docs/plans/recommendations.log`, one line per item, `[YYYY-MM-DD] (STATUS) Title — detail. Source: <session>.` Statuses `OPEN → PLANNED → IMPLEMENTED → DECLINED`. Created on first entry; every session closes with no item in a third state.
+- Recommendations ledger: `docs/plans/recommendations.md`, one line per item, `[YYYY-MM-DD] (STATUS) Title — detail. Source: <session>.` Statuses `OPEN → PLANNED → IMPLEMENTED → DECLINED`. Created on first entry; every session closes with no item in a third state.
 
 ## Naming conventions
 
