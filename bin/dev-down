@@ -1,0 +1,34 @@
+#!/bin/bash
+# Stop dev backends. Pass -v/--volumes to also drop local pg/es data.
+# Compose interpolation needs the pg credentials: --env-file PATH or INV_ENV_FILE.
+# Usage: bin/dev-down [--env-file PATH] [-v|--volumes]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+COMPOSE="$ROOT/docker/docker-compose.dev.yml"
+ENV_FILE="${INV_ENV_FILE:-}"
+VOLUMES=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --env-file) ENV_FILE="$2"; shift 2 ;;
+    -v|--volumes) VOLUMES=1; shift ;;
+    -h|--help) echo "Usage: bin/dev-down [--env-file PATH] [-v|--volumes]"; exit 0 ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -n "$ENV_FILE" ]]; then
+  if [[ ! -f "$ENV_FILE" ]]; then echo "env file not found: $ENV_FILE" >&2; exit 2; fi
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+
+if [[ "$VOLUMES" == "1" ]]; then
+  docker compose -f "$COMPOSE" down --volumes
+else
+  docker compose -f "$COMPOSE" down
+fi
+echo "stopped"

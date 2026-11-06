@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from tree_sitter import Node, Parser
+from tree_sitter import Node
 
 from inquest.code_intel.facts import CallEdge, FieldAccess
 from inquest.code_intel.grammars import LanguageName, get_parser
@@ -130,7 +130,6 @@ def resolve_java(
     Files are (path, text) in walk order; only symbols from those paths feed
     the index. Output is file order, then line order, then discovery order.
     """
-    parser: Parser = get_parser(LanguageName.JAVA)
     types = _index_types(symbols)
     callers: dict[tuple[str, str, int], SymbolRef] = {}
     type_refs: dict[tuple[str, str], SymbolRef] = {}
@@ -142,7 +141,10 @@ def resolve_java(
     outcome = _Outcome()
     for order, (path, text) in enumerate(files):
         data = text.encode("utf-8")
-        root = parser.parse(data).root_node
+        # Fresh parser per file plus a held tree: nodes borrow from it, and
+        # dropping the temporary is use-after-free (intermittent segfaults).
+        tree = get_parser(LanguageName.JAVA).parse(data)
+        root = tree.root_node
         file_ctx = _FileCtx(path=path, data=data, order=order, package=_package(data, root))
         for (symbol_path, qualified, start_line), ref in callers.items():
             if symbol_path == path:

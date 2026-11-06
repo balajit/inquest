@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 
+from inquest.foundation.context import scoped
 from inquest.foundation.http.core.blocking import run_blocking
 from inquest.foundation.logging import get_logger
 from inquest.foundation.telemetry import timed, traced
@@ -172,6 +173,11 @@ class IntakeService:
     @traced("intake.accept")
     @timed("intake.accept")
     async def accept(self, request: IntakeRequest) -> IntakeJob:
+        """Frame the problem, validate one intent, triage to one job, record both rows."""
+        with scoped(tenant=request.tenant_id.strip() or None):
+            return await self._accept(request)
+
+    async def _accept(self, request: IntakeRequest) -> IntakeJob:
         """Frame the problem, validate one intent, triage to one job, record both rows."""
         logger.debug(
             "intake accept requested tenant_id=%s problem_chars=%d",

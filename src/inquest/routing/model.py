@@ -35,9 +35,29 @@ class RepoEntry(BaseModel):
     owns: tuple[str, ...] = Field(
         default=(), description="Owned nouns: tables, queues, API prefixes."
     )
-    aliases: tuple[str, ...] = Field(
-        default=(), description="Curated alternate names; asserted, never mined."
+    exposed_paths: tuple[str, ...] = Field(
+        default=(), description="Served route templates; functionality signal."
     )
+    aliases: tuple[str, ...] = Field(
+        default=(), description="Deprecated, ignored by routing; kept for reads only."
+    )
+    summary: str = Field(default="", description="What the repo does, max 50 words.")
+    responsibilities: str = Field(
+        default="", description="What the repo owns operationally, curated text."
+    )
+    workflows: str = Field(
+        default="", description="Key transactional flows the repo handles, curated text."
+    )
+
+
+class RepoHint(BaseModel):
+    """One ranked repo. The loop resolves repo_root to gateway datasource_ids."""
+
+    model_config = ConfigDict(frozen=True)
+
+    repo_root: str = Field(min_length=1, description="Ranked repo anchor.")
+    rank: int = Field(ge=1, description="1-based position in this answer.")
+    reason: str = Field(min_length=1, description="Which signals fired, in one line.")
 
 
 class ScopeHint(BaseModel):
@@ -69,12 +89,12 @@ class RoutingRequest(BaseModel):
 
 
 class RoutingResult(BaseModel):
-    """One routing answer. Ordered hints; empty means route blind."""
+    """One routing answer. Ordered repo hints; empty means route blind."""
 
     model_config = ConfigDict(frozen=True)
 
     tenant_id: str = Field(min_length=1, description="Owning tenant, always enforced.")
-    hints: tuple[ScopeHint, ...] = Field(default=(), description="Ranked, may be empty.")
+    hints: tuple[RepoHint, ...] = Field(default=(), description="Ranked, may be empty.")
     strategy: RoutingStrategy = Field(
         default="deterministic", description="Which engine produced the hints."
     )
@@ -97,15 +117,21 @@ class RoutingDecision(BaseModel):
     inventory_digest: str = Field(
         default="", description="Snapshot hash; equal digests prove paired rows."
     )
-    hints: tuple[ScopeHint, ...] = Field(default=(), description="Ranked, may be empty.")
+    hints: tuple[RepoHint, ...] = Field(default=(), description="Ranked, may be empty.")
 
 
 @runtime_checkable
 class RepoGuidingAgentPort(Protocol):
-    """Rank starting services. Deterministic: same frame plus inventory, same ranking."""
+    """Rank starting repos. Deterministic: same frame plus inventory, same ranking."""
 
     async def route(self, request: RoutingRequest) -> RoutingResult:
-        """Return ranked candidates with reasons. Empty hints means route blind."""
+        """Return ranked repos with reasons. Empty hints means route blind."""
+        ...
+
+    async def resolve_scope(
+        self, tenant_id: str, hints: tuple[RepoHint, ...]
+    ) -> tuple[ScopeHint, ...]:
+        """Resolve repo hints to gateway datasource hints, in repo rank order."""
         ...
 
 
@@ -133,6 +159,7 @@ class RepoInventoryPort(Protocol):
 __all__ = [
     "RepoEntry",
     "RepoGuidingAgentPort",
+    "RepoHint",
     "RepoInventoryError",
     "RepoInventoryPort",
     "RoutingDecision",

@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from inquest.foundation.logging import get_logger
-from inquest.routing.model import RoutingDecision, ScopeHint
+from inquest.routing.model import RepoHint, RoutingDecision
 from inquest.routing.persistence.models import RoutingDecisionRow
 
 logger = get_logger(__name__)
@@ -22,7 +22,7 @@ def _decision_to_domain(row: RoutingDecisionRow) -> RoutingDecision:
         strategy=row.strategy,  # type: ignore[arg-type]
         model=row.model,
         inventory_digest=row.inventory_digest,
-        hints=tuple(ScopeHint.model_validate(hint) for hint in row.hints),
+        hints=tuple(RepoHint.model_validate(hint) for hint in row.hints),
     )
 
 

@@ -17,12 +17,16 @@ dependencies = [
   "asyncpg>=0.29",
   "httpx>=0.27",
   "oracledb>=2.0",
-  "tree-sitter>=0.26.0",
+  "tree-sitter>=0.25.1,<0.26.0",
+  # tree-sitter 0.26.0 segfaults (exit 139, no Python traceback) on real
+  # Java sources through the boundary walk; 0.25.x parses them cleanly.
+  # Revisit the upper bound only with the estate probe green.
   "tree-sitter-python>=0.25.0",
   "tree-sitter-java>=0.23.5",
   "elasticsearch[async]>=8.12,<9",
   "fastapi>=0.162.0",
   "uvicorn>=0.54.0",
+  "pyyaml>=6.0.3",
 ]
 
 [build-system]

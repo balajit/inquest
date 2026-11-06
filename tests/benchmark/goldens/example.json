@@ -46,7 +46,7 @@
       ],
       "repo_root": "shop/checkout",
       "service_names": [
-        "checkout-service"
+        "checkout-handler"
       ]
     },
     {
@@ -59,8 +59,8 @@
       ],
       "repo_root": "shop/pricing",
       "service_names": [
-        "pricing-service",
-        "premiums-service"
+        "pricing-engine",
+        "premiums-engine"
       ]
     }
   ]

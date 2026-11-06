@@ -14,6 +14,8 @@ from inquest.foundation.llm.core.model import (
     ChatMessage,
     CompletionRequest,
     CompletionResult,
+    LlmTool,
+    LlmToolCall,
 )
 from inquest.foundation.logging import get_logger
 from inquest.foundation.resiliency import (
@@ -83,9 +85,61 @@ def _as_int(value: object) -> int | None:
     return value if isinstance(value, int) else None
 
 
-def openai_messages(messages: tuple[ChatMessage, ...]) -> list[dict[str, str]]:
-    """Map chat messages to the OpenAI-compatible wire shape. Text only."""
-    return [{"role": message.role.value, "content": message.content} for message in messages]
+def openai_messages(messages: tuple[ChatMessage, ...]) -> list[dict[str, object]]:
+    """Map chat messages to the OpenAI-compatible wire shape.
+
+    Assistant turns echo their requested tool calls; tool turns carry the
+    answered call id. Without both, providers reject multi-turn tool history.
+    """
+    mapped: list[dict[str, object]] = []
+    for message in messages:
+        entry: dict[str, object] = {"role": message.role.value, "content": message.content}
+        if message.tool_calls:
+            entry["tool_calls"] = [
+                {
+                    "id": call.call_id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments},
+                }
+                for call in message.tool_calls
+            ]
+        if message.call_id:
+            entry["tool_call_id"] = message.call_id
+        mapped.append(entry)
+    return mapped
+
+
+def openai_tools(tools: tuple[LlmTool, ...]) -> list[dict[str, object]]:
+    """Map tool definitions to the OpenAI-compatible wire shape. Schema only."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters,
+            },
+        }
+        for tool in tools
+    ]
+
+
+def openai_tool_calls(message: dict[str, object] | None) -> tuple[LlmToolCall, ...]:
+    """Parse OpenAI-compatible tool calls. Empty when the model answered text."""
+    if message is None:
+        return ()
+    raw_calls = _as_list(message.get("tool_calls")) or []
+    calls: list[LlmToolCall] = []
+    for raw in raw_calls:
+        entry = _as_dict(raw) or {}
+        function = _as_dict(entry.get("function")) or {}
+        name = _as_str(function.get("name")) or ""
+        arguments = _as_str(function.get("arguments")) or "{}"
+        if not name:
+            continue
+        call_id = _as_str(entry.get("id")) or ""
+        calls.append(LlmToolCall(name=name, arguments=arguments, call_id=call_id))
+    return tuple(calls)
 
 
 def openai_result(payload: object, *, provider: str, model: str) -> CompletionResult:
@@ -96,18 +150,19 @@ def openai_result(payload: object, *, provider: str, model: str) -> CompletionRe
     message = _as_dict(first.get("message")) if first is not None else None
     text = _as_str(message.get("content")) if message is not None else None
     usage = _as_dict(body.get("usage")) if body is not None else None
-    if first is None or text is None:
+    if first is None or (text is None and not openai_tool_calls(message)):
         raise ResiliencyError(FailureKind.UNAVAILABLE, f"{provider} malformed body")
     input_tokens = _as_int(usage.get("prompt_tokens")) if usage is not None else None
     output_tokens = _as_int(usage.get("completion_tokens")) if usage is not None else None
     stop = _as_str(first.get("finish_reason"))
     return CompletionResult(
-        text=text,
+        text=text or "",
         input_tokens=input_tokens or 0,
         output_tokens=output_tokens or 0,
         model=model,
         provider=provider,
         stop_reason=stop or "",
+        tool_calls=openai_tool_calls(message),
     )
 
 
@@ -132,16 +187,20 @@ class OpenAICompletionClient:
             request.temperature if request.temperature is not None else self._resolved.temperature
         )
         logger.debug(
-            "llm completion requested provider=openai model=%s messages=%d",
+            "llm completion requested provider=openai model=%s messages=%d tools=%d",
             model,
             len(request.messages),
+            len(request.tools),
         )
-        body = {
+        body: dict[str, object] = {
             "model": model,
             "messages": openai_messages(request.messages),
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
+        if request.tools:
+            body["tools"] = openai_tools(request.tools)
+            body["tool_choice"] = request.tool_choice
         try:
             response = await fetch(
                 self._client,
@@ -179,5 +238,7 @@ __all__ = [
     "llm_retry_after_s",
     "openai_messages",
     "openai_result",
+    "openai_tool_calls",
+    "openai_tools",
     "raise_for_llm_status",
 ]

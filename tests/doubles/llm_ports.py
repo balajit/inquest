@@ -5,15 +5,24 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 
-from inquest.foundation.llm.core.model import CompletionRequest, CompletionResult
+from inquest.foundation.llm.core.model import (
+    CompletionRequest,
+    CompletionResult,
+    LlmToolCall,
+)
 from inquest.foundation.llm.interface import LlmCompletionPort
 
 
 class ScriptedLlmCompletion:
     """Completion port fake keyed by nothing. Records requests, replays text."""
 
-    def __init__(self, text: str = "scripted completion") -> None:
+    def __init__(
+        self,
+        text: str = "scripted completion",
+        tool_calls: tuple[LlmToolCall, ...] = (),
+    ) -> None:
         self._text = text
+        self._tool_calls = tool_calls
         self.calls: list[CompletionRequest] = []
 
     async def complete(self, request: CompletionRequest) -> CompletionResult:
@@ -27,6 +36,7 @@ class ScriptedLlmCompletion:
             model=request.model or "scripted",
             provider="scripted",
             stop_reason="stop",
+            tool_calls=self._tool_calls,
         )
 
 

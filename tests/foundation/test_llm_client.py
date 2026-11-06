@@ -139,6 +139,66 @@ def test_openai_maps_body_and_result() -> None:
     _run(scenario())
 
 
+def test_openai_carries_tool_history_ids() -> None:
+    """Assistant turns echo tool calls; tool turns carry the answered call id."""
+    from inquest.foundation.llm.core.model import LlmToolCall
+
+    async def scenario() -> None:
+        client, seen = _client(
+            lambda request: _ok(
+                {
+                    "choices": [
+                        {
+                            "message": {"content": "done"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 2},
+                }
+            )
+        )
+        request = CompletionRequest(
+            messages=(
+                ChatMessage(role=ChatRole.USER, content="rank these repos"),
+                ChatMessage(
+                    role=ChatRole.ASSISTANT,
+                    content="calling owns.lookup",
+                    tool_calls=(
+                        LlmToolCall(
+                            name="owns.lookup",
+                            arguments='{"noun": "orders"}',
+                            call_id="call_abc123",
+                        ),
+                    ),
+                ),
+                ChatMessage(
+                    role=ChatRole.TOOL,
+                    content='{"repos": []}',
+                    call_id="call_abc123",
+                ),
+            )
+        )
+        result = await client.complete(request)
+        assert result.text == "done"
+        body = json.loads(seen[0].content.decode())
+        assistant = body["messages"][1]
+        assert assistant["tool_calls"] == [
+            {
+                "id": "call_abc123",
+                "type": "function",
+                "function": {"name": "owns.lookup", "arguments": '{"noun": "orders"}'},
+            }
+        ]
+        tool = body["messages"][2]
+        assert tool == {
+            "role": "tool",
+            "content": '{"repos": []}',
+            "tool_call_id": "call_abc123",
+        }
+
+    _run(scenario())
+
+
 def test_anthropic_moves_system_top_level() -> None:
     """System messages ride the top-level system field, not the turns."""
 

@@ -1,4 +1,4 @@
-"""Question loading. Operator files in, frozen values out, never committed."""
+"""Question loading. External files in, frozen values out; files stay outside the repo."""
 
 from __future__ import annotations
 
@@ -73,13 +73,13 @@ def example_inventory() -> list[RepoEntry]:
     return [
         RepoEntry(
             repo_root="shop/checkout",
-            service_names=("checkout-service",),
+            service_names=("checkout-handler",),
             datasource_ids=("shop",),
             owns=("orders", "cart"),
         ),
         RepoEntry(
             repo_root="shop/pricing",
-            service_names=("pricing-service", "premiums-service"),
+            service_names=("pricing-engine", "premiums-engine"),
             datasource_ids=("pricing", "premiums"),
             owns=("price_rule",),
         ),

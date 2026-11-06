@@ -54,11 +54,12 @@ def language_for_path(path: str) -> LanguageName:
     return language
 
 
-_PARSERS: dict[LanguageName, Parser] = {}
-
-
 def get_parser(name: LanguageName) -> Parser:
-    """One cached parser per language. Callers use one thread at a time."""
-    if name not in _PARSERS:
-        _PARSERS[name] = Parser(get_language(name))
-    return _PARSERS[name]
+    """One fresh parser per call. Languages stay cached; parsers never share.
+
+    Reusing a single tree-sitter Parser across parses segfaults the process
+    after dozens of files (no Python exception, exit 139), so every parse
+    takes its own Parser. Callers must also hold the returned tree for the
+    whole walk: nodes borrow from it.
+    """
+    return Parser(get_language(name))

@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 
 from inquest.foundation.http.core.fetch import fetch
 from inquest.foundation.llm.config import ResolvedLlm
-from inquest.foundation.llm.core.model import ChatRole, CompletionRequest, CompletionResult
+from inquest.foundation.llm.core.model import (
+    ChatRole,
+    CompletionRequest,
+    CompletionResult,
+    LlmTool,
+    LlmToolCall,
+)
 from inquest.foundation.llm.core.openai import (
     _as_dict,
     _as_int,
@@ -44,9 +52,10 @@ class AnthropicCompletionClient:
             request.temperature if request.temperature is not None else self._resolved.temperature
         )
         logger.debug(
-            "llm completion requested provider=anthropic model=%s messages=%d",
+            "llm completion requested provider=anthropic model=%s messages=%d tools=%d",
             model,
             len(request.messages),
+            len(request.tools),
         )
         system_parts = [m.content for m in request.messages if m.role is ChatRole.SYSTEM]
         turns = [
@@ -62,6 +71,11 @@ class AnthropicCompletionClient:
         }
         if system_parts:
             body["system"] = "\n\n".join(system_parts)
+        if request.tools:
+            body["tools"] = _anthropic_tool_defs(request.tools)
+            body["tool_choice"] = (
+                {"type": "any"} if request.tool_choice == "required" else {"type": "auto"}
+            )
         try:
             response = await fetch(
                 self._client,
@@ -97,6 +111,23 @@ class AnthropicCompletionClient:
         return key
 
 
+def _anthropic_tools(blocks: list[object]) -> tuple[LlmToolCall, ...]:
+    """Parse Anthropic tool_use blocks. Empty when the model answered text."""
+    calls: list[LlmToolCall] = []
+    for block in blocks:
+        entry = _as_dict(block) or {}
+        if entry.get("type") != "tool_use":
+            continue
+        name = _as_str(entry.get("name")) or ""
+        if not name:
+            continue
+        raw_input = entry.get("input")
+        arguments = json.dumps(raw_input) if isinstance(raw_input, dict) else "{}"
+        call_id = _as_str(entry.get("id")) or ""
+        calls.append(LlmToolCall(name=name, arguments=arguments, call_id=call_id))
+    return tuple(calls)
+
+
 def _anthropic_result(payload: object, *, model: str) -> CompletionResult:
     """Parse an Anthropic messages body. Malformed bodies fail closed."""
     body = _as_dict(payload)
@@ -120,7 +151,20 @@ def _anthropic_result(payload: object, *, model: str) -> CompletionResult:
         model=model,
         provider="anthropic",
         stop_reason=stop or "",
+        tool_calls=_anthropic_tools(blocks or []),
     )
 
 
-__all__ = ["AnthropicCompletionClient"]
+def _anthropic_tool_defs(tools: tuple[LlmTool, ...]) -> list[dict[str, object]]:
+    """Map tool definitions to the Anthropic wire shape. Schema only."""
+    return [
+        {
+            "name": tool.name,
+            "description": tool.description,
+            "input_schema": tool.parameters,
+        }
+        for tool in tools
+    ]
+
+
+__all__ = ["AnthropicCompletionClient", "_anthropic_tool_defs", "_anthropic_tools"]

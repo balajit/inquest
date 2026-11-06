@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging as _stdlib_logging
 import sys
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import cast
 
 from inquest.foundation.logging.config import LoggingConfig
@@ -13,9 +15,37 @@ from inquest.foundation.logging.core.levels import TracingLogger, ensure_trace_l
 
 _HANDLER_ATTR = "_inquest_configured"
 
+_file_handler: RotatingFileHandler | None = None
+_file_attempted = False
+
+
+def _shared_file_handler() -> RotatingFileHandler | None:
+    """One rotating file handler per process. Fail-open: stdout survives."""
+    global _file_handler, _file_attempted
+    if _file_attempted:
+        return _file_handler
+    _file_attempted = True
+    config = LoggingConfig()
+    if not config.file_enabled:
+        return None
+    try:
+        directory = Path.cwd() / config.file_dir
+        directory.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            directory / config.file_name,
+            maxBytes=config.file_max_bytes,
+            backupCount=config.file_backup_count,
+            encoding="utf-8",
+        )
+    except OSError:
+        return None
+    handler.setFormatter(StructuredJsonFormatter())
+    _file_handler = handler
+    return handler
+
 
 def get_logger(name: str) -> TracingLogger:
-    """Return the named logger with exactly one JSON handler and carrier filter.
+    """Return the named logger with JSON stdout plus shared file handlers.
 
     Safe to call per module. Never touches the root logger.
     """
@@ -23,9 +53,12 @@ def get_logger(name: str) -> TracingLogger:
     logger = cast("TracingLogger", _stdlib_logging.getLogger(name))
     if getattr(logger, _HANDLER_ATTR, False):
         return logger
-    handler = _stdlib_logging.StreamHandler(sys.stdout)
-    handler.setFormatter(StructuredJsonFormatter())
-    logger.addHandler(handler)
+    stream = _stdlib_logging.StreamHandler(sys.stdout)
+    stream.setFormatter(StructuredJsonFormatter())
+    logger.addHandler(stream)
+    shared = _shared_file_handler()
+    if shared is not None:
+        logger.addHandler(shared)
     logger.addFilter(ContextFilter())
     logger.propagate = False
     setattr(logger, _HANDLER_ATTR, True)  # noqa: B010

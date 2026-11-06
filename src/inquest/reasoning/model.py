@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from inquest.evidence.model import EvidenceResult, EvidenceSource
 from inquest.profiles.model import TenantProfile
-from inquest.routing.model import RoutingReference, ScopeHint
+from inquest.routing.model import RepoHint, RoutingReference, ScopeHint
 
 
 class AgentAction(StrEnum):
@@ -298,7 +298,10 @@ class TurnResult(BaseModel):
     note: str = Field(default="", description="Machine-readable outcome note.")
     claim: ClaimDraft | None = Field(default=None, description="Draft on draft_claim.")
     scope_hints: tuple[ScopeHint, ...] = Field(
-        default=(), description="Routing guidance the turn consumed."
+        default=(), description="Gateway datasource guidance the turn consumed."
+    )
+    repo_hints: tuple[RepoHint, ...] = Field(
+        default=(), description="Repo ranking the loop resolved into scope."
     )
     routing_strategy: str = Field(
         default="", description="Engine of record: llm, deterministic, or empty when unrouted."

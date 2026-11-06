@@ -12,6 +12,7 @@ import asyncio
 import json
 
 from inquest.evidence.model import EvidenceGatewayPort, EvidenceRequest
+from inquest.foundation.context import scoped
 from inquest.foundation.http.core.blocking import run_blocking
 from inquest.foundation.logging import get_logger
 from inquest.foundation.resiliency import AuthFailedError, FailureKind, ResiliencyError
@@ -45,6 +46,7 @@ from inquest.reasoning.model import (
 from inquest.reasoning.persistence.stores import DbClaimStore, DbTurnStore
 from inquest.routing.model import (
     RepoGuidingAgentPort,
+    RepoHint,
     RoutingDecision,
     RoutingRequest,
     RoutingResult,
@@ -179,6 +181,11 @@ class TurnLoopService:
     @timed("reasoning.turn.run")
     async def run_turn(self, request: TurnRequest) -> TurnResult:
         """Run one turn: gates, evidence, provider, one action, records."""
+        with scoped(tenant=request.tenant_id, investigation=request.investigation_id):
+            return await self._run_turn(request)
+
+    async def _run_turn(self, request: TurnRequest) -> TurnResult:
+        """Run one turn: gates, evidence, provider, one action, records."""
         logger.debug(
             "reasoning turn requested tenant_id=%s investigation_id=%s turn_index=%d",
             request.tenant_id,
@@ -217,7 +224,7 @@ class TurnLoopService:
             )
         profile = await run_blocking(self._pick_profile, request.tenant_id)
         planner, working = await self._load_memory(request)
-        hints, routing_strategy = await self._route_hint(request)
+        hints, repo_hints, routing_strategy = await self._route_hint(request)
         evidence = await self._evidence.retrieve(
             EvidenceRequest(
                 tenant_id=request.tenant_id,
@@ -261,6 +268,7 @@ class TurnLoopService:
                 completion_tokens=0,
                 scope_hints=hints,
                 routing_strategy=routing_strategy,
+                repo_hints=repo_hints,
             )
         return await self._dispatch(
             request,
@@ -270,6 +278,7 @@ class TurnLoopService:
             working,
             scope_hints=hints,
             routing_strategy=routing_strategy,
+            repo_hints=repo_hints,
         )
 
     def _finish(
@@ -281,6 +290,7 @@ class TurnLoopService:
         claim: ClaimDraft | None,
         scope_hints: tuple[ScopeHint, ...] = (),
         routing_strategy: str = "",
+        repo_hints: tuple[RepoHint, ...] = (),
     ) -> TurnResult:
         """Build the terminal result. Logs once, where the context is richest."""
         logger.info(
@@ -302,6 +312,7 @@ class TurnLoopService:
             note=note,
             claim=claim,
             scope_hints=scope_hints,
+            repo_hints=repo_hints,
             routing_strategy=routing_strategy,
         )
 
@@ -312,6 +323,7 @@ class TurnLoopService:
         completion_tokens: int,
         scope_hints: tuple[ScopeHint, ...] = (),
         routing_strategy: str = "",
+        repo_hints: tuple[RepoHint, ...] = (),
     ) -> TurnResult:
         """Record a provider halt. Drafts nothing; the error kind is the note."""
         if isinstance(exc, AuthFailedError):
@@ -344,6 +356,7 @@ class TurnLoopService:
             None,
             scope_hints,
             routing_strategy,
+            repo_hints,
         )
 
     async def _dispatch(
@@ -355,6 +368,7 @@ class TurnLoopService:
         working: list[WorkingHypothesis],
         scope_hints: tuple[ScopeHint, ...] = (),
         routing_strategy: str = "",
+        repo_hints: tuple[RepoHint, ...] = (),
     ) -> TurnResult:
         """Parse one action and execute it. Malformed proposals refuse-and-continue."""
         try:
@@ -371,6 +385,7 @@ class TurnLoopService:
                 "malformed proposal",
                 scope_hints,
                 routing_strategy,
+                repo_hints,
             )
         handler = {
             AgentAction.PULL_EVIDENCE.value: self._do_pull,
@@ -387,9 +402,18 @@ class TurnLoopService:
                 "unknown action",
                 scope_hints,
                 routing_strategy,
+                repo_hints,
             )
         return await handler(
-            request, compiled, completion, planner, working, raw, scope_hints, routing_strategy
+            request,
+            compiled,
+            completion,
+            planner,
+            working,
+            raw,
+            scope_hints,
+            routing_strategy,
+            repo_hints,
         )
 
     async def _transcribe(self, request: TurnRequest, completion: ProviderCompletion) -> None:
@@ -412,6 +436,7 @@ class TurnLoopService:
         note: str,
         scope_hints: tuple[ScopeHint, ...] = (),
         routing_strategy: str = "",
+        repo_hints: tuple[RepoHint, ...] = (),
     ) -> TurnResult:
         """Record a turn with no claim. Transcript first, turn row second."""
         await self._transcribe(request, completion)
@@ -428,7 +453,9 @@ class TurnLoopService:
             turn_key=f"{request.investigation_id}:{request.turn_index}",
         )
         await self._turns.record(record)
-        return self._finish(request, action, done, note, None, scope_hints, routing_strategy)
+        return self._finish(
+            request, action, done, note, None, scope_hints, routing_strategy, repo_hints
+        )
 
     async def _do_abstain(
         self,
@@ -440,6 +467,7 @@ class TurnLoopService:
         raw: dict[str, object],
         scope_hints: tuple[ScopeHint, ...] = (),
         routing_strategy: str = "",
+        repo_hints: tuple[RepoHint, ...] = (),
     ) -> TurnResult:
         """Abstain with optional done. The only action that can stop the run."""
         _ = (compiled, planner, working)
@@ -452,6 +480,7 @@ class TurnLoopService:
             "abstained",
             scope_hints,
             routing_strategy,
+            repo_hints,
         )
 
     async def _do_pull(
@@ -464,6 +493,7 @@ class TurnLoopService:
         raw: dict[str, object],
         scope_hints: tuple[ScopeHint, ...] = (),
         routing_strategy: str = "",
+        repo_hints: tuple[RepoHint, ...] = (),
     ) -> TurnResult:
         """Execute an agent-requested pull. Refs join visited; content next turn."""
         _ = (compiled, working)
@@ -478,6 +508,7 @@ class TurnLoopService:
                 "malformed pull",
                 scope_hints,
                 routing_strategy,
+                repo_hints,
             )
         if not proposal.query_terms:
             return await self._record_simple(
@@ -488,6 +519,7 @@ class TurnLoopService:
                 "empty pull",
                 scope_hints,
                 routing_strategy,
+                repo_hints,
             )
         extra = await self._evidence.retrieve(
             EvidenceRequest(
@@ -510,6 +542,7 @@ class TurnLoopService:
             note,
             scope_hints,
             routing_strategy,
+            repo_hints,
         )
 
     async def _do_remember(
@@ -522,6 +555,7 @@ class TurnLoopService:
         raw: dict[str, object],
         scope_hints: tuple[ScopeHint, ...] = (),
         routing_strategy: str = "",
+        repo_hints: tuple[RepoHint, ...] = (),
     ) -> TurnResult:
         """Apply a validated memory write. Forbidden keys never reach storage."""
         _ = (compiled, working)
@@ -536,6 +570,7 @@ class TurnLoopService:
                 "malformed memory",
                 scope_hints,
                 routing_strategy,
+                repo_hints,
             )
         if proposal.region == "planner":
             known = {item.id for item in working}
@@ -603,6 +638,7 @@ class TurnLoopService:
             note,
             scope_hints,
             routing_strategy,
+            repo_hints,
         )
 
     def _normalize_working(
@@ -677,6 +713,7 @@ class TurnLoopService:
         raw: dict[str, object],
         scope_hints: tuple[ScopeHint, ...] = (),
         routing_strategy: str = "",
+        repo_hints: tuple[RepoHint, ...] = (),
     ) -> TurnResult:
         """Draft one claim. Citations outside this turn's evidence are dropped, noted."""
         _ = working
@@ -691,6 +728,7 @@ class TurnLoopService:
                 "malformed claim",
                 scope_hints,
                 routing_strategy,
+                repo_hints,
             )
         allowed = _citable_refs(compiled)
         kept = [cite for cite in proposal.citations if cite.ref in allowed]
@@ -744,14 +782,24 @@ class TurnLoopService:
         )
         await self._turns.record(record)
         return self._finish(
-            request, AgentAction.DRAFT_CLAIM, False, note, draft, scope_hints, routing_strategy
+            request,
+            AgentAction.DRAFT_CLAIM,
+            False,
+            note,
+            draft,
+            scope_hints,
+            routing_strategy,
+            repo_hints,
         )
 
-    async def _route_hint(self, request: TurnRequest) -> tuple[tuple[ScopeHint, ...], str]:
-        """Step zero: rank starting services. Persists the engine of record plus
-        the deterministic control best-effort; an unwritten row never halts the turn."""
+    async def _route_hint(
+        self, request: TurnRequest
+    ) -> tuple[tuple[ScopeHint, ...], tuple[RepoHint, ...], str]:
+        """Step zero: rank repos, resolve to gateway scope. Persists the engine of
+        record plus the deterministic control best-effort; an unwritten row never
+        halts the turn."""
         if self._router is None:
-            return (), ""
+            return (), (), ""
         logger.debug(
             "routing requested tenant_id=%s frame_id=%s kind=%s references=%d query_chars=%d",
             request.tenant_id,
@@ -769,15 +817,16 @@ class TurnLoopService:
                 query=request.query,
             )
         )
+        scope_hints = await self._router.resolve_scope(request.tenant_id, routed.hints)
         logger.debug(
             "routing answered tenant_id=%s frame_id=%s strategy=%s model=%s "
-            "hints=%d datasources=%s",
+            "repos=%d datasources=%s",
             request.tenant_id,
             request.frame_id,
             routed.strategy,
             routed.model or "-",
             len(routed.hints),
-            ",".join(hint.datasource_id for hint in routed.hints) or "-",
+            ",".join(hint.datasource_id for hint in scope_hints) or "-",
         )
         await self._persist_decision(request, routed)
         if self._routing_control is not None:
@@ -791,7 +840,7 @@ class TurnLoopService:
                 )
             )
             await self._persist_decision(request, control)
-        return routed.hints, routed.strategy
+        return scope_hints, routed.hints, routed.strategy
 
     async def _persist_decision(self, request: TurnRequest, routed: RoutingResult) -> None:
         """Best-effort decision write. Failure is logged with traceback; the turn

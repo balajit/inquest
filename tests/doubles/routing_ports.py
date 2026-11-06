@@ -8,6 +8,7 @@ from collections.abc import Callable
 from inquest.routing.model import (
     RepoEntry,
     RepoGuidingAgentPort,
+    RepoHint,
     RepoInventoryError,
     RepoInventoryPort,
     RoutingRequest,
@@ -19,9 +20,15 @@ from inquest.routing.model import (
 class ScriptedRepoGuidingAgent:
     """Guiding port fake keyed by frame. Records requests, replays canned hints."""
 
-    def __init__(self, *hints: ScopeHint, strategy: str = "deterministic") -> None:
+    def __init__(
+        self,
+        *hints: RepoHint,
+        strategy: str = "deterministic",
+        inventory: tuple[RepoEntry, ...] = (),
+    ) -> None:
         self._hints = hints
         self._strategy = strategy
+        self._inventory = inventory
         self.calls: list[RoutingRequest] = []
 
     async def route(self, request: RoutingRequest) -> RoutingResult:
@@ -32,6 +39,27 @@ class ScriptedRepoGuidingAgent:
             hints=self._hints,
             strategy=self._strategy,  # type: ignore[arg-type]
         )
+
+    async def resolve_scope(
+        self, tenant_id: str, hints: tuple[RepoHint, ...]
+    ) -> tuple[ScopeHint, ...]:
+        """Resolve canned repo hints through the canned inventory."""
+        _ = tenant_id
+        by_root = {entry.repo_root: entry for entry in self._inventory}
+        resolved: list[ScopeHint] = []
+        for hint in hints or self._hints:
+            entry = by_root.get(hint.repo_root)
+            if entry is None:
+                continue
+            for datasource_id in sorted(set(entry.datasource_ids)):
+                resolved.append(
+                    ScopeHint(
+                        datasource_id=datasource_id,
+                        rank=hint.rank,
+                        reason=hint.reason,
+                    )
+                )
+        return tuple(resolved)
 
 
 def assert_repo_guiding_port_contract(make: Callable[[], RepoGuidingAgentPort]) -> None:
@@ -54,6 +82,8 @@ def assert_repo_guiding_port_contract(make: Callable[[], RepoGuidingAgentPort]) 
         assert second == first
         other = await port.route(_request(tenant_id="other", frame_id="frm_def"))
         assert other.tenant_id == "other"
+        resolved = await port.resolve_scope("t", first.hints)
+        assert isinstance(resolved, tuple)
 
     asyncio.run(_check())
 
@@ -89,7 +119,7 @@ def assert_repo_inventory_port_contract(make: Callable[[], RepoInventoryPort]) -
         assert isinstance(port, RepoInventoryPort)
         entry = RepoEntry(
             repo_root="shop/checkout",
-            service_names=("checkout-service",),
+            service_names=("checkout-handler",),
             datasource_ids=("checkout",),
         )
         await port.add_or_update(entry)

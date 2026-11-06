@@ -1,0 +1,63 @@
+#!/bin/bash
+# Start dev backends (postgres + elasticsearch). Crystal MCP is opt-in.
+# Usage: bin/dev-up [--env-file PATH] [--with-mcp]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+COMPOSE="$ROOT/docker/docker-compose.dev.yml"
+ENV_FILE="${INV_ENV_FILE:-}"
+WITH_MCP=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --env-file) ENV_FILE="$2"; shift 2 ;;
+    --with-mcp) WITH_MCP=1; shift ;;
+    -h|--help)
+      echo "Usage: bin/dev-up [--env-file PATH] [--with-mcp]"
+      echo "  Env file must define INQUEST_DEV_PG_USER and INQUEST_DEV_PG_PASSWORD."
+      echo "  Defaults to INV_ENV_FILE; unset means environment only."
+      exit 0 ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -n "$ENV_FILE" ]]; then
+  if [[ ! -f "$ENV_FILE" ]]; then echo "env file not found: $ENV_FILE" >&2; exit 2; fi
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+
+: "${INQUEST_DEV_PG_USER:?Set INQUEST_DEV_PG_USER in your env file or environment}"
+: "${INQUEST_DEV_PG_PASSWORD:?Set INQUEST_DEV_PG_PASSWORD in your env file or environment}"
+
+if [[ "$WITH_MCP" == "1" ]]; then
+  # shellcheck disable=SC3043
+  docker compose -f "$COMPOSE" --profile mcp up -d pg es crystal
+  SERVICES="pg es crystal"
+else
+  docker compose -f "$COMPOSE" up -d pg es
+  SERVICES="pg es"
+fi
+
+deadline=$((SECONDS + 180))
+# shellcheck disable=SC2086
+for svc in $SERVICES; do
+  while true; do
+    id="$(docker compose -f "$COMPOSE" ps -q "$svc")"
+    status="$(docker inspect -f '{{.State.Health.Status}}' "$id" 2>/dev/null || echo none)"
+    if [[ "$status" == "healthy" ]]; then break; fi
+    if [[ $SECONDS -gt $deadline ]]; then
+      echo "$svc never healthy (last: $status)" >&2
+      docker compose -f "$COMPOSE" logs --tail=20 "$svc" >&2
+      exit 1
+    fi
+    sleep 2
+  done
+done
+
+echo "pg: 127.0.0.1:5552 (dbs: metadata, investigations)"
+echo "es: 127.0.0.1:5660"
+if [[ "$WITH_MCP" == "1" ]]; then echo "crystal sse: 127.0.0.1:5771"; fi
+echo "next: bin/dev-serve --env-file <same-env-file>"

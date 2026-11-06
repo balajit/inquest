@@ -10,6 +10,7 @@ absence instead of an inference; a deleted row does the same.
 from __future__ import annotations
 
 from inquest.evidence.model import EvidenceGatewayPort, EvidenceRequest, EvidenceRow
+from inquest.foundation.context import scoped
 from inquest.foundation.logging import bounded, get_logger
 from inquest.foundation.telemetry import timed, traced
 from inquest.intake.model import ClaimSourcePort, LookupResult
@@ -38,6 +39,11 @@ class RunLookupService:
     @traced("intake.lookup")
     @timed("intake.lookup")
     async def lookup(self, tenant_id: str, investigation_id: str) -> LookupResult:
+        """Load claims, re-pull each citation, return banked rows plus absences."""
+        with scoped(tenant=tenant_id, investigation=investigation_id):
+            return await self._lookup(tenant_id, investigation_id)
+
+    async def _lookup(self, tenant_id: str, investigation_id: str) -> LookupResult:
         """Load claims, re-pull each citation, return banked rows plus absences."""
         logger.debug(
             "intake lookup requested tenant_id=%s investigation_id=%s",

@@ -6,29 +6,47 @@ import hashlib
 import json
 from collections.abc import Sequence
 
-from inquest.foundation.llm.core.model import CompletionRequest
+from inquest.foundation.llm.core.model import (
+    ChatMessage,
+    ChatRole,
+    CompletionRequest,
+)
 from inquest.foundation.llm.interface import LlmCompletionPort
 from inquest.foundation.logging import get_logger
 from inquest.foundation.resiliency import ResiliencyError
 from inquest.foundation.telemetry import timed, traced
+from inquest.registry.model import RepositoryDetails
+from inquest.routing.cache import RouteMapCachePort
 from inquest.routing.model import (
     RepoEntry,
+    RepoHint,
     RepoInventoryPort,
     RoutingRequest,
     RoutingResult,
     ScopeHint,
 )
-from inquest.routing.prompt import render_routing_prompt
+from inquest.routing.prompt import SUBMIT_TOOL, render_routing_prompt
 from inquest.routing.rank import rank_services
+from inquest.routing.tools import graph_tool_names, run_graph_tool
+from inquest.routing.tools import routing_tools as full_routing_tools
 
 logger = get_logger(__name__)
 
 _MAX_HINTS = 3
 """Top-N cap. The agent suggests starting points, never the whole estate."""
 
+_MAX_TURNS = 5
+"""Hard turn cap. Three is the success target; five never exceeded."""
+
+_SUBMIT_NAME = "submit_repo_ranking"
+"""Terminal tool. Graph reads never substitute for an answer."""
+
 
 def inventory_digest(inventory: Sequence[RepoEntry]) -> str:
-    """Content hash of the snapshot. Stale inventories show up, never silently."""
+    """Content hash of the snapshot. Stale inventories show up, never silently.
+
+    Aliases are deprecated and excluded: alias edits never move the digest.
+    """
     canonical = json.dumps(
         [
             {
@@ -36,6 +54,10 @@ def inventory_digest(inventory: Sequence[RepoEntry]) -> str:
                 "service_names": sorted(entry.service_names),
                 "datasource_ids": sorted(entry.datasource_ids),
                 "owns": sorted(entry.owns),
+                "exposed_paths": sorted(entry.exposed_paths),
+                "summary": entry.summary,
+                "responsibilities": entry.responsibilities,
+                "workflows": entry.workflows,
             }
             for entry in inventory
         ],
@@ -44,29 +66,29 @@ def inventory_digest(inventory: Sequence[RepoEntry]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
-def _parse_hints(payload: str, entries: tuple[RepoEntry, ...]) -> list[ScopeHint] | None:
-    """Parse one model answer into validated hints. None means unparseable."""
+def _parse_hints(payload: str, entries: tuple[RepoEntry, ...]) -> list[RepoHint] | None:
+    """Parse one model answer into validated repo hints. None means unparseable."""
     try:
         raw: object = json.loads(payload)
     except (json.JSONDecodeError, ValueError):
         return None
     if not isinstance(raw, list):
         return None
-    known = {datasource for entry in entries for datasource in entry.datasource_ids}
-    hints: list[ScopeHint] = []
+    known = {entry.repo_root for entry in entries}
+    hints: list[RepoHint] = []
     for item in raw:
         if not isinstance(item, dict):
             return None
-        datasource = item.get("datasource_id")
+        repo_root = item.get("repo_root")
         reason = item.get("reason", "")
-        if not isinstance(datasource, str) or not datasource:
+        if not isinstance(repo_root, str) or not repo_root:
             return None
-        if datasource not in known:
-            logger.warning("routing dropped unknown datasource_id=%s", datasource[:64])
+        if repo_root not in known:
+            logger.warning("routing dropped unknown repo_root=%s", repo_root[:64])
             continue
         hints.append(
-            ScopeHint(
-                datasource_id=datasource,
+            RepoHint(
+                repo_root=repo_root,
                 rank=len(hints) + 1,
                 reason=str(reason)[:200] if isinstance(reason, str) else "",
             )
@@ -76,12 +98,98 @@ def _parse_hints(payload: str, entries: tuple[RepoEntry, ...]) -> list[ScopeHint
     return hints
 
 
+def _parse_tool_calls(
+    calls: tuple[object, ...], entries: tuple[RepoEntry, ...]
+) -> list[RepoHint] | None:
+    """Parse one submit_repo_ranking call into validated hints. None means unparseable."""
+    if not calls:
+        return None
+    first = calls[0]
+    name = getattr(first, "name", "")
+    if name != "submit_repo_ranking":
+        return None
+    try:
+        raw: object = json.loads(getattr(first, "arguments", "") or "{}")
+    except (json.JSONDecodeError, ValueError):
+        return None
+    items = raw.get("hints") if isinstance(raw, dict) else None
+    if not isinstance(items, list):
+        return None
+    known = {entry.repo_root for entry in entries}
+    hints: list[RepoHint] = []
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        repo_root = item.get("repo_root")
+        reason = item.get("reason", "")
+        if not isinstance(repo_root, str) or not repo_root:
+            return None
+        if repo_root not in known:
+            logger.warning("routing dropped unknown repo_root=%s", repo_root[:64])
+            continue
+        hints.append(
+            RepoHint(
+                repo_root=repo_root,
+                rank=len(hints) + 1,
+                reason=str(reason)[:200] if isinstance(reason, str) else "",
+            )
+        )
+        if len(hints) >= _MAX_HINTS:
+            break
+    return hints
+
+
+def _tool_result_signals(result_text: str) -> tuple[set[str], set[str]]:
+    """Repos plus edges named in one tool result. Drives the early-stop check."""
+    try:
+        payload: object = json.loads(result_text)
+    except (json.JSONDecodeError, ValueError):
+        return set(), set()
+    repos: set[str] = set()
+    edges: set[str] = set()
+
+    def _walk(node: object) -> None:
+        if isinstance(node, dict):
+            repo = node.get("repo_root")
+            if isinstance(repo, str) and repo:
+                repos.add(repo)
+            service = node.get("service")
+            if isinstance(service, str) and service:
+                repos.add(service)
+            peer = node.get("peer")
+            if isinstance(peer, str) and peer:
+                repos.add(peer)
+            consumer = node.get("consumer")
+            provider = node.get("provider")
+            if isinstance(consumer, str) and isinstance(provider, str):
+                edges.add(f"{consumer}->{provider}")
+            for value in node.values():
+                _walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                _walk(value)
+
+    _walk(payload)
+    return repos, edges
+
+
 class RepoGuidingAgent:
     """Rank starting services. Deterministic core, optional LLM judge on top."""
 
-    def __init__(self, inventory: RepoInventoryPort, llm: LlmCompletionPort | None = None) -> None:
+    def __init__(
+        self,
+        inventory: RepoInventoryPort,
+        llm: LlmCompletionPort | None = None,
+        *,
+        route_map_cache: RouteMapCachePort | None = None,
+        registry_details: tuple[RepositoryDetails, ...] = (),
+        provider: str = "",
+    ) -> None:
         self._inventory = inventory
         self._llm = llm
+        self._route_map_cache = route_map_cache
+        self._registry_details = registry_details
+        self._provider = provider
 
     @traced("routing.route")
     @timed("routing.route")
@@ -98,39 +206,186 @@ class RepoGuidingAgent:
             len(entries),
             digest,
         )
+        logger.debug("routing tools offered count=%d", len(full_routing_tools()))
         if self._llm is None or not entries:
             return await self._route_deterministic(request, entries, digest, reason="no-llm")
-        try:
-            system, user = render_routing_prompt(request, entries)
-            completion = await self._llm.complete(CompletionRequest(messages=(system, user)))
-        except ResiliencyError:
-            raise
-        except Exception:
-            logger.exception(
-                "routing fault tenant_id=%s frame_id=%s", request.tenant_id, request.frame_id
-            )
-            raise
-        hints = _parse_hints(completion.text, entries)
-        if hints is None:
+        if self._provider.strip().casefold() == "google":
             logger.warning(
-                "routing unparseable tenant_id=%s frame_id=%s",
+                "routing provider google has no tool parity tenant_id=%s frame_id=%s",
                 request.tenant_id,
                 request.frame_id,
-            )
-            logger.info(
-                "routing completed tenant_id=%s frame_id=%s hints=0 top=- digest=%s strategy=llm",
-                request.tenant_id,
-                request.frame_id,
-                digest,
             )
             return RoutingResult(
                 tenant_id=request.tenant_id,
                 hints=(),
                 strategy="llm",
-                model=completion.model or "",
                 inventory_digest=digest,
             )
-        top = hints[0].datasource_id if hints else "-"
+        route_map = None
+        if self._route_map_cache is not None:
+            try:
+                route_map = await self._route_map_cache.get(request.tenant_id)
+            except Exception:
+                logger.exception(
+                    "routing cache fault tenant_id=%s frame_id=%s",
+                    request.tenant_id,
+                    request.frame_id,
+                )
+                route_map = None
+        try:
+            system, user = render_routing_prompt(request, entries)
+        except Exception:
+            logger.exception(
+                "routing fault tenant_id=%s frame_id=%s", request.tenant_id, request.frame_id
+            )
+            raise
+        messages: list[ChatMessage] = [system, user]
+        seen_calls: set[str] = set()
+        seen_repos: set[str] = set()
+        seen_edges: set[str] = set()
+        graph_allowed = True
+        model_name = ""
+        graph_names = set(graph_tool_names())
+        for _ in range(_MAX_TURNS):
+            tools = full_routing_tools() if graph_allowed else (SUBMIT_TOOL,)
+            try:
+                completion = await self._llm.complete(
+                    CompletionRequest(messages=tuple(messages), tools=tools, tool_choice="required")
+                )
+            except ResiliencyError:
+                raise
+            except Exception:
+                logger.exception(
+                    "routing fault tenant_id=%s frame_id=%s",
+                    request.tenant_id,
+                    request.frame_id,
+                )
+                raise
+            model_name = completion.model or model_name
+            if not completion.tool_calls:
+                hints = _parse_hints(completion.text, entries)
+                return self._finish_text(request, entries, digest, model_name, hints)
+            first = completion.tool_calls[0]
+            if first.name == _SUBMIT_NAME:
+                hints = _parse_tool_calls(completion.tool_calls, entries)
+                if hints is None:
+                    return self._finish_unparseable(request, digest, model_name)
+                return self._finish_hints(request, digest, model_name, hints)
+            if any(call.name not in graph_names for call in completion.tool_calls):
+                logger.warning(
+                    "routing unknown tool tenant_id=%s frame_id=%s tool=%s",
+                    request.tenant_id,
+                    request.frame_id,
+                    first.name[:64],
+                )
+                return self._finish_unparseable(request, digest, model_name)
+            if any(
+                f"{call.name}\n{call.arguments}" in seen_calls for call in completion.tool_calls
+            ):
+                logger.warning(
+                    "routing repeated tool call tenant_id=%s frame_id=%s tool=%s",
+                    request.tenant_id,
+                    request.frame_id,
+                    first.name,
+                )
+                graph_allowed = False
+                messages.append(
+                    ChatMessage(
+                        role=ChatRole.ASSISTANT,
+                        content=completion.text or f"calling {first.name}",
+                        tool_calls=completion.tool_calls,
+                    )
+                )
+                for call in completion.tool_calls:
+                    messages.append(
+                        ChatMessage(
+                            role=ChatRole.TOOL,
+                            content='{"error": "repeated call; submit ranking now"}',
+                            call_id=call.call_id,
+                        )
+                    )
+                continue
+            for call in completion.tool_calls:
+                seen_calls.add(f"{call.name}\n{call.arguments}")
+            try:
+                results = [
+                    run_graph_tool(
+                        call.name,
+                        call.arguments,
+                        entries,
+                        route_map,
+                        self._registry_details,
+                    )
+                    for call in completion.tool_calls
+                ]
+            except Exception:
+                logger.exception(
+                    "routing fault tenant_id=%s frame_id=%s",
+                    request.tenant_id,
+                    request.frame_id,
+                )
+                raise
+            turn_repos: set[str] = set()
+            turn_edges: set[str] = set()
+            for result_text in results:
+                repos, edges = _tool_result_signals(result_text)
+                turn_repos |= repos
+                turn_edges |= edges
+            if (turn_repos <= seen_repos and turn_edges <= seen_edges) and (
+                seen_repos or seen_edges
+            ):
+                logger.warning(
+                    "routing no new signals tenant_id=%s frame_id=%s tool=%s",
+                    request.tenant_id,
+                    request.frame_id,
+                    first.name,
+                )
+                graph_allowed = False
+            seen_repos |= turn_repos
+            seen_edges |= turn_edges
+            messages.append(
+                ChatMessage(
+                    role=ChatRole.ASSISTANT,
+                    content=completion.text or f"calling {first.name}",
+                    tool_calls=completion.tool_calls,
+                )
+            )
+            for call, result_text in zip(completion.tool_calls, results, strict=True):
+                messages.append(
+                    ChatMessage(
+                        role=ChatRole.TOOL,
+                        content=result_text or "{}",
+                        call_id=call.call_id,
+                    )
+                )
+        logger.warning(
+            "routing budget expired tenant_id=%s frame_id=%s",
+            request.tenant_id,
+            request.frame_id,
+        )
+        logger.info(
+            "routing completed tenant_id=%s frame_id=%s hints=0 top=- digest=%s strategy=llm",
+            request.tenant_id,
+            request.frame_id,
+            digest,
+        )
+        return RoutingResult(
+            tenant_id=request.tenant_id,
+            hints=(),
+            strategy="llm",
+            model=model_name,
+            inventory_digest=digest,
+        )
+
+    def _finish_hints(
+        self,
+        request: RoutingRequest,
+        digest: str,
+        model_name: str,
+        hints: list[RepoHint],
+    ) -> RoutingResult:
+        """Terminal submit path: validated hints, one INFO landmark."""
+        top = hints[0].repo_root if hints else "-"
         logger.info(
             "routing completed tenant_id=%s frame_id=%s hints=%d top=%s digest=%s strategy=llm",
             request.tenant_id,
@@ -143,16 +398,52 @@ class RepoGuidingAgent:
             tenant_id=request.tenant_id,
             hints=tuple(hints),
             strategy="llm",
-            model=completion.model or "",
+            model=model_name,
             inventory_digest=digest,
         )
+
+    def _finish_unparseable(
+        self, request: RoutingRequest, digest: str, model_name: str
+    ) -> RoutingResult:
+        """Unparseable model answer: empty hints with a warning, never a guess."""
+        logger.warning(
+            "routing unparseable tenant_id=%s frame_id=%s",
+            request.tenant_id,
+            request.frame_id,
+        )
+        logger.info(
+            "routing completed tenant_id=%s frame_id=%s hints=0 top=- digest=%s strategy=llm",
+            request.tenant_id,
+            request.frame_id,
+            digest,
+        )
+        return RoutingResult(
+            tenant_id=request.tenant_id,
+            hints=(),
+            strategy="llm",
+            model=model_name,
+            inventory_digest=digest,
+        )
+
+    def _finish_text(
+        self,
+        request: RoutingRequest,
+        entries: tuple[RepoEntry, ...],
+        digest: str,
+        model_name: str,
+        hints: list[RepoHint] | None,
+    ) -> RoutingResult:
+        """Text-only answer path: validated hints or empty on unparseable."""
+        if hints is None:
+            return self._finish_unparseable(request, digest, model_name)
+        return self._finish_hints(request, digest, model_name, hints)
 
     async def _route_deterministic(
         self, request: RoutingRequest, entries: tuple[RepoEntry, ...], digest: str, reason: str
     ) -> RoutingResult:
         """Deterministic fallback and no-LLM path. Always available, always auditable."""
         result = rank_services(request, entries)
-        top = result.hints[0].datasource_id if result.hints else "-"
+        top = result.hints[0].repo_root if result.hints else "-"
         logger.info(
             "routing completed tenant_id=%s frame_id=%s hints=%d top=%s digest=%s "
             "strategy=deterministic reason=%s",
@@ -170,12 +461,47 @@ class RepoGuidingAgent:
             inventory_digest=digest,
         )
 
+    async def resolve_scope(
+        self, tenant_id: str, hints: tuple[RepoHint, ...]
+    ) -> tuple[ScopeHint, ...]:
+        """Resolve repo hints to gateway datasource hints. Order follows repo rank."""
+        if not hints:
+            return ()
+        entries = await self._inventory.list_repos(tenant_id)
+        by_root = {entry.repo_root: entry for entry in entries}
+        resolved: list[ScopeHint] = []
+        for hint in hints:
+            entry = by_root.get(hint.repo_root)
+            if entry is None:
+                logger.warning("routing dropped unknown repo_root=%s", hint.repo_root[:64])
+                continue
+            for datasource_id in sorted(set(entry.datasource_ids)):
+                resolved.append(
+                    ScopeHint(
+                        datasource_id=datasource_id,
+                        rank=hint.rank,
+                        reason=hint.reason,
+                    )
+                )
+        return tuple(resolved)
+
 
 def build_repo_guiding_agent(
-    inventory: RepoInventoryPort, llm: LlmCompletionPort | None = None
+    inventory: RepoInventoryPort,
+    llm: LlmCompletionPort | None = None,
+    *,
+    route_map_cache: RouteMapCachePort | None = None,
+    registry_details: tuple[RepositoryDetails, ...] = (),
+    provider: str = "",
 ) -> RepoGuidingAgent:
     """Build the router over an inventory port, with an optional LLM judge."""
-    agent = RepoGuidingAgent(inventory, llm)
+    agent = RepoGuidingAgent(
+        inventory,
+        llm,
+        route_map_cache=route_map_cache,
+        registry_details=registry_details,
+        provider=provider,
+    )
     logger.info("repo guiding agent built llm=%s", "on" if llm is not None else "off")
     return agent
 

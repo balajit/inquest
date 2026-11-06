@@ -26,12 +26,25 @@ def _run_command(args: argparse.Namespace) -> int:
     )
     inventory = load_inventory(args.corpus)
     corpus, _per_repo = build_corpus(args.estate, inventory)
+    router_llm = None
+    if args.router == "llm":
+        from inquest.foundation.llm.config import LlmConfig
+        from inquest.foundation.llm.core.factory import build_llm_client_for
+        from inquest.foundation.resiliency import NotConfiguredError
+
+        try:
+            router_llm = build_llm_client_for(LlmConfig(), "routing")
+        except NotConfiguredError as exc:
+            print(f"llm router refused: {exc}", file=sys.stderr)
+            print("set INQUEST_LLM_* in the environment and retry", file=sys.stderr)
+            return 2
     report = run_benchmark(
         selected,
         inventory,
         args.estate,
         corpus,
         runs=args.runs,
+        router_llm=router_llm,
     )
     out = write_report(report, args.out)
     summary = report["summary"]
@@ -87,14 +100,20 @@ def build_parser() -> argparse.ArgumentParser:
     """CLI with run and analyze subcommands. Env provides defaults."""
     parser = argparse.ArgumentParser(prog="bench", description="Inquest benchmark harness")
     sub = parser.add_subparsers(dest="command", required=True)
-    run = sub.add_parser("run", help="Execute questions against an estate checkout")
+    run = sub.add_parser("run", help="Execute questions against a checkout")
     run.add_argument("--estate", default=_env("INQUEST_BENCH_ESTATE", ""))
     run.add_argument("--questions", default=_env("INQUEST_BENCH_QUESTIONS", ""))
     run.add_argument("--corpus", default=_env("INQUEST_BENCH_CORPUS", ""))
-    run.add_argument("--out", default=_env("INQUEST_BENCH_OUT", "operator/benchmarks"))
+    run.add_argument("--out", required=True, help="Output directory for the run file")
     run.add_argument("--only", action="append", default=[], help="Question id, repeatable")
     run.add_argument("--band", default=None)
     run.add_argument("--runs", type=int, default=2)
+    run.add_argument(
+        "--router",
+        choices=("deterministic", "llm"),
+        default=_env("INQUEST_BENCH_ROUTER", "deterministic"),
+        help="deterministic ranker, or the LLM judge built from INQUEST_LLM_* env",
+    )
     run.set_defaults(func=_run_command)
     analyze = sub.add_parser("analyze", help="Re-verdict saved traces without rerunning")
     analyze.add_argument("--trace", action="append", required=True)

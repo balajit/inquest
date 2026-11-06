@@ -70,6 +70,7 @@ def test_bases_split_chains() -> None:
         "intake_frame",
         "intake_job",
         "routing_decision",
+        "repository_registry",
     }
     assert MetadataBase.metadata is not InvestigationsBase.metadata
     assert MetadataOutbox.__tablename__ == InvestigationsOutbox.__tablename__ == "outbox"

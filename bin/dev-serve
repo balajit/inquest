@@ -1,0 +1,181 @@
+#!/usr/bin/env -S uv run python
+"""Dev-only server: wire live backends and serve the existing Edge routes.
+
+No new product surface: builds EdgeServices from real adapters (postgres
+catalog snapshots, elastic logs, fanned-out evidence over a checkout) and
+serves create_app() under uvicorn. Scratch tables are created with
+create_all; migrations stay the upgrade path. Refuses non-local DSNs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import sys
+from pathlib import Path
+from urllib.parse import quote, urlparse
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT))
+
+
+def _load_env_file(path: str) -> None:
+    """Minimal KEY=VALUE loader. Blank lines and # comments skipped."""
+    for lineno, raw in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip("'").strip('"')
+        if key and value and key not in os.environ:
+            os.environ[key] = value
+        if key and not value:
+            print(f"warning: {path}:{lineno}: {key} is empty, treated as missing")
+
+
+def _pg_dsn(user: str, password: str, db: str) -> str:
+    return f"postgresql+asyncpg://{user}:{quote(password, safe='')}@127.0.0.1:5552/{db}"
+
+
+def _require_local(dsn: str) -> None:
+    host = urlparse(dsn.replace("+asyncpg", "")).hostname or ""
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise SystemExit(f"refusing non-local DSN host={host}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    default_env = os.environ.get("INV_ENV_FILE", "")
+    parser = argparse.ArgumentParser(description="Serve Edge routes against dev backends")
+    parser.add_argument("--env-file", default=default_env)
+    parser.add_argument("--checkout", default="tests/fixtures/c05/sample-python")
+    parser.add_argument("--tenant", default="t")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--repo-ref", default="dev")
+    parser.add_argument("--table-datasource", default="devdb")
+    parser.add_argument("--log-index", default="app")
+    parser.add_argument("--es-host", default="http://127.0.0.1:5660")
+    args = parser.parse_args(argv)
+    explicit = (argv is not None and "--env-file" in argv) or (
+        argv is None and "--env-file" in sys.argv
+    ) or bool(os.environ.get("INV_ENV_FILE"))
+
+    if args.env_file:
+        if os.path.isfile(args.env_file):
+            _load_env_file(args.env_file)
+        elif explicit:
+            print(f"env file not found: {args.env_file}", file=sys.stderr)
+            return 2
+        else:
+            print(f"warning: {args.env_file} not found, using environment only")
+    else:
+        print("info: no env file configured, using environment only")
+    user = os.environ.get("INQUEST_DEV_PG_USER", "")
+    password = os.environ.get("INQUEST_DEV_PG_PASSWORD", "")
+    if not user or not password:
+        print("missing INQUEST_DEV_PG_USER/INQUEST_DEV_PG_PASSWORD", file=sys.stderr)
+        return 2
+
+    from elasticsearch import AsyncElasticsearch
+
+    from inquest.code_intel.facts import CodeFactsService
+    from inquest.code_intel.model import RevisionScope
+    from inquest.code_intel.search import CodeSearchService
+    from inquest.code_intel.tables import CodeTableLinkService
+    from inquest.edge.app import create_app
+    from inquest.edge.deps import EdgeServices
+    from inquest.evidence.fanout import GatewayProviders, build_fanned_out_gateway
+    from inquest.foundation.logging import configure_logging, get_logger
+    from inquest.foundation.logging.config import LoggingConfig
+    from inquest.foundation.persistence import DatabaseName, EnginePool
+    from inquest.foundation.persistence.core.base import InvestigationsBase, MetadataBase
+    from inquest.profiles.grants import Grant, GrantService
+    from inquest.runtime.checkout import read_checkout
+    from inquest.runtime.elastic import build_caller
+    from inquest.runtime.services import (
+        build_db_database_catalog_service,
+        build_elastic_log_search_service,
+    )
+
+    configure_logging(LoggingConfig())
+    logger = get_logger(__name__)
+
+    metadata_dsn = _pg_dsn(user, password, "metadata")
+    investigations_dsn = _pg_dsn(user, password, "investigations")
+    _require_local(metadata_dsn)
+    _require_local(investigations_dsn)
+
+    grants = GrantService()
+    for capability, datasource in (
+        ("code.read", args.repo_ref),
+        ("log.read", args.log_index),
+        ("db.read", args.table_datasource),
+    ):
+        grants.issue(
+            Grant(
+                tenant_id=args.tenant,
+                capability=capability,
+                datasource_id=datasource,
+                resource="*",
+            )
+        )
+
+    pool = EnginePool(metadata_dsn=metadata_dsn, investigations_dsn=investigations_dsn)
+    es_client = AsyncElasticsearch(args.es_host, request_timeout=10)
+
+    async def _boot() -> EdgeServices:
+        for name, base in (
+            (DatabaseName.METADATA, MetadataBase),
+            (DatabaseName.INVESTIGATIONS, InvestigationsBase),
+        ):
+            async with pool.engine(name).begin() as conn:
+                await conn.run_sync(base.metadata.create_all)
+        corpus = read_checkout(ROOT / args.checkout)
+        log_search = build_elastic_log_search_service(
+            None, build_caller(es_client, 5.0)
+        )
+        catalog = build_db_database_catalog_service(pool, grants)
+        gateway = build_fanned_out_gateway(
+            GatewayProviders(
+                grants=grants,
+                code_search=CodeSearchService(),
+                code_facts=CodeFactsService(),
+                code_tables=CodeTableLinkService(),
+                log_search=log_search,
+                catalog=catalog,
+                corpus=corpus,
+                scope=RevisionScope(repo_ref=args.repo_ref, revision="dev"),
+                table_datasource_id=args.table_datasource,
+                log_index=args.log_index,
+            )
+        )
+        return EdgeServices(
+            code_search=CodeSearchService(),
+            log_search=log_search,
+            catalog=catalog,
+            evidence=gateway,
+            checkout_root=ROOT / args.checkout,
+        )
+
+    try:
+        services = asyncio.run(_boot())
+    except Exception as exc:
+        print(f"backend boot failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print("hint: run bin/dev-up first", file=sys.stderr)
+        return 1
+
+    import uvicorn
+
+    logger.info("dev edge serving tenant=%s port=%d", args.tenant, args.port)
+    try:
+        uvicorn.run(create_app(services), host="127.0.0.1", port=args.port, log_level="debug")
+    finally:
+        asyncio.run(es_client.close())
+        asyncio.run(pool.dispose())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

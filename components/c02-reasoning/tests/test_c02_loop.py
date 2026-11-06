@@ -31,9 +31,10 @@ from inquest.reasoning.model import (
 )
 from inquest.reasoning.persistence.stores import DbClaimStore, DbTurnStore
 from inquest.routing.model import (
+    RepoEntry,
     RepoGuidingAgentPort,
+    RepoHint,
     RoutingDecision,
-    ScopeHint,
 )
 from inquest.routing.persistence.stores import DbRoutingDecisionStore
 from tests.doubles import (
@@ -566,11 +567,25 @@ def test_route_hint_persists_engine_and_control_rows() -> None:
         pool = await _pool()
         try:
             record = ScriptedRepoGuidingAgent(
-                ScopeHint(datasource_id="shop", rank=1, reason="judge reads trace"),
+                RepoHint(repo_root="xcp-buy", rank=1, reason="judge reads trace"),
                 strategy="llm",
+                inventory=(
+                    RepoEntry(
+                        repo_root="xcp-buy",
+                        service_names=("checkout-handler",),
+                        datasource_ids=("shop",),
+                    ),
+                ),
             )
             control = ScriptedRepoGuidingAgent(
-                ScopeHint(datasource_id="pricing", rank=1, reason="ranker reads refs")
+                RepoHint(repo_root="xcp-price", rank=1, reason="ranker reads refs"),
+                inventory=(
+                    RepoEntry(
+                        repo_root="xcp-price",
+                        service_names=("pricing-engine",),
+                        datasource_ids=("pricing",),
+                    ),
+                ),
             )
             store = DbRoutingDecisionStore(pool)
             service, _, _, _ = _service(
@@ -591,10 +606,8 @@ def test_route_hint_persists_engine_and_control_rows() -> None:
                 (0, "llm"),
             ]
             by_strategy = {row.strategy: row for row in rows}
-            assert [hint.datasource_id for hint in by_strategy["llm"].hints] == ["shop"]
-            assert [hint.datasource_id for hint in by_strategy["deterministic"].hints] == [
-                "pricing"
-            ]
+            assert [hint.repo_root for hint in by_strategy["llm"].hints] == ["xcp-buy"]
+            assert [hint.repo_root for hint in by_strategy["deterministic"].hints] == ["xcp-price"]
             assert (
                 by_strategy["llm"].inventory_digest == by_strategy["deterministic"].inventory_digest
             )
@@ -615,8 +628,15 @@ def test_route_hint_continues_when_decision_store_fails() -> None:
         pool = await _pool()
         try:
             record = ScriptedRepoGuidingAgent(
-                ScopeHint(datasource_id="shop", rank=1, reason="judge reads trace"),
+                RepoHint(repo_root="xcp-buy", rank=1, reason="judge reads trace"),
                 strategy="llm",
+                inventory=(
+                    RepoEntry(
+                        repo_root="xcp-buy",
+                        service_names=("checkout-handler",),
+                        datasource_ids=("shop",),
+                    ),
+                ),
             )
             service, _, _, _ = _service(
                 ScriptedProvider(_complete("abstain", done=False)),

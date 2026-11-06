@@ -2,44 +2,158 @@
 
 from __future__ import annotations
 
-from inquest.foundation.llm.core.model import ChatMessage, ChatRole
+from inquest.foundation.llm.core.model import ChatMessage, ChatRole, LlmTool
 from inquest.routing.model import RepoEntry, RoutingRequest
+
+SYSTEM_PROMPT = (
+    "Rank repos to investigate first. Call submit_repo_ranking only. "
+    "Submit at most 3 {repo_root,reason} ordered best first. "
+    "1 OWNS: owner of the table, queue, or API wins. "
+    "2 WORKFLOW plus SUMMARY plus PATH: handler of the query workflow outranks name matches. "
+    "3 NAMED SERVICE wins. "
+    "No signal gives []. Unparseable gives []. Use only inventory repo_roots."
+)
+
+SUBMIT_TOOL = LlmTool(
+    name="submit_repo_ranking",
+    description="Submit up to 3 ranked starting repos with reasons.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "hints": {
+                "type": "array",
+                "maxItems": 3,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "repo_root": {"type": "string"},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["repo_root", "reason"],
+                },
+            }
+        },
+        "required": ["hints"],
+    },
+)
+
+
+def routing_tools() -> tuple[LlmTool, ...]:
+    """Tool set the router offers. Terminal submit only; graph reads follow."""
+    return (SUBMIT_TOOL,)
+
+
+_MAX_PATHS_PER_LINE = 8
+"""Bounded path surface per inventory line. Counts, never full route tables."""
+
+_MAX_CHARS_PER_REPO = 396
+"""Per-repo budget: 99 tokens at chars/4, so the whole prompt stays under 100*(n+2)."""
+
+_MAX_QUERY_CHARS = 200
+"""Query header budget: 50 tokens, leaving headroom for tenant, kind, references."""
+
+_MAX_REFERENCES_CHARS = 120
+"""References header budget: 30 tokens."""
+
+
+def estimate_tokens(text: str) -> int:
+    """Estimate tokens as chars/4. Single place for the budget math."""
+    return len(text) // 4
+
+
+def _render_paths(entry: RepoEntry) -> str:
+    """Bounded exposed-path surface for one inventory line."""
+    if not entry.exposed_paths:
+        return "none"
+    shown = ",".join(entry.exposed_paths[:_MAX_PATHS_PER_LINE])
+    if len(entry.exposed_paths) > _MAX_PATHS_PER_LINE:
+        return f"{shown},..."
+    return shown
+
+
+def _truncate_tail(text: str, max_chars: int) -> str:
+    """Truncate a tail field to max_chars, keeping headroom for the ellipsis."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[:max_chars]
+    return text[: max_chars - 3] + "..."
+
+
+def render_repo_line(entry: RepoEntry) -> str:
+    """Render one inventory line within the per-repo char budget.
+
+    Protected head (repo_root plus services plus owns plus summary head) is
+    never dropped; overruns shrink workflows first, then responsibilities,
+    then paths. Aliases never enter the prompt.
+    """
+    head = (
+        f"- repo={entry.repo_root} "
+        f"services={','.join(entry.service_names)} "
+        f"owns={','.join(entry.owns) or 'none'} "
+        f"summary={entry.summary.strip() or 'none'}"
+    )
+    if len(head) > _MAX_CHARS_PER_REPO:
+        return _truncate_tail(head, _MAX_CHARS_PER_REPO)
+    remaining = _MAX_CHARS_PER_REPO - len(head)
+    paths = _render_paths(entry)
+    responsibilities = entry.responsibilities.strip()
+    workflows = entry.workflows.strip()
+    tail_parts: list[str] = []
+    if responsibilities:
+        tail_parts.append(f" responsibilities={responsibilities}")
+    if workflows:
+        tail_parts.append(f" workflows={workflows}")
+    tail_parts.append(f" paths={paths}")
+    tail = "".join(tail_parts)
+    if len(tail) <= remaining:
+        return head + tail
+    # Truncation priority: workflows first, then responsibilities, then paths.
+    budget = remaining
+    paths_part = f" paths={paths}"
+    resp_part = f" responsibilities={responsibilities}" if responsibilities else ""
+    work_part = f" workflows={workflows}" if workflows else ""
+    if len(paths_part) > budget:
+        return head + _truncate_tail(paths_part, budget)
+    budget -= len(paths_part)
+    if len(resp_part) > budget:
+        return head + _truncate_tail(resp_part, budget) + paths_part
+    budget -= len(resp_part)
+    return head + _truncate_tail(work_part, budget) + resp_part + paths_part
 
 
 def render_routing_prompt(
     request: RoutingRequest, inventory: tuple[RepoEntry, ...]
 ) -> tuple[ChatMessage, ChatMessage]:
-    """Build the system plus user messages for one routing ask. Pure and golden-tested."""
-    system = ChatMessage(
-        role=ChatRole.SYSTEM,
-        content=(
-            "You rank code repositories to investigate first. "
-            "Respond with a JSON array and nothing else. "
-            "Each item has exactly two string fields: datasource_id and reason. "
-            "Return at most 3 items, ordered best first. "
-            "Use only datasource ids from the provided inventory; invent none. "
-            "If nothing grounds the problem, return an empty array. "
-            'Example: [{"datasource_id": "checkout", "reason": "owns orders table"}]'
-        ),
-    )
+    """Build the system plus user messages for one routing ask. Pure and golden-tested.
+
+    Per-repo lines stay within 100 tokens; the whole prompt stays under
+    100 tokens times (repo count plus 2) estimated as chars/4.
+    """
+    system = ChatMessage(role=ChatRole.SYSTEM, content=SYSTEM_PROMPT)
+    query = _truncate_tail(request.query.strip(), _MAX_QUERY_CHARS) or "none"
+    references = "; ".join(f"{ref.kind}:{ref.value}" for ref in request.references)
+    references = _truncate_tail(references, _MAX_REFERENCES_CHARS) or "none"
     lines = [
         f"tenant: {request.tenant_id}",
         f"kind: {request.kind or 'unknown'}",
-        f"query: {request.query}",
+        f"query: {query}",
+        f"references: {references}",
+        "inventory:",
     ]
-    references = "; ".join(f"{ref.kind}:{ref.value}" for ref in request.references)
-    lines.append(f"references: {references or 'none'}")
-    lines.append("inventory:")
     for entry in inventory:
-        lines.append(
-            f"- repo={entry.repo_root} "
-            f"services={','.join(entry.service_names)} "
-            f"datasource_ids={','.join(entry.datasource_ids)} "
-            f"owns={','.join(entry.owns) or 'none'} "
-            f"aliases={','.join(entry.aliases) or 'none'}"
-        )
+        lines.append(render_repo_line(entry))
     user = ChatMessage(role=ChatRole.USER, content="\n".join(lines))
     return system, user
 
 
-__all__ = ["render_routing_prompt"]
+__all__ = [
+    "SUBMIT_TOOL",
+    "SYSTEM_PROMPT",
+    "estimate_tokens",
+    "render_repo_line",
+    "render_routing_prompt",
+    "routing_tools",
+]

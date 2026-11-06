@@ -28,6 +28,29 @@ def _record(
     return record
 
 
+def test_formatter_key_fields_lead_the_record() -> None:
+    """Scope carriers sort first: timestamp, level, tenant, investigation,
+    correlation, then message; provenance and fault detail follow."""
+    payload = json.loads(StructuredJsonFormatter().format(_record()))
+    assert list(payload) == [
+        "timestamp",
+        "level",
+        "tenant_id",
+        "investigation_id",
+        "correlation_id",
+        "message",
+        "logger",
+        "function",
+        "line",
+        "trace_id",
+        "span_id",
+        "exc_type",
+        "exc_message",
+        "exc_stack",
+        "exc_frames_dropped",
+    ]
+
+
 def test_formatter_renders_fixed_schema_with_carriers() -> None:
     """Carriers appear; unknown extras are dropped structurally."""
     with scoped(tenant="t-1", investigation="i-1", correlation="c-1"):
@@ -159,8 +182,28 @@ def test_factory_is_idempotent_and_scoped() -> None:
     first = get_logger("inquest.wave1")
     second = get_logger("inquest.wave1")
     assert first is second
-    assert len(first.handlers) == 1
+    assert len(first.handlers) == 2
     assert not first.propagate
+
+
+def test_factory_mirrors_json_line_to_logs_dir() -> None:
+    """Stdout plus file handlers share the JSON formatter; the line lands in logs/."""
+    import uuid
+    from logging.handlers import RotatingFileHandler
+    from pathlib import Path
+
+    marker = f"file-probe-{uuid.uuid4().hex}"
+    logger = get_logger("inquest.wave1.file")
+    logger.setLevel(_stdlib_logging.INFO)
+    kinds = {type(handler) for handler in logger.handlers}
+    assert _stdlib_logging.StreamHandler in kinds
+    assert RotatingFileHandler in kinds
+    logger.info("%s", marker)
+    for handler in logger.handlers:
+        handler.flush()
+    lines = (Path.cwd() / "logs" / "inquest.log").read_text(encoding="utf-8").splitlines()
+    payload = next(json.loads(line) for line in lines if marker in line)
+    assert payload["message"] == marker
 
 
 def test_configure_logging_applies_level() -> None:

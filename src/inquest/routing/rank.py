@@ -1,17 +1,30 @@
-"""Deterministic service ranking. Pure: same request plus inventory, same ranking."""
+"""Deterministic repo ranking. Pure: same request plus inventory, same ranking.
+
+Per-field BM25 over service names, curated descriptions, and exposed paths,
+with owned-noun and path references as the grounding gate. BM25 orders within
+each field, field weights fuse the signals, ties break on repo_root. Aliases
+are deprecated and never scored.
+"""
 
 from __future__ import annotations
 
 import re
 
-from inquest.routing.model import RepoEntry, RoutingRequest, RoutingResult, ScopeHint
+from inquest.code_intel.bm25 import score_documents
+from inquest.code_intel.tokenizer import query_terms, split_identifiers
+from inquest.routing.model import RepoEntry, RepoHint, RoutingRequest, RoutingResult
 
-_REF_WEIGHT = 100
-_NAME_WEIGHT = 10
-_KIND_WEIGHT = 1
+_REF_WEIGHT = 100.0
+_PATH_WEIGHT = 0.5
+_NAME_WEIGHT = 0.3
+_DESC_WEIGHT = 0.2
+_KIND_WEIGHT = 1.0
 
 _TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
 _CAMEL_PATTERN = re.compile(r"[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+")
+_PLACEHOLDER_PATTERN = re.compile(r"\{[^}]*\}|:[A-Za-z0-9_]+")
+
+_PATH_REF_KINDS = frozenset({"path", "api", "route", "endpoint", "url"})
 
 
 def _tokens(text: str) -> frozenset[str]:
@@ -36,12 +49,35 @@ def _ref_head(value: str) -> str:
     return value.split(":", 1)[0].strip().casefold()
 
 
-def _service_tokens(entry: RepoEntry) -> frozenset[str]:
-    """Service plus alias tokens via camel split, lowercased, unstemmed."""
+def _path_tokens(entry: RepoEntry) -> frozenset[str]:
+    """Exposed-path segment tokens. Templates stripped, placeholders dropped."""
     tokens: set[str] = set()
-    for label in (*entry.service_names, *entry.aliases):
-        tokens.update(_split_camel(label))
-    return frozenset(tokens)
+    for path in entry.exposed_paths:
+        cleaned = _PLACEHOLDER_PATTERN.sub(" ", path)
+        tokens.update(split_identifiers(cleaned))
+    return frozenset({_stem(token) for token in tokens})
+
+
+def _name_doc(entry: RepoEntry) -> list[str]:
+    """Stemmed name document for BM25."""
+    return [_stem(token) for token in split_identifiers(" ".join(entry.service_names))]
+
+
+def _desc_doc(entry: RepoEntry) -> list[str]:
+    """Stemmed curated document for BM25: summary plus responsibilities plus workflows."""
+    curated = " ".join(
+        part for part in (entry.summary, entry.responsibilities, entry.workflows) if part
+    )
+    return [_stem(token) for token in split_identifiers(curated)]
+
+
+def _path_doc(entry: RepoEntry) -> list[str]:
+    """Stemmed exposed-path document for BM25. Empty when nothing is served."""
+    tokens: list[str] = []
+    for path in entry.exposed_paths:
+        cleaned = _PLACEHOLDER_PATTERN.sub(" ", path)
+        tokens.extend(_stem(token) for token in split_identifiers(cleaned))
+    return tokens
 
 
 def _reference_matches(request: RoutingRequest, entry: RepoEntry) -> list[str]:
@@ -58,55 +94,126 @@ def _reference_matches(request: RoutingRequest, entry: RepoEntry) -> list[str]:
     return sorted(set(hits))
 
 
-def _name_matches(
-    request: RoutingRequest, entry: RepoEntry, stop: frozenset[str] = frozenset()
-) -> list[str]:
-    """Query tokens hitting service names. Empty query abstains."""
-    if not request.query.strip():
+def _path_reference_matches(request: RoutingRequest, entry: RepoEntry) -> list[str]:
+    """Path-kind refs hit by exposed paths. Investigation refs never match."""
+    if not entry.exposed_paths:
         return []
-    query = _tokens(request.query) - stop
-    entry_tokens = _service_tokens(entry) - stop
-    entry_stems = {_stem(token) for token in entry_tokens}
-    return sorted({token for token in query if _stem(token) in entry_stems})
+    served = _path_tokens(entry)
+    if not served:
+        return []
+    hits: list[str] = []
+    for ref in request.references:
+        kind = ref.kind.casefold()
+        if kind == "investigation" or kind not in _PATH_REF_KINDS:
+            continue
+        head = _ref_head(ref.value)
+        if not head:
+            continue
+        wanted = {_stem(token) for token in split_identifiers(head)}
+        if wanted & served:
+            hits.append(head)
+    return sorted(set(hits))
+
+
+def _name_matches(
+    query: list[str], doc: list[str], stop: frozenset[str] = frozenset()
+) -> list[str]:
+    """Original query tokens whose stem the name document serves. Same stems as BM25."""
+    served = set(doc) - stop
+    return sorted({token for token in query if _stem(token) in served})
+
+
+def _description_matches(
+    query: list[str], doc: list[str], stop: frozenset[str] = frozenset()
+) -> list[str]:
+    """Original query tokens whose stem the description document serves."""
+    served = set(doc) - stop
+    return sorted({token for token in query if _stem(token) in served})
+
+
+def _path_matches(
+    query: list[str], doc: list[str], stop: frozenset[str] = frozenset()
+) -> list[str]:
+    """Original query tokens whose stem the exposed-path document serves."""
+    served = set(doc) - stop
+    return sorted({token for token in query if _stem(token) in served})
+
+
+def _field_stop(docs: list[list[str]]) -> frozenset[str]:
+    """Terms served by most docs in one field. Ubiquitous tokens never ground."""
+    doc_freq: dict[str, int] = {}
+    for doc in docs:
+        for token in set(doc):
+            doc_freq[token] = doc_freq.get(token, 0) + 1
+    threshold = max(1, len(docs) // 2)
+    return frozenset(token for token, count in doc_freq.items() if count > threshold)
 
 
 def rank_services(request: RoutingRequest, inventory: tuple[RepoEntry, ...]) -> RoutingResult:
-    """Rank inventory entries by fired signals. Ties break on repo_root."""
-    token_sets = [_service_tokens(entry) for entry in inventory]
-    doc_freq: dict[str, int] = {}
-    for tokens in token_sets:
-        for token in tokens:
-            doc_freq[token] = doc_freq.get(token, 0) + 1
-    threshold = max(1, len(inventory) // 2)
-    stop = frozenset(tok for tok, count in doc_freq.items() if count > threshold)
-    scored: list[tuple[int, list[str], RepoEntry]] = []
-    for entry in inventory:
-        score = 0
+    """Rank inventory repos by per-field BM25 plus grounded refs. Ties break on repo_root."""
+    query_stems = [_stem(term) for term in query_terms(request.query)]
+    name_raw = [_name_doc(entry) for entry in inventory]
+    desc_raw = [_desc_doc(entry) for entry in inventory]
+    path_raw = [_path_doc(entry) for entry in inventory]
+    stop_name = _field_stop(name_raw)
+    stop_desc = _field_stop(desc_raw)
+    stop_path = _field_stop(path_raw)
+    query_terms_raw = query_terms(request.query)
+    query_name = [token for token in query_stems if token not in stop_name]
+    query_desc = [token for token in query_stems if token not in stop_desc]
+    query_path = [token for token in query_stems if token not in stop_path]
+    reason_name = [token for token in query_terms_raw if _stem(token) not in stop_name]
+    reason_desc = [token for token in query_terms_raw if _stem(token) not in stop_desc]
+    reason_path = [token for token in query_terms_raw if _stem(token) not in stop_path]
+    name_docs = [[token for token in doc if token not in stop_name] for doc in name_raw]
+    desc_docs = [[token for token in doc if token not in stop_desc] for doc in desc_raw]
+    path_docs = [[token for token in doc if token not in stop_path] for doc in path_raw]
+    name_scores = score_documents(name_docs, query_name)
+    desc_scores = score_documents(desc_docs, query_desc)
+    path_scores = score_documents(path_docs, query_path)
+    scored: list[tuple[float, list[str], RepoEntry]] = []
+    for position, entry in enumerate(inventory):
+        score = 0.0
         reasons: list[str] = []
         ref_hits = _reference_matches(request, entry)
         if ref_hits:
             score += _REF_WEIGHT
             reasons.append(f"ref:{','.join(ref_hits)}")
-        name_hits = _name_matches(request, entry, stop)
-        if name_hits:
-            score += _NAME_WEIGHT
-            reasons.append(f"name:{','.join(name_hits)}")
-        if ref_hits and request.kind.strip().casefold() == "lookup":
+        path_ref_hits = _path_reference_matches(request, entry)
+        if path_ref_hits and not ref_hits:
+            score += _REF_WEIGHT
+            reasons.append(f"ref:{','.join(path_ref_hits)}")
+        elif path_ref_hits:
+            reasons.append(f"ref:{','.join(path_ref_hits)}")
+        if path_scores[position] > 0:
+            score += _PATH_WEIGHT * path_scores[position]
+            path_hits = _path_matches(reason_path, path_docs[position])
+            if path_hits:
+                reasons.append(f"path:{','.join(path_hits)}")
+        if name_scores[position] > 0:
+            score += _NAME_WEIGHT * name_scores[position]
+            name_hits = _name_matches(reason_name, name_docs[position])
+            if name_hits:
+                reasons.append(f"name:{','.join(name_hits)}")
+        if desc_scores[position] > 0:
+            score += _DESC_WEIGHT * desc_scores[position]
+            desc_hits = _description_matches(reason_desc, desc_docs[position])
+            if desc_hits:
+                reasons.append(f"desc:{','.join(desc_hits)}")
+        if (ref_hits or path_ref_hits) and request.kind.strip().casefold() == "lookup":
             score += _KIND_WEIGHT
             reasons.append("kind:lookup")
         if score > 0:
             scored.append((score, reasons, entry))
     scored.sort(key=lambda item: (-item[0], item[2].repo_root))
-    hints: list[ScopeHint] = []
-    for position, (_, reasons, entry) in enumerate(scored, start=1):
-        for datasource_id in sorted(set(entry.datasource_ids)):
-            hints.append(
-                ScopeHint(
-                    datasource_id=datasource_id,
-                    rank=position,
-                    reason=" + ".join(reasons),
-                )
-            )
+    hints = [
+        RepoHint(
+            repo_root=entry.repo_root,
+            rank=position,
+            reason=" + ".join(reasons),
+        )
+        for position, (_, reasons, entry) in enumerate(scored, start=1)
+    ]
     return RoutingResult(tenant_id=request.tenant_id, hints=tuple(hints))
 
 

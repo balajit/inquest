@@ -77,9 +77,11 @@ def _render_message(exc: BaseException) -> str:
 class StructuredJsonFormatter(_stdlib_logging.Formatter):
     """Fixed-schema JSON formatter with carrier and trace fields.
 
-    Rendered keys: timestamp, level, logger, function, line, message,
-    tenant_id, investigation_id, correlation_id, trace_id, span_id,
-    exc_type, exc_message, exc_stack, exc_frames_dropped. The logger name is
+    Rendered keys, in order: timestamp, level, tenant_id, investigation_id,
+    correlation_id, message, logger, function, line, trace_id, span_id,
+    exc_type, exc_message, exc_stack, exc_frames_dropped. Scope carriers lead
+    so tenant and investigation sort and scan first; provenance (logger,
+    function, line) and fault detail follow the message. The logger name is
     abbreviated to its last two segments; function and line come straight
     from the call site. Anything else on the record (payloads, secrets, PII)
     is dropped by construction. Exception text renders verbatim in
@@ -94,13 +96,13 @@ class StructuredJsonFormatter(_stdlib_logging.Formatter):
                 record.created, tz=datetime.UTC
             ).isoformat(),
             "level": record.levelname,
-            "logger": abbreviate_logger(record.name),
-            "function": record.funcName,
-            "line": record.lineno,
-            "message": record.getMessage(),
             "tenant_id": getattr(record, "tenant_id", None),
             "investigation_id": getattr(record, "investigation_id", None),
             "correlation_id": getattr(record, "correlation_id", None),
+            "message": record.getMessage(),
+            "logger": abbreviate_logger(record.name),
+            "function": record.funcName,
+            "line": record.lineno,
             "trace_id": getattr(record, "trace_id", None),
             "span_id": getattr(record, "span_id", None),
             "exc_type": None,

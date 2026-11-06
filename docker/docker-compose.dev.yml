@@ -1,0 +1,55 @@
+name: inquest-dev
+
+# Dev-only backends. Credentials come from the environment (see bin/dev-up);
+# nothing secret is committed here. App itself runs on the host via bin/dev-serve.
+services:
+  pg:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${INQUEST_DEV_PG_USER:?Set INQUEST_DEV_PG_USER in your env file}
+      POSTGRES_PASSWORD: ${INQUEST_DEV_PG_PASSWORD:?Set INQUEST_DEV_PG_PASSWORD in your env file}
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:5552:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/init-dev.sh:/docker-entrypoint-initdb.d/init-dev.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  es:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.12.1
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    ports:
+      - "127.0.0.1:5660:9200"
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # Optional: Crystal MCP sidecar for diagnostic-row evidence. Off by default;
+  # start with `bin/dev-up --with-mcp`.
+  crystal:
+    profiles: ["mcp"]
+    image: crystaldba/postgres-mcp:latest
+    command: ["--access-mode", "restricted", "--transport", "sse", "--sse-host", "0.0.0.0", "--sse-port", "8000"]
+    environment:
+      DATABASE_URI: postgresql://${INQUEST_DEV_PG_USER:?Set INQUEST_DEV_PG_USER in your env file}:${INQUEST_DEV_PG_PASSWORD:?Set INQUEST_DEV_PG_PASSWORD in your env file}@pg:5432/investigations
+    ports:
+      - "127.0.0.1:5771:8000"
+    depends_on:
+      pg:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  esdata:

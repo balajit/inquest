@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 
 from inquest.foundation.persistence import DatabaseName, EnginePool, InvestigationsBase
-from inquest.routing.model import RoutingDecision, ScopeHint
+from inquest.routing.model import RepoHint, RoutingDecision
 from inquest.routing.persistence.stores import DbRoutingDecisionStore
 
 
@@ -26,7 +26,7 @@ def _decision(
     turn_index: int = 0,
     investigation_id: str = "i",
     tenant_id: str = "t",
-    hints: tuple[ScopeHint, ...] | None = None,
+    hints: tuple[RepoHint, ...] | None = None,
 ) -> RoutingDecision:
     return RoutingDecision(
         tenant_id=tenant_id,
@@ -38,7 +38,7 @@ def _decision(
         inventory_digest="digest-1",
         hints=hints
         if hints is not None
-        else (ScopeHint(datasource_id="shop", rank=1, reason="ref orders hit"),),
+        else (RepoHint(repo_root="xcp-buy", rank=1, reason="ref orders hit"),),
     )
 
 
@@ -61,7 +61,7 @@ def test_record_round_trips_both_engines() -> None:
             assert fetched_llm.strategy == "llm"
             assert fetched_llm.model == "test-model"
             assert fetched_llm.inventory_digest == "digest-1"
-            assert [hint.datasource_id for hint in fetched_llm.hints] == ["shop"]
+            assert [hint.repo_root for hint in fetched_llm.hints] == ["xcp-buy"]
             fetched_det = await store.get("t", "i", 0, "deterministic")
             assert fetched_det is not None
             assert fetched_det.model == ""
@@ -84,11 +84,11 @@ def test_record_replays_same_engine_key() -> None:
             second = await store.record(
                 _decision(
                     "llm",
-                    hints=(ScopeHint(datasource_id="other", rank=1, reason="late"),),
+                    hints=(RepoHint(repo_root="other/repo", rank=1, reason="late"),),
                 )
             )
             assert second == first
-            assert [hint.datasource_id for hint in second.hints] == ["shop"]
+            assert [hint.repo_root for hint in second.hints] == ["xcp-buy"]
         finally:
             await pool.dispose()
 

@@ -57,6 +57,8 @@ _LOGGERS = [
     "inquest.routing.services",
     "inquest.routing.persistence.repositories",
     "inquest.routing.persistence.stores",
+    "inquest.registry.persistence.repositories",
+    "inquest.registry.persistence.stores",
     "inquest.foundation.resiliency.core.breaker",
     "inquest.foundation.resiliency.core.retry",
     "inquest.foundation.llm.core.factory",
@@ -870,7 +872,7 @@ def test_routing_logs_request_and_landmark(
             ScriptedRepoInventory(
                 RepoEntry(
                     repo_root="shop/checkout",
-                    service_names=("checkout-service",),
+                    service_names=("checkout-handler",),
                     datasource_ids=("checkout",),
                     owns=("orders",),
                 )
@@ -885,7 +887,7 @@ def test_routing_logs_request_and_landmark(
                 query="checkout 500 on /orders",
             )
         )
-        assert [hint.datasource_id for hint in result.hints] == ["checkout"]
+        assert [hint.repo_root for hint in result.hints] == ["shop/checkout"]
 
     asyncio.run(scenario())
     debugs = _messages(_logs, _stdlib_logging.DEBUG)
@@ -895,7 +897,7 @@ def test_routing_logs_request_and_landmark(
         for line in debugs
     )
     assert any(
-        "routing completed" in line and "hints=1" in line and "top=checkout" in line
+        "routing completed" in line and "hints=1" in line and "top=shop/checkout" in line
         for line in infos
     )
     assert not any("checkout 500 on /orders" in line for line in debugs + infos)
@@ -970,7 +972,7 @@ def test_routing_decision_logs_record_replay_and_unwritten(
     from inquest.reasoning.loop import TurnLoopService
     from inquest.reasoning.model import TurnRequest
     from inquest.reasoning.persistence.stores import DbClaimStore, DbTurnStore
-    from inquest.routing.model import RoutingDecision, ScopeHint
+    from inquest.routing.model import RepoEntry, RepoHint, RoutingDecision
     from inquest.routing.persistence.stores import DbRoutingDecisionStore
     from tests.doubles import (
         PresetProfiles,
@@ -993,7 +995,7 @@ def test_routing_decision_logs_record_replay_and_unwritten(
             strategy="llm",
             model="judge",
             inventory_digest="digest-1",
-            hints=(ScopeHint(datasource_id="shop", rank=1, reason="judge reads trace"),),
+            hints=(RepoHint(repo_root="xcp-buy", rank=1, reason="judge reads trace"),),
         )
 
     async def scenario() -> None:
@@ -1032,8 +1034,15 @@ def test_routing_decision_logs_record_replay_and_unwritten(
                 claims=DbClaimStore(pool),
                 config=ReasoningConfig(),
                 router=ScriptedRepoGuidingAgent(
-                    ScopeHint(datasource_id="shop", rank=1, reason="judge reads trace"),
+                    RepoHint(repo_root="xcp-buy", rank=1, reason="judge reads trace"),
                     strategy="llm",
+                    inventory=(
+                        RepoEntry(
+                            repo_root="xcp-buy",
+                            service_names=("checkout-handler",),
+                            datasource_ids=("shop",),
+                        ),
+                    ),
                 ),
                 routing_decisions=_FailingDecisions(pool),
             )
@@ -1072,4 +1081,52 @@ def test_routing_decision_logs_record_replay_and_unwritten(
         and "tenant_id=t" in line
         and "investigation_id=i" in line
         for line in warnings
+    )
+
+
+def test_registry_logs_debug_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Registry store logs one DEBUG plus one terminal INFO with identifiers."""
+    import asyncio
+
+    from inquest.foundation.persistence import DatabaseName, EnginePool, InvestigationsBase
+    from inquest.registry.assembly import onboard_repository
+    from inquest.registry.persistence.stores import DbRepositoryRegistryStore
+
+    async def scenario() -> None:
+        pool = EnginePool(
+            metadata_dsn="sqlite+aiosqlite:///:memory:",
+            investigations_dsn="sqlite+aiosqlite:///:memory:",
+        )
+        async with pool.engine(DatabaseName.INVESTIGATIONS).begin() as conn:
+            await conn.run_sync(InvestigationsBase.metadata.create_all)
+        try:
+            store = DbRepositoryRegistryStore(pool)
+            await store.record(
+                onboard_repository(
+                    "t",
+                    "shop/checkout",
+                    "checkout",
+                    ("checkout-handler",),
+                    ("checkout",),
+                    "Takes payment for orders.",
+                    (),
+                )
+            )
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any(
+        "repository registry recorded" in line
+        and "tenant_id=t" in line
+        and "repo_root=shop/checkout" in line
+        for line in debugs
+    )
+    assert any(
+        "repository registry stored" in line and "tenant_id=t" in line and "digest=" in line
+        for line in infos
     )

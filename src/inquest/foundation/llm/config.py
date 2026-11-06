@@ -59,7 +59,7 @@ class LlmConfig(InquestBaseSettings):
         default="", description="Canonical: inquest.llm.routing.model. Falls back to default."
     )
     llm_routing_temperature: float = Field(
-        default=0.5, ge=0.0, le=2.0, description="Canonical: inquest.llm.routing.temperature."
+        default=0.0, ge=0.0, le=2.0, description="Canonical: inquest.llm.routing.temperature."
     )
     llm_routing_max_tokens: int | None = Field(
         default=None,

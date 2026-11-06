@@ -31,7 +31,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from tree_sitter import Node, Parser
+from tree_sitter import Node, Tree
 
 from inquest.code_intel.facts import CallEdge, FieldAccess
 from inquest.code_intel.grammars import LanguageName, get_parser
@@ -139,7 +139,6 @@ def resolve_python(
     Files are (path, text) in walk order; only symbols from those paths feed
     the index. Output is file order, then line order, then discovery order.
     """
-    parser: Parser = get_parser(LanguageName.PYTHON)
     types, functions = _index_types(symbols)
     callers: dict[tuple[str, str, int], SymbolRef] = {}
     type_refs: dict[tuple[str, str], SymbolRef] = {}
@@ -150,24 +149,27 @@ def resolve_python(
             type_refs[(symbol.path, symbol.ref.qualified_name)] = symbol.ref
     known_modules = {_module_of(path) for path, _ in files}
     outcome = _Outcome()
-    prepared: list[tuple[_FileCtx, Node]] = []
+    prepared: list[tuple[_FileCtx, Node, Tree]] = []
     for order, (path, text) in enumerate(files):
         data = text.encode("utf-8")
-        root = parser.parse(data).root_node
+        # Fresh parser per file and the tree travels with its nodes: roots
+        # borrow from the tree, and dropping it is use-after-free.
+        tree = get_parser(LanguageName.PYTHON).parse(data)
+        root = tree.root_node
         file_ctx = _FileCtx(path=path, data=data, order=order, module=_module_of(path))
         file_ctx.known_modules = known_modules
         _collect_imports(data, root, file_ctx)
         _collect_members(data, root, file_ctx, types)
-        prepared.append((file_ctx, root))
+        prepared.append((file_ctx, root, tree))
     # Field declarations are corpus-global: a read in one file resolves a
     # field declared in another. Types resolve at collection, when the
     # defining file's imports are in scope.
     merged_declared: set[tuple[str, str]] = set()
     merged_types: dict[tuple[str, str], str] = {}
-    for file_ctx, _ in prepared:
+    for file_ctx, _, _ in prepared:
         merged_declared.update(file_ctx.declared_fields)
         merged_types.update(file_ctx.field_types)
-    for file_ctx, root in prepared:
+    for file_ctx, root, _ in prepared:
         file_ctx.declared_fields = set(merged_declared)
         file_ctx.field_types = dict(merged_types)
         for (symbol_path, qualified, start_line), ref in callers.items():

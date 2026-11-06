@@ -1,6 +1,6 @@
 # Design: RepoGuidingAgent plus gateway scope hints
 
-First step of the source-code onboarding run. The planner's first decision — which service to start from — moves into a standalone, independently testable routing agent. Its ranked output flows into the C04 gateway as ordering-only scope hints: performance, never admissibility. Deterministic v1, no model judgment, measurable top-k. LLM rerank is a port-compatible follow-up, taken only if measurement demands it.
+First step of the source-code onboarding run. The planner's first decision — which repo to start from — moves into a standalone, independently testable routing agent. It returns ranked **repos**; the loop resolves those repos to gateway datasource scope through the inventory (repos own the repo→gateway map, the gateway never learns it). Resolution output flows into the C04 gateway as ordering-only scope hints: performance, never admissibility. Deterministic ranker plus optional LLM judge, measurable top-k.
 
 ## Context
 
@@ -32,7 +32,8 @@ The router closes exactly this gap: frame in, ranked starting services out, hint
 
 **Non-Goals:**
 
-- LLM-judged ranking in v1 — reserved as a port-compatible implementation behind the same contract, taken only on measured top-k misses.
+- MCP server for repo-graph tools — deferred to a later task (R9); tools ship in-process only.
+- Google provider for tool calling — excluded until driver parity (R6).
 - Static repo inventory — v1 reads an operator-provided snapshot (content-hash versioned); a table arrives only if the snapshot needs history.
 - Multi-service fan-out planning, ownership inference, dependency-graph routing — the agent ranks starting points; traversal stays with C05/C07.
 - Database-backed signals (catalog volumes, log shapes, grant maps) — excluded by the source-only run scope; the signal set grows when Oracle/logs land.
@@ -56,12 +57,23 @@ class RepoEntry(BaseModel):  # one inventory row, frozen
     service_names: tuple[str, ...]  # services hosted here; usually one
     datasource_ids: tuple[str, ...]  # gateway scope keys for those services
     owns: tuple[str, ...] = ()  # owned nouns: tables, queues, API prefixes
+    exposed_paths: tuple[str, ...] = ()  # served route templates; functionality signal
+    aliases: tuple[str, ...] = ()  # deprecated, ignored by routing; reads only
+    summary: str = ""  # what the repo does, max 50 words; the judge ranks on this
+    responsibilities: str = ""  # what the repo owns operationally; curated
+    workflows: str = ""  # key transactional flows it handles; curated
 
 
-class ScopeHint(BaseModel):  # one ranked candidate, frozen
-    datasource_id: str
+class RepoHint(BaseModel):  # one ranked repo, frozen
+    repo_root: str
     rank: int  # 1-based position in this answer
     reason: str  # which signal fired, in one line
+
+
+class ScopeHint(BaseModel):  # gateway-side scope, frozen; the loop builds these
+    datasource_id: str
+    rank: int
+    reason: str
 
 
 class RoutingRequest(BaseModel):  # frozen
@@ -74,15 +86,21 @@ class RoutingRequest(BaseModel):  # frozen
 
 class RoutingResult(BaseModel):  # frozen, ordered
     tenant_id: str
-    hints: tuple[ScopeHint, ...]  # rank order; may be empty (no signal)
+    hints: tuple[RepoHint, ...]  # rank order; may be empty (no signal)
 
 
 @runtime_checkable
 class RepoGuidingAgentPort(Protocol):
-    """Rank starting services. Deterministic: same frame plus inventory, same ranking."""
+    """Rank starting repos. Deterministic: same frame plus inventory, same ranking."""
 
     async def route(self, request: RoutingRequest) -> RoutingResult:
-        """Return ranked candidates with reasons. Empty hints means route blind."""
+        """Return ranked repos with reasons. Empty hints means route blind."""
+        ...
+
+    async def resolve_scope(
+        self, tenant_id: str, hints: tuple[RepoHint, ...]
+    ) -> tuple[ScopeHint, ...]:
+        """Resolve repo hints to gateway datasource hints, in repo rank order."""
         ...
 
 
@@ -105,17 +123,17 @@ class RepoInventoryPort(Protocol):
 
 The planner's first action is `route`, and the hints flow into the step-zero evidence pull. No heuristic lives in the planner: a standalone agent is testable without a loop, a gateway, or a model; a planner-embedded first guess would be none of those. Rejected: planner-owned heuristic routing (burns turn budget on routing mistakes, unmeasurable in isolation) and a pre-reasoning C08 step (C08 frames questions deterministically and stays judgment-free; ranking is judgment, even when deterministic).
 
-When an `LlmCompletionPort` is wired in, `route` renders the frame plus the snapshot into a prompt (`render_routing_prompt`), asks the model for up to three starting points, drops unknown datasource ids with a warning, and caps at three. Unparseable model output degrades to empty hints with a warning — the accepted cost of a wrong-or-silent judge is exactly today's blind search, never a failure. Typed provider failures propagate; an unwired LLM means the deterministic ranker decides. The `strategy` field on the answer records which engine produced the hints (`llm` vs `deterministic`), so the benchmark always knows what it is measuring.
+When an `LlmCompletionPort` is wired in, `route` renders the frame plus the snapshot into a repo-shaped prompt (`render_routing_prompt`: 3-rule rubric — OWNS first, then workflow plus summary and exposed-path match, then named-service; keyword overlap is never grounding; `[]` when ungrounded) plus the full R6 tool set (`routing/tools.py:routing_tools`, graph reads plus terminal submit), calls the model with `tool_choice=required`, and requires the terminal `submit_repo_ranking` call (max 3, best first). The loop runs at most 5 turns (3 is the target), stops graph reads early on repeats or no-new-signals, and degrades to empty hints on expiry; `provider=google` fails closed before any call. Text answers remain as fallback for text-only drivers. Unknown repo roots are dropped with a warning and capped at three. Unparseable model output or an expired turn budget degrades to empty hints with a warning — the accepted cost of a wrong-or-silent judge is exactly today's blind search, never a failure. Typed provider failures propagate; an unwired LLM means the deterministic ranker decides. The `strategy` field on the answer records which engine produced the hints (`llm` vs `deterministic`), so the benchmark always knows what it is measuring. The loop resolves repo hints to `ScopeHint`s via `resolve_scope` (rank order preserved, one scope hint per datasource id, judge's reason carried through) before the step-zero pull — the gateway only ever sees datasource scope, never repos.
 
-### R2: Deterministic v1 with corpus-derived signals
+### R2: Deterministic ranker with corpus-derived signals, repo-first
 
-Ranking is a pure function over the request plus the snapshot. Three signal families, all deterministic, all auditable from the reason string:
+Ranking is a pure function over the request plus the snapshot. One grounding gate plus per-field BM25, all deterministic, all auditable from the reason string:
 
-1. **Reference hit** (weight 100) — a frame reference head matches an owned noun (`table:pk` grounds on the table; `investigation` UUIDs never match). Comparison is case-folded and stem-insensitive (`carts` grounds `cart`).
-2. **Name overlap** (weight 10) — query tokens intersect service-name *plus curated alias* tokens. Names split on case boundaries (`PaymentOrchestrationService` → payment + orchestration + service) as well as separators; tokens are stemmed; **corpus-stopwords are dropped** — any token present in more than half the inventory entries (e.g. `service` in a `*-service` estate) carries no signal. Remaining matches list the token (`name:checkout`).
+1. **Reference hit** (gate weight 100) — a frame reference head matches an owned noun (`table:pk` grounds on the table; `investigation` UUIDs never match), or a path-kind reference (`path`, `api`, `route`, `endpoint`, `url`) matches a served route template. Comparison is case-folded and stem-insensitive (`carts` grounds `cart`).
+2. **Per-field BM25** — the query scores three document fields independently with Okapi BM25 (`code_intel/bm25.py`, k1 1.2 / b 0.75) over identifier-aware tokens with natural-language stopwords removed: exposed paths (weight 0.5), service names (weight 0.3, camel and separator splits), curated text (weight 0.2, over summary plus responsibilities plus workflows). Path templates strip `{placeholders}` and `:params` before tokenizing; blank fields abstain. **Stopwords are per-field** — a token frequent in most names (e.g. `service` in a `*-service` estate) carries no name signal but can still fire as a path or curated token. Remaining matches list the token (`path:orders`, `name:checkout`, `desc:payment`). Aliases are ignored. BM25 positivity and reason overlap share one tokenization, so a scoring field always names its tokens — empty reasons are unrepresentable.
 3. **Lookup boost** (weight 1) — `lookup` kinds up-rank entries that already fired a reference hit. Small, documented, never decisive alone.
 
-Ties break on `repo_root` sort. Every hint carries the firing signals (`"ref:orders + name:checkout"`); token lists in reasons are sorted and bounded. No scores leave the agent — only ranks and reasons — so callers cannot over-fit to weights a later version re-tunes. `aliases` is curated human knowledge on the entry (reviewed, operator-side), distinct from mined nouns: abbreviations and concatenated names (`consentorkstrtn` → consent) are undecidable from text alone, so they are asserted, never guessed. Empty hints is a valid answer and means today’s blind behavior downstream.
+Ties break on `repo_root` sort. Every hint carries the firing signals (`"ref:orders + path:orders + name:checkout"`); token lists in reasons are sorted and bounded. Hints name repos, not datasources — one hint per repo, no fan-out inside the answer. No scores leave the agent — only ranks and reasons — so callers cannot over-fit to weights a later version re-tunes. `aliases` remains on the entry for reads only and is ignored by ranking, prompt rendering, and the digest. Empty hints is a valid answer and means today’s blind behavior downstream. The inventory digest covers `repo_root`, service names, datasource ids, owns, exposed paths, summary, responsibilities, and workflows; alias edits never move it, path edits do.
 
 ### R3: Hints are database-hint-like — performance only
 
@@ -137,17 +155,42 @@ The gateway fans out to all configured sources every pull — hints only change 
 
 v1 takes the repo inventory as a frozen input value (operator-provided snapshot of `RepoEntry` rows). The snapshot's content hash is logged at build/first-use and asserted in goldens, so a stale inventory is measured drift, not silent rot. No table, no migration, no RLS surface: inventory is configuration shaped like data, and it stays that way until something needs its history — at which point that need gets its own design note.
 
-### R6: LLM judge is the primary path when wired; deterministic ranker is the floor
+### R6: Agentic judge with repo-graph tools; deterministic ranker is the floor
 
-The agent asks the model for up to three starting repos over the full snapshot (no shortlist — fifteen repos fit comfortably) and validates every id against the snapshot before returning. When no LLM is wired, when the inventory is empty, or when the model answer cannot be parsed, the deterministic ranker (R2) decides or the answer is empty — today's blind behavior, never an error. The deterministic core doubles as the benchmark's comparison baseline and as the no-LLM path, so it stays golden-tested regardless of which engine answers in production.
+The agent asks the model for up to three starting repos over the full snapshot (no shortlist — fifteen repos fit comfortably) and validates every id against the snapshot before returning. When wired, the model may call repo-graph tools before answering; the terminal call is always `submit_repo_ranking`. Tool results are local reads over cached `RepositoryDetails` plus `RouteMap` artifacts — never new extraction. When no LLM is wired, when the inventory is empty, when the turn budget expires, or when the model answer cannot be parsed, the deterministic ranker (R2) decides or the answer is empty — today's blind behavior, never an error. The deterministic core doubles as the benchmark's comparison baseline and as the no-LLM path, so it stays golden-tested regardless of which engine answers in production.
+
+Full tool set (all pure, tenant-scoped, bounded):
+
+- `repos.list` — snapshot rows (`repo_root`, services, owns; no curated text, no aliases).
+- `repos.get` — one entry projection with curated `summary` plus `responsibilities`, `workflows`, and paths; unknown root returns a tool error.
+- `owns.lookup` — repos owning a noun; same stemming as R2.
+- `services.list` / `services.get` — `RouteNode` rows filtered by repo, with controllers, exposed paths, labels, identity grade.
+- `routes.by_path` — edges whose operations contain a path, plus owning servers.
+- `routes.neighbors` — inbound/outbound `RouteEdge` peers for a service key, with grade filter.
+- `edges.unresolved` — `UNRESOLVED` connections grouped by logical target and reason.
+- `code.neighbors` — `traverse_graph` over cached graphs, bounded by `max_depth` and `max_nodes`.
+- `tables.for_repo` / `tables.hubs` — owned nouns plus `rank_hubs` fan-in/fan-out.
+- `submit_repo_ranking` — terminal tool, `{hints: [{repo_root, reason}]}` max 3, validated like text answers.
+
+Turn budget: 3 turns is the success target; 5 is the hard max. Stop early when a turn yields no new repos, no new edges, or a repeated tool call with identical arguments. Expired budget degrades to empty hints with a warning, never to a text guess.
+
+Provider exclusion: Google is excluded until its driver gains send plus parse parity with the OpenAI-compatible and Anthropic drivers. Routing with `provider=google` plus tools fails closed at request build.
 
 ### R7: Planner wiring is a call, not a claim
 
-Step zero calls `route`, records the returned hints on the turn, and passes them into evidence pulls as `scope_hints`. The planner never edits, reweights, or second-guesses hints — if hints are bad, the benchmark's hint-hit rate says so and R6 triggers. The turn's `TurnResult` carries the consumed guidance (`scope_hints` plus `routing_strategy`, empty when unrouted) so callers read it from the return value, not the table; the routing request and the routing answer are both DEBUG-logged at the call site (request by frame/kind/counts, never raw query text), and the terminal turn landmark carries `strategy` plus hint count. Planner judgment starts at step one, over evidence, not over routing.
+Step zero calls `route`, resolves repo hints to gateway scope via `resolve_scope`, records the resolved hints on the turn, and passes them into evidence pulls as `scope_hints`. The planner never edits, reweights, or second-guesses hints — if hints are bad, the benchmark's hint-hit rate says so and R6 triggers. The turn's `TurnResult` carries the consumed guidance (`scope_hints` plus `repo_hints` plus `routing_strategy`, empty when unrouted) so callers read it from the return value, not the table; the routing request and the routing answer are both DEBUG-logged at the call site (request by frame/kind/counts, never raw query text; answer carries repo count plus resolved datasource ids), and the terminal turn landmark carries `strategy` plus hint count. Planner judgment starts at step one, over evidence, not over routing.
 
 ### R8: Routing decisions persist in their own table, one row per engine
 
-Each routed turn writes one `routing_decision` row per engine that ran, keyed `(tenant_id, investigation_id, turn_index, strategy)` (`RoutingDecisionStorePort`, `DbRoutingDecisionStore`, migration `0008`). Agentic mode writes the LLM row (engine of record) plus the deterministic control row over the same frame and inventory digest; deterministic mode writes one row; no router means no rows. Writes are best-effort — failure logs `routing decision unwritten` with traceback and the turn continues blind, because routing must never gate the investigation. A missing row means unwritten, and replaying the same engine key returns the recorded hints unchanged.
+Each routed turn writes one `routing_decision` row per engine that ran, keyed `(tenant_id, investigation_id, turn_index, strategy)` (`RoutingDecisionStorePort`, `DbRoutingDecisionStore`, migration `0008`). Rows store the engine's repo hints (not resolved scope — resolution is deterministic from the digest-pinned snapshot). Agentic mode writes the LLM row (engine of record) plus the deterministic control row over the same frame and inventory digest; deterministic mode writes one row; no router means no rows. Agentic rows also record the tool-call sequence (names plus arguments, never message text) for replay. Writes are best-effort — failure logs `routing decision unwritten` with traceback and the turn continues blind, because routing must never gate the investigation. A missing row means unwritten, and replaying the same engine key returns the recorded hints unchanged.
+
+### R9: Repo-graph tools ship in-process; MCP server is deferred
+
+The tool implementations in R6 are plain functions over cached registry plus route-map artifacts, called directly by `RepoGuidingAgent.route`. No MCP transport, no new service, no new auth surface. A later task may expose the same functions as an MCP server (`repos.list`, `owns.lookup`, `services.neighbors`, and peers) for external agents; that task owns the transport, capability grants, and audit logging. Until then, tools are in-process only and never leave the routing call.
+
+### R10: Curated text stays curated; services and edges never rewrite it
+
+`onboard_repository` takes `summary` (max 50 whitespace-split words, fail closed), `responsibilities`, and `workflows` as operator-curated text. Services, connections, owns, and exposed paths arrive as separate fields and are stored separately; nothing mined is merged into the curated text. The router consumes them as independent signals (R2): curated tokens reinforce, owns ground references, names match services, paths match functionality. Aliases are accepted on reads but ignored everywhere else. This keeps curation auditable and the digest meaningful — curated-text edits move the digest, mined-graph changes move the route map, never both at once. The prompt renders at most 100 tokens per repo (chars/4; truncation order workflows, responsibilities, paths) and the whole prompt stays under 100 tokens times repos plus two.
 
 ## Data Storage
 
@@ -161,10 +204,10 @@ Input and output schemas stay separate, never shared. `RoutingRequest` reference
 
 | Port | Method | Notes |
 |---|---|---|
-| `RepoGuidingAgentPort` | `route(request) -> RoutingResult` | New; deterministic v1, scripted fake for planner tests |
+| `RepoGuidingAgentPort` | `route(request) -> RoutingResult` + `resolve_scope(tenant, hints) -> ScopeHint...` | New; deterministic ranker plus agentic judge with repo-graph tools; scripted fake for planner tests |
 | `RepoInventoryPort` | `list/add/remove` | New; file-backed v1, onboarding writes through the same seam later |
 | `EvidenceGatewayPort` | `retrieve(request) -> EvidenceResult` | Unchanged shape plus optional `scope_hints`; `datasource_ids` semantics untouched |
-| `LlmCompletionPort` | `complete(request) -> CompletionResult` | Phase 0 as-is; the agent calls it when wired, temperature 0.5 default |
+| `LlmCompletionPort` | `complete(request) -> CompletionResult` | Tools plus `tool_choice` supported on OpenAI-compatible and Anthropic drivers; Google excluded until parity; routing uses `tool_choice=required`, temperature 0 default |
 
 Builders land with services: `build_repo_guiding_agent(inventory, llm=None)` returns the deterministic ranker, or the LLM judge when a purpose-built client is passed in; planner wiring is a call-site change (optional router on the loop and builder, hints into the step-zero pull), no new builder. No routes, no CLI, no new outbound clients.
 
@@ -184,14 +227,14 @@ Dotted names are canonical; env vars replace `.` with `_` and uppercase (`inques
 | `inquest.llm.default-api-version` | `INQUEST_LLM_DEFAULT_API_VERSION` | `2024-02-01`; pinned per resource |
 | `inquest.llm.routing.provider` | `INQUEST_LLM_ROUTING_PROVIDER` | Falls back to default |
 | `inquest.llm.routing.model` | `INQUEST_LLM_ROUTING_MODEL` | Falls back to default |
-| `inquest.llm.routing.temperature` | `INQUEST_LLM_ROUTING_TEMPERATURE` | `0.5` |
+| `inquest.llm.routing.temperature` | `INQUEST_LLM_ROUTING_TEMPERATURE` | `0.0` |
 | `inquest.llm.routing.max-tokens` | `INQUEST_LLM_ROUTING_MAX_TOKENS` | Falls back to default |
 | `inquest.llm.<provider>.messaging.endpoint` | `INQUEST_LLM_<PROVIDER>_MESSAGING_ENDPOINT` | Provider default URL |
 | `inquest.llm.<provider>.messaging.api-key` | `INQUEST_LLM_<PROVIDER>_MESSAGING_API_KEY` | Required; fail-closed naming purpose and provider |
 | `inquest.llm.<provider>.messaging.api-version` | `INQUEST_LLM_<PROVIDER>_MESSAGING_API_VERSION` | Driver default (header or path per provider) |
 | `inquest.llm.<provider>.messaging.timeout-s` | `INQUEST_LLM_<PROVIDER>_MESSAGING_TIMEOUT_S` | Falls back to `default-timeout-s` |
 
-`build_llm_client_for(config, "routing")` resolves provider, model, connection, sampling, and timeout into one bound instance; unknown purposes and missing models or keys fail closed by name. The `azure` provider posts the OpenAI chat shape to `{endpoint}/openai/deployments/{deployment}/chat/completions?api-version=...` with the `api-key` header — same envelope as the reference SDK client, raw `httpx` underneath. Its connection (key, end-point, deployment, api-version) lives at the default level, one Azure resource per topology; sampling still varies per purpose. Temperature 0.5 keeps judgments stable without pretending determinism — no seed pinning, since identical answers are not required, only identical contracts.
+`build_llm_client_for(config, "routing")` resolves provider, model, connection, sampling, and timeout into one bound instance; unknown purposes and missing models or keys fail closed by name. The `azure` provider posts the OpenAI chat shape to `{endpoint}/openai/deployments/{deployment}/chat/completions?api-version=...` with the `api-key` header — same envelope as the reference SDK client, raw `httpx` underneath. Its connection (key, end-point, deployment, api-version) lives at the default level, one Azure resource per topology; sampling still varies per purpose. Temperature 0.0 keeps ranking judgments as stable as the provider allows — no seed pinning, since identical answers are not required, only identical contracts.
 
 ## Implementation Detail
 
@@ -255,11 +298,19 @@ This document. The agent contract, the gateway seam, and the measurement story l
 
 None. The router is pre-reasoning orchestration over existing seams (C08 frames in, C04 pulls out); it adds no component edge. If the LLM rerank lands, it consumes the Phase 0 port — still no map change.
 
+## Measurement (100-question set over a 15-repo inventory)
+
+Repo-first cutover, inventory digest `4ccff59c346035f8` (descriptions included):
+
+- Deterministic ranker: **21/100** top-k. Accurate 8/20, fuzzy 3/70, fake 10/10 (empty answers where ungrounded, including both referenced fakes).
+- LLM judge (temperature 0, approved repo prompt): **17/100**. Accurate 5/20, fuzzy 2/70, fake 10/10. Zero `routing dropped unknown` warnings across 100 calls — the judge stayed inside the inventory vocabulary. Typical route_ms 300–1200.
+- Description signal: the only verdict change versus the no-description baseline (22/100) is one lexically ambiguous question (two repos own the two queried nouns). Before, the expected repo won a 10-point tie on `repo_root` sort luck; description reinforcement on competing repos moves it to rank 5. Recorded as ambiguity, not tuned around. No other question flips either way; the description signal adds recall (more repos fire) with no further verdict movement.
+
 ## Risks / Trade-offs
 
 ### Name overlap makes top-1 a lie
 
-Several estate services share noun space (`pricing-service` vs `shoppremiums-service`, checkout-adjacent carts). Mitigation: the contract promises top-k, never top-1, and reasons make every ranking auditable. A golden pins the ambiguous cases so drift shows up as test failure, not production mystery.
+Several analyzed services share noun space (two pricing-ish services, checkout-adjacent carts). Mitigation: the contract promises top-k, never top-1, and reasons make every ranking auditable. A golden pins the ambiguous cases so drift shows up as test failure, not production mystery.
 
 ### Inventory staleness is silent by default
 

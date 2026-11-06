@@ -18,6 +18,7 @@ from inquest.foundation.llm.core.model import CompletionRequest, CompletionResul
 from inquest.foundation.llm.core.openai import (
     openai_messages,
     openai_result,
+    openai_tools,
     raise_for_llm_status,
 )
 from inquest.foundation.logging import get_logger
@@ -52,20 +53,24 @@ class AzureCompletionClient:
             request.temperature if request.temperature is not None else self._resolved.temperature
         )
         logger.debug(
-            "llm completion requested provider=azure model=%s messages=%d",
+            "llm completion requested provider=azure model=%s messages=%d tools=%d",
             model,
             len(request.messages),
+            len(request.tools),
         )
         api_version = quote(self._resolved.api_version, safe="")
         url = (
             f"{endpoint}/openai/deployments/{deployment}/chat/completions?api-version={api_version}"
         )
-        body = {
+        body: dict[str, object] = {
             "model": deployment,
             "messages": openai_messages(request.messages),
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
+        if request.tools:
+            body["tools"] = openai_tools(request.tools)
+            body["tool_choice"] = request.tool_choice
         try:
             response = await fetch(
                 self._client,

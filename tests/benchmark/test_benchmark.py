@@ -112,7 +112,7 @@ def test_llm_router_wires_through_harness() -> None:
         _estate(estate)
         inventory = example_inventory()
         corpus, _ = build_corpus(estate, inventory)
-        llm = ScriptedLlmCompletion('[{"datasource_id": "shop", "reason": "owns orders"}]')
+        llm = ScriptedLlmCompletion('[{"repo_root": "shop/checkout", "reason": "owns orders"}]')
         out: dict[str, object] = run_benchmark(
             example_questions(), inventory, estate, corpus, runs=1, router_llm=llm
         )
@@ -159,4 +159,4 @@ def test_goldens_load() -> None:
         "shop/checkout",
         "shop/pricing",
     ]
-    assert [entry.service_names for entry in load_inventory(root)][0] == ("checkout-service",)
+    assert [entry.service_names for entry in load_inventory(root)][0] == ("checkout-handler",)

@@ -44,9 +44,10 @@ class GoogleCompletionClient:
             request.temperature if request.temperature is not None else self._resolved.temperature
         )
         logger.debug(
-            "llm completion requested provider=google model=%s messages=%d",
+            "llm completion requested provider=google model=%s messages=%d tools=%d",
             model,
             len(request.messages),
+            len(request.tools),
         )
         system_parts = [m.content for m in request.messages if m.role is ChatRole.SYSTEM]
         contents = [

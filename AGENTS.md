@@ -37,7 +37,7 @@ Innate knowledge is stale until verified. Check docs, code, and live behavior be
 
 ## Repo hygiene
 
-- `tmp/` is scratch (gitignored). Never reference `tmp/` paths from `docs/`, code, config, or tests. Extract what matters into the real artifact with no pointer back.
+- `tmp/` is local scratch (gitignored). All coding lives in the repo (`src/`, `tests/`, `components/`); execution scratch lives in the system `/tmp` only, never in the repo. Never reference `tmp/` paths from `docs/`, code, config, or tests. Extract what matters into the real artifact with no pointer back. Never store operator info in the repo.
 - No legacy branches for compatibility. No dual-schema readers. When a shape changes, migrate the code and its tests to the new shape directly.
 - Version-pinned behavior, never env-switched: entities carry their semantics version (e.g. `metadata["verifier_version"]`); in-flight rows keep their version, new rows take current. Never gate old-vs-new on environment variables.
 - Operator run material (tenant profiles, seed artifacts, probe outputs) stays in the operator directory and never enters the repo. Reference operator findings only as anonymized successors.

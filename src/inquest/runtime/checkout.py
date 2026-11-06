@@ -12,6 +12,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
 
 from inquest.code_intel.facts import CodeFactsDocument
+from inquest.code_intel.resources import CodeConfigDocument
 from inquest.code_intel.search import CodeSearchDocument
 from inquest.code_intel.tables import CodeDdlDocument
 from inquest.foundation.logging import bounded, get_logger
@@ -23,6 +24,7 @@ DEFAULT_MAX_FILES = 200
 DEFAULT_MAX_BYTES = 524288
 DEFAULT_CODE_SUFFIXES = (".py", ".java")
 DEFAULT_DDL_SUFFIXES = (".sql",)
+DEFAULT_CONFIG_SUFFIXES = (".properties", ".yaml", ".yml")
 _PEEK_BYTES = 8192
 
 
@@ -34,6 +36,7 @@ class CheckoutCorpus(BaseModel):
     documents: tuple[CodeSearchDocument, ...] = Field(default=())
     facts_docs: tuple[CodeFactsDocument, ...] = Field(default=())
     ddl_docs: tuple[CodeDdlDocument, ...] = Field(default=())
+    configs: tuple[CodeConfigDocument, ...] = Field(default=())
     skipped: tuple[str, ...] = Field(default=(), description="Relative paths skipped and why-not.")
 
 
@@ -47,6 +50,16 @@ def _is_text(path: Path) -> bool:
 
 @traced("runtime.checkout.read")
 @timed("runtime.checkout.read")
+def _profile_for(filename: str) -> str:
+    """Profile suffix from application-<profile> names, else empty."""
+    stem = filename.rsplit(".", 1)[0]
+    if "-" in stem:
+        return stem.split("-", 1)[1]
+    return ""
+
+
+@traced("runtime.checkout.read")
+@timed("runtime.checkout.read")
 def read_checkout(
     root: Path,
     *,
@@ -54,11 +67,13 @@ def read_checkout(
     max_bytes: int = DEFAULT_MAX_BYTES,
     code_suffixes: tuple[str, ...] = DEFAULT_CODE_SUFFIXES,
     ddl_suffixes: tuple[str, ...] = DEFAULT_DDL_SUFFIXES,
+    config_suffixes: tuple[str, ...] = DEFAULT_CONFIG_SUFFIXES,
 ) -> CheckoutCorpus:
     """Sweep a checkout into per-port documents. Sorted for determinism, capped, quiet."""
     documents: list[CodeSearchDocument] = []
     facts_docs: list[CodeFactsDocument] = []
     ddl_docs: list[CodeDdlDocument] = []
+    configs: list[CodeConfigDocument] = []
     skipped: list[str] = []
     if not root.is_dir():
         raise NotADirectoryError(f"checkout root is not a directory: {root}")
@@ -68,12 +83,14 @@ def read_checkout(
         rel = str(path.relative_to(root))
         suffix = path.suffix.lower()
         if suffix in code_suffixes:
-            is_ddl = False
+            kind = "code"
         elif suffix in ddl_suffixes:
-            is_ddl = True
+            kind = "ddl"
+        elif suffix in config_suffixes:
+            kind = "config"
         else:
             continue
-        if len(documents) + len(ddl_docs) >= max_files:
+        if len(documents) + len(ddl_docs) + len(configs) >= max_files:
             skipped.append(rel)
             continue
         try:
@@ -84,16 +101,19 @@ def read_checkout(
         except (OSError, UnicodeDecodeError):
             skipped.append(rel)
             continue
-        if is_ddl:
+        if kind == "ddl":
             ddl_docs.append(CodeDdlDocument(path=rel, text=text))
+        elif kind == "config":
+            configs.append(CodeConfigDocument(path=rel, text=text, profile=_profile_for(path.name)))
         else:
             documents.append(CodeSearchDocument(path=rel, text=text))
             facts_docs.append(CodeFactsDocument(path=rel, text=text))
     logger.debug(
-        "checkout read root=%s docs=%d ddl=%d skipped=%d",
+        "checkout read root=%s docs=%d ddl=%d configs=%d skipped=%d",
         root.name,
         len(documents),
         len(ddl_docs),
+        len(configs),
         len(skipped),
     )
     if skipped:
@@ -102,6 +122,7 @@ def read_checkout(
         documents=tuple(documents),
         facts_docs=tuple(facts_docs),
         ddl_docs=tuple(ddl_docs),
+        configs=tuple(configs),
         skipped=tuple(skipped),
     )
 
@@ -109,6 +130,7 @@ def read_checkout(
 __all__ = [
     "CheckoutCorpus",
     "DEFAULT_CODE_SUFFIXES",
+    "DEFAULT_CONFIG_SUFFIXES",
     "DEFAULT_DDL_SUFFIXES",
     "DEFAULT_MAX_BYTES",
     "DEFAULT_MAX_FILES",

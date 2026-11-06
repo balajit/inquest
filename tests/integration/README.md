@@ -59,6 +59,18 @@ Rules that keep this suite honest as it grows:
 - **Fixture catalog agreement is explicit.** `tests/fixtures/c06/shop_schema.sql`
   mirrors the `_QUERIES` domain used across C05 unit tests. `test_ddl_*`
   asserts the static DDL links the same ops the live catalog would serve.
+- **Routing graph tools are in-process and unit-proven; no HTTP surface.**
+  `repos.list/get`, `owns.lookup`, `services.list`, `routes.by_path/neighbors`,
+  `edges.unresolved`, `tables.for_repo/hubs`, and terminal `submit_repo_ranking`
+  run as pure functions over cached rows in `RepoGuidingAgent.route` (5-turn max,
+  TOOL-role results, google excluded). Unit coverage lives in
+  `tests/routing/test_repo_guiding.py`; no route test needed until an MCP
+  transport lands.
+- **Repository registry persistence is sqlite-proven; live RLS stays deferred.**
+  `tests/registry/test_registry_persistence.py` covers upsert, replay, and
+  tenant scoping against sqlite `create_all`. The `repository_registry` RLS
+  policy itself has no live-PG proof yet — a live-backed registry test lands
+  with the first route or onboarding surface that writes it.
 - **Triage cross-check is live end to end.**
   `test_evidence_triage_crosscheck.py` builds a tmp checkout whose DDL claims
   three tables, creates two of them as `inquest_it_*` scratch tables in

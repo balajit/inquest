@@ -15,10 +15,12 @@ build/
 .coverage
 htmlcov/
 
-# Scratch (gitignored by contract; never referenced from docs/code/config/tests)
+# Local scratch (gitignored by contract; never referenced from docs/code/config/tests).
+# All coding lives in the repo; execution scratch lives in the system /tmp only.
 tmp/
+logs/
 
-# Operator material (gitignored by contract; estate identifiers live here only)
+# Operator material (gitignored by contract; estate identifiers live here only, never in the repo)
 operator/
 
 # OS / editor
