@@ -199,6 +199,59 @@ def test_openai_carries_tool_history_ids() -> None:
     _run(scenario())
 
 
+def test_anthropic_maps_tool_history_to_blocks() -> None:
+    """Assistant calls become tool_use blocks; tool turns merge into tool_result blocks."""
+    from inquest.foundation.llm.core.anthropic import anthropic_messages
+    from inquest.foundation.llm.core.model import LlmToolCall
+
+    turns = anthropic_messages(
+        (
+            ChatMessage(role=ChatRole.USER, content="rank these repos"),
+            ChatMessage(
+                role=ChatRole.ASSISTANT,
+                content="calling owns.lookup",
+                tool_calls=(
+                    LlmToolCall(
+                        name="owns.lookup",
+                        arguments='{"noun": "orders"}',
+                        call_id="call_one",
+                    ),
+                    LlmToolCall(
+                        name="repos.get",
+                        arguments='{"repo_root": "shop/checkout"}',
+                        call_id="call_two",
+                    ),
+                ),
+            ),
+            ChatMessage(role=ChatRole.TOOL, content='{"repos": []}', call_id="call_one"),
+            ChatMessage(
+                role=ChatRole.TOOL, content='{"repo_root": "shop/checkout"}', call_id="call_two"
+            ),
+        )
+    )
+    assert turns[0] == {"role": "user", "content": "rank these repos"}
+    assistant = turns[1]
+    assert assistant["role"] == "assistant"
+    assert assistant["content"][0] == {"type": "text", "text": "calling owns.lookup"}
+    assert assistant["content"][1] == {
+        "type": "tool_use",
+        "id": "call_one",
+        "name": "owns.lookup",
+        "input": {"noun": "orders"},
+    }
+    assert turns[2] == {
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "call_one", "content": '{"repos": []}'},
+            {
+                "type": "tool_result",
+                "tool_use_id": "call_two",
+                "content": '{"repo_root": "shop/checkout"}',
+            },
+        ],
+    }
+
+
 def test_anthropic_moves_system_top_level() -> None:
     """System messages ride the top-level system field, not the turns."""
 

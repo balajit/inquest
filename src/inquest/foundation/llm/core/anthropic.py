@@ -9,6 +9,7 @@ import httpx
 from inquest.foundation.http.core.fetch import fetch
 from inquest.foundation.llm.config import ResolvedLlm
 from inquest.foundation.llm.core.model import (
+    ChatMessage,
     ChatRole,
     CompletionRequest,
     CompletionResult,
@@ -58,11 +59,9 @@ class AnthropicCompletionClient:
             len(request.tools),
         )
         system_parts = [m.content for m in request.messages if m.role is ChatRole.SYSTEM]
-        turns = [
-            {"role": m.role.value, "content": m.content}
-            for m in request.messages
-            if m.role is not ChatRole.SYSTEM
-        ]
+        turns = anthropic_messages(
+            tuple(m for m in request.messages if m.role is not ChatRole.SYSTEM)
+        )
         body: dict[str, object] = {
             "model": model,
             "max_tokens": max_tokens,
@@ -109,6 +108,67 @@ class AnthropicCompletionClient:
         if not key:
             raise NotConfiguredError("llm api key is not configured")
         return key
+
+
+def anthropic_messages(
+    messages: tuple[ChatMessage, ...],
+) -> list[dict[str, object]]:
+    """Map chat messages to the Anthropic wire shape.
+
+    Plain turns stay as text. Assistant turns echo requested calls as
+    tool_use blocks; consecutive tool turns merge into one user turn of
+    tool_result blocks keyed by the answered call id.
+    """
+    turns: list[dict[str, object]] = []
+
+    def _flush_text(role: str, text: str) -> None:
+        if turns and turns[-1]["role"] == role and isinstance(turns[-1]["content"], str):
+            turns[-1]["content"] = f"{turns[-1]['content']}\n\n{text}"
+        else:
+            turns.append({"role": role, "content": text})
+
+    pending_results: list[dict[str, object]] = []
+
+    def _flush_results() -> None:
+        if pending_results:
+            turns.append({"role": "user", "content": list(pending_results)})
+            pending_results.clear()
+
+    for message in messages:
+        if message.role is ChatRole.TOOL:
+            pending_results.append(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": message.call_id,
+                    "content": message.content,
+                }
+            )
+            continue
+        _flush_results()
+        if message.role is ChatRole.ASSISTANT and message.tool_calls:
+            blocks: list[dict[str, object]] = [{"type": "text", "text": message.content}]
+            for call in message.tool_calls:
+                try:
+                    tool_input: object = json.loads(call.arguments or "{}")
+                except (json.JSONDecodeError, ValueError):
+                    tool_input = {}
+                if not isinstance(tool_input, dict):
+                    tool_input = {}
+                blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": call.call_id,
+                        "name": call.name,
+                        "input": tool_input,
+                    }
+                )
+            turns.append({"role": "assistant", "content": blocks})
+        elif message.role is ChatRole.ASSISTANT:
+            _flush_text("assistant", message.content)
+        else:
+            _flush_text("user", message.content)
+    _flush_results()
+    return turns
 
 
 def _anthropic_tools(blocks: list[object]) -> tuple[LlmToolCall, ...]:
@@ -167,4 +227,9 @@ def _anthropic_tool_defs(tools: tuple[LlmTool, ...]) -> list[dict[str, object]]:
     ]
 
 
-__all__ = ["AnthropicCompletionClient", "_anthropic_tool_defs", "_anthropic_tools"]
+__all__ = [
+    "AnthropicCompletionClient",
+    "_anthropic_tool_defs",
+    "_anthropic_tools",
+    "anthropic_messages",
+]
