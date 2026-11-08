@@ -36,6 +36,15 @@ class RuntimeConfig(InquestBaseSettings):
     catalog_max_age_s: float = Field(
         default=3600.0, ge=0.0, description="Reuse a snapshot newer than this."
     )
+    count_timeout_s: float = Field(
+        default=30.0, gt=0.0, description="Per-table budget for bounded counts and probes."
+    )
+    count_budget_s: float = Field(
+        default=300.0, gt=0.0, description="Global budget for one capture's counts and probes."
+    )
+    count_partition_slices: int = Field(
+        default=8, ge=1, description="Newest partitions counted per partitioned table."
+    )
 
 
 class DiagnosticQueryConfig(InquestBaseSettings):

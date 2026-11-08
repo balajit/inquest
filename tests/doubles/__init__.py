@@ -27,6 +27,11 @@ from tests.doubles.mcp_ports import (
     ScriptedMcpQuery,
     assert_mcp_port_contract,
 )
+from tests.doubles.oracle_fakes import (
+    ScriptedConnection,
+    ScriptedInspector,
+    ScriptedResult,
+)
 from tests.doubles.probe_ports import ScriptedProbePort, assert_probe_port_contract
 from tests.doubles.profile_ports import PresetProfiles, assert_profile_port_contract
 from tests.doubles.querybank_ports import ScriptedQueryBank, assert_query_bank_port_contract
@@ -71,6 +76,9 @@ __all__ = [
     "ScriptedRepoGuidingAgent",
     "ScriptedRepoInventory",
     "ScriptedCatalog",
+    "ScriptedConnection",
+    "ScriptedInspector",
+    "ScriptedResult",
     "ScriptedRunDispatch",
     "assert_advisory_port_contract",
     "assert_batch_intake_port_contract",

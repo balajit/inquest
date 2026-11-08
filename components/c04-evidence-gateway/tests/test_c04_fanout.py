@@ -332,10 +332,13 @@ def test_catalog_allowlist_scopes_live_capture(
     seen: list[object] = []
 
     async def _fake_reflect(
-        source: DatasourceRef, table_allowlist: tuple[str, ...] | None = None
+        source: DatasourceRef,
+        table_allowlist: tuple[str, ...] | None = None,
+        count_timeout_s: float | None = None,
+        count_budget_s: float | None = None,
     ) -> list[ReflectedTable]:
         seen.append(source.datasource_id)
-        _ = table_allowlist
+        _ = (table_allowlist, count_timeout_s, count_budget_s)
         columns = (ReflectedColumn(name="id", data_type="INTEGER", nullable=False),)
         return [
             ReflectedTable(name="orders", columns=columns),

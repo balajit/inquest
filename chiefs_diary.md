@@ -44,3 +44,4 @@ IAP ledger (`docs/IAP_Arch_Eng_Recommendations.log` in the donor repo) holds: gr
 ## Session overrides (analyzed-repository rule)
 
 - [2026-11-04] Per-instance user direction to analyze an external estate read-only for C04 agent-side scoping (source-code onboarding run). Reason: measure and scope code-retrieval, router, and gateway work against a real multi-service codebase. Identifying strings withheld per the documentation rule — direction, date, scope, and reason recorded here, literals nowhere.
+- [2026-11-08] Per-instance owner direction for Phase-0 operator work (docs/plans/oracle-live-verification.md Steps 0-1): target the pre-existing operator catalog datasource rather than provisioning a new one. Scope: Phase-0 live proof only (Edit-modal login, /tmp-only synonym plus COUNT proof); no repo changes. Reason: reuse the established catalog. Identifying strings withheld per the repo-hygiene rule — date, scope, and reason recorded here, literals nowhere.

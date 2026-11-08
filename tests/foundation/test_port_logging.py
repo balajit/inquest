@@ -351,8 +351,13 @@ def test_catalog_capture_logs_request_and_landmark(
     )
     from tests.doubles import AllowAllGrants
 
-    async def _fake_reflect(source: object, table_allowlist: object = None) -> list[ReflectedTable]:
-        _ = (source, table_allowlist)
+    async def _fake_reflect(
+        source: object,
+        table_allowlist: object = None,
+        count_timeout_s: object = None,
+        count_budget_s: object = None,
+    ) -> list[ReflectedTable]:
+        _ = (source, table_allowlist, count_timeout_s, count_budget_s)
         return []
 
     service = DatabaseCatalogService(AllowAllGrants(), InMemoryCatalogStore())
@@ -410,6 +415,44 @@ def test_catalog_grants_logs_request_and_landmark(
         "catalog grant check requested" in line and "datasource_id=shop" in line for line in debugs
     )
     assert any("catalog grants admitted" in line and "tenant_id=t" in line for line in infos)
+
+
+def test_oracle_helpers_log_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Oracle helpers log one DEBUG plus one terminal INFO each."""
+    from inquest.runtime.db import (
+        ORACLE_TEMPORAL_TYPES,
+        ReflectedColumn,
+        TablePartition,
+        classify_event_time,
+        find_missing_fk_targets,
+        run_with_budget,
+        select_recent_partitions,
+    )
+
+    assert (
+        classify_event_time(
+            (ReflectedColumn(name="CREATED_AT", data_type="TIMESTAMP(6)"),),
+            ORACLE_TEMPORAL_TYPES,
+        )
+        == "CREATED_AT"
+    )
+    assert [
+        p.name for p in select_recent_partitions((TablePartition(name="p", position=1),), 5)
+    ] == ["p"]
+    assert find_missing_fk_targets([]) == ()
+    assert run_with_budget(lambda: 1, 5.0, label="t") == 1
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any("event-time classification requested" in line for line in debugs)
+    assert any("event-time classified" in line and "candidate=" in line for line in infos)
+    assert any("partition slice requested" in line for line in debugs)
+    assert any("partition slice selected" in line and "kept=" in line for line in infos)
+    assert any("missing-target scan requested" in line for line in debugs)
+    assert any("missing foreign-key targets scanned" in line for line in infos)
+    assert any("budgeted call requested" in line for line in debugs)
+    assert any("budgeted call completed" in line for line in infos)
 
 
 def test_evidence_retrieve_logs_request_and_landmark(

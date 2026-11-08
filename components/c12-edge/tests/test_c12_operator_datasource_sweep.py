@@ -8,8 +8,10 @@ from datetime import UTC, datetime
 
 from operator_harness import _bound_client
 
+from inquest.code_intel.model import TableRef, TableSchema
 from inquest.edge.deps import EdgeServices
 from inquest.operator.sweep import (
+    DatasourceSweepRun,
     register_sweep_task,
     run_datasource_sweep,
     start_sweep_record,
@@ -19,6 +21,7 @@ from inquest.runtime.db import (
     DatabaseCatalogResult,
     DatabaseDialect,
     DatasourceRef,
+    TableOutcome,
 )
 
 
@@ -284,3 +287,51 @@ def test_superseded_run_keeps_reason_on_late_completion() -> None:
     state, detail = asyncio.run(_drive())
     assert state == "failed"
     assert detail == "sweep superseded by datasource change"
+
+
+def test_completed_sweep_records_owners_and_outcomes() -> None:
+    """A done sweep reports per-schema progress and non-ok outcome counts."""
+
+    class _OutcomeCatalog:
+        async def capture(self, request: DatabaseCatalogRequest) -> DatabaseCatalogResult:
+            """Two schemas plus one guarded table."""
+            _ = request
+            tables = (
+                TableSchema(
+                    table_ref=TableRef(
+                        datasource_id="shop", schema_name="billing", table_name="orders"
+                    )
+                ),
+                TableSchema(
+                    table_ref=TableRef(
+                        datasource_id="shop", schema_name="archive", table_name="orders"
+                    )
+                ),
+            )
+            return DatabaseCatalogResult(
+                tables=tables,
+                dialect=DatabaseDialect.POSTGRESQL,
+                reflected_at=datetime.now(UTC),
+                outcomes={"archive.orders": TableOutcome.GUARDED},
+            )
+
+    async def _drive() -> DatasourceSweepRun:
+        run, _ = start_sweep_record("t", "progress-db", "config-1")
+        request = DatabaseCatalogRequest(
+            tenant_id="t",
+            source=DatasourceRef(
+                datasource_id="progress-db",
+                dialect=DatabaseDialect.POSTGRESQL,
+                dsn="postgresql+asyncpg://u:p@db.internal/db",
+            ),
+            force_refresh=True,
+        )
+        await run_datasource_sweep(run=run, catalog=_OutcomeCatalog(), request=request)  # type: ignore[arg-type]
+        return run
+
+    run = asyncio.run(_drive())
+    assert run.state == "done"
+    assert run.tables_swept == 2
+    assert run.owners_done == 2
+    assert run.owners_total == 2
+    assert run.detail == "1 tables with non-ok outcomes"

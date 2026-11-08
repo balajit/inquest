@@ -70,6 +70,7 @@ def configuration_key(request: DatabaseCatalogRequest) -> str:
         "dsn": request.source.dsn.get_secret_value(),
         "table_allowlist": request.table_allowlist,
         "max_tables": request.max_tables,
+        "include_counts": request.include_counts,
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -241,16 +242,24 @@ async def run_datasource_sweep(
         return
     run.tables_swept = len(result.tables)
     run.tables_refused = 0
+    owners = sorted({table.table_ref.schema_name or "" for table in result.tables})
+    run.owners_done = len(owners)
+    run.owners_total = len(owners)
+    non_ok = len(result.outcomes)
+    run.detail = f"{non_ok} tables with non-ok outcomes" if non_ok else ""
     run.complete = not result.truncated
     run.truncated = result.truncated
     run.state = "done"
     run.updated_at = datetime.now(UTC)
     logger.info(
-        "datasource sweep completed tenant_id=%s datasource_id=%s run_id=%s tables=%d",
+        "datasource sweep completed tenant_id=%s datasource_id=%s run_id=%s "
+        "tables=%d owners=%d outcomes=%d",
         run.tenant_id,
         run.datasource_id,
         run.run_id,
         len(result.tables),
+        len(owners),
+        non_ok,
     )
     _prune_terminal_runs()
 

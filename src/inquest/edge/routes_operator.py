@@ -1421,6 +1421,7 @@ async def verify_tenant_datasource(
             dsn=dsn,
         ),
         force_refresh=True,
+        include_counts=True,
     )
     sweep_key = configuration_key(sweep_request)
     run, fresh = start_sweep_record(tenant_id, stored.datasource_id, sweep_key)

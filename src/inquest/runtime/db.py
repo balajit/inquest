@@ -20,6 +20,8 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Protocol, runtime_checkable
@@ -113,6 +115,35 @@ class ReflectedColumn(BaseModel):
     nullable: bool = Field(default=True, description="Nullability as reported.")
 
 
+class ReflectedKind(StrEnum):
+    """What the database object is. Views never carry counts or probes."""
+
+    TABLE = "table"
+    VIEW = "view"
+    MATERIALIZED_VIEW = "materialized_view"
+    SYNONYM = "synonym"
+
+
+class TableOutcome(StrEnum):
+    """Per-object outcome. Absent from the result map means OK."""
+
+    OK = "ok"
+    GUARDED = "guarded"
+    TIMEOUT = "timeout"
+    SKIPPED = "skipped"
+
+
+class TablePartition(BaseModel):
+    """One physical partition. Names and positions come from the dictionary."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str = Field(min_length=1, description="Partition name as reported.")
+    position: int | None = Field(default=None, ge=1, description="Dictionary order, 1-based.")
+    high_value: str | None = Field(default=None, description="Range bound text, when fetched.")
+    num_rows: int | None = Field(default=None, ge=0, description="Dictionary row estimate.")
+
+
 class ReflectedTable(BaseModel):
     """One live table. Boundary shape; plain data for fixture-driven tests."""
 
@@ -122,12 +153,31 @@ class ReflectedTable(BaseModel):
     schema_name: str | None = Field(
         default=None, description="Database schema or owner as reported by reflection."
     )
+    kind: ReflectedKind = Field(default=ReflectedKind.TABLE, description="Object kind.")
     columns: tuple[ReflectedColumn, ...] = Field(
         default=(), description="Columns in ordinal order."
     )
     primary_key: tuple[str, ...] = Field(default=(), description="Key columns.")
     foreign_keys: tuple[ForeignKeyRef, ...] = Field(
         default=(), description="Outbound edges, reused C05 shape."
+    )
+    row_count: int | None = Field(
+        default=None, ge=0, description="Bounded exact count, when requested and taken."
+    )
+    event_time_column: str | None = Field(
+        default=None, description="Top event-time candidate, classified with zero queries."
+    )
+    event_time_max: str | None = Field(
+        default=None, description="MAX(event-time) probe text, when probed."
+    )
+    partitions: tuple[TablePartition, ...] = Field(
+        default=(), description="Physical partitions, when read."
+    )
+    refers_to: str | None = Field(
+        default=None, description="Synonym base as qualified 'schema.name', else None."
+    )
+    outcome: TableOutcome = Field(
+        default=TableOutcome.OK, description="Non-OK when a guard, budget, or skip fired."
     )
 
 
@@ -151,6 +201,14 @@ class DatabaseCatalogRequest(BaseModel):
         default=None, description="Reuse a snapshot newer than this. None always rescans."
     )
     force_refresh: bool = Field(default=False, description="Ignore any stored snapshot.")
+    include_counts: bool = Field(
+        default=False,
+        description=(
+            "Also take bounded counts plus event-time and partition probes. "
+            "Oracle only for now; other dialects ignore the flag. "
+            "Caller-driven per the no-automatic-refresh rule."
+        ),
+    )
 
 
 class DatabaseCatalogResult(BaseModel):
@@ -173,6 +231,25 @@ class DatabaseCatalogResult(BaseModel):
             "'schema.name' (bare name when schema-less). Empty on snapshot "
             "serves: those tables were admitted before this contract."
         ),
+    )
+    counts: dict[str, int] = Field(
+        default_factory=dict,
+        description="Bounded row counts, same keys as grant_forms. Empty unless requested.",
+    )
+    outcomes: dict[str, TableOutcome] = Field(
+        default_factory=dict,
+        description="Non-OK per-object outcomes only; absent means OK.",
+    )
+    event_time_columns: dict[str, str] = Field(
+        default_factory=dict,
+        description="Classified event-time column per table, same keys.",
+    )
+    event_time_max: dict[str, str] = Field(
+        default_factory=dict,
+        description="Probed MAX(event-time) text per table, same keys.",
+    )
+    missing_fk_targets: tuple[str, ...] = Field(
+        default=(), description="Dangling foreign-key targets, qualified, sorted."
     )
 
 
@@ -237,6 +314,11 @@ class CatalogSnapshotPort(Protocol):
     async def atouch(self, tenant_id: str, datasource_id: str, at: datetime) -> None:
         """Async twin of touch, for callers already on a loop."""
         ...
+
+
+def qualified_key(schema: str | None, name: str) -> str:
+    """Map key for per-table signals. Qualified when schema reported, else bare."""
+    return f"{schema}.{name}" if schema else name
 
 
 def allowlist_wants(allowlist: tuple[str, ...], schema: str | None, name: str) -> bool:
@@ -306,8 +388,7 @@ def admit_tables(
             admitted_form,
         )
         allowed.append(table)
-        key = f"{schema}.{table.name}" if schema else table.name
-        forms[key] = admitted_form
+        forms[qualified_key(schema or None, table.name)] = admitted_form
     logger.info(
         "catalog grants admitted tenant_id=%s datasource_id=%s tables=%d",
         tenant_id,
@@ -368,6 +449,141 @@ def reflect_to_tables(
     )
 
 
+ORACLE_TEMPORAL_TYPES = frozenset(
+    {
+        "DATE",
+        "TIMESTAMP",
+        "TIMESTAMP WITH TIME ZONE",
+        "TIMESTAMP WITH LOCAL TIME ZONE",
+    }
+)
+"""Oracle temporal type heads, matched case-insensitively by prefix."""
+
+POSTGRES_TEMPORAL_TYPES = frozenset(
+    {
+        "DATE",
+        "TIMESTAMP",
+        "TIMESTAMP WITH TIME ZONE",
+        "TIMESTAMP WITHOUT TIME ZONE",
+        "TIMESTAMPTZ",
+        "TIMETZ",
+        "TIME",
+    }
+)
+"""Postgres temporal type heads, matched case-insensitively by prefix."""
+
+_EVENT_TIME_NAME_SUFFIXES = ("_AT", "_ON", "_TIME", "_DATE", "_TS", "_DT")
+_EVENT_TIME_NAME_PREFIXES = ("CREATED", "UPDATED", "MODIFIED", "EVENT_")
+
+
+def _is_temporal(data_type: str, temporal_types: frozenset[str]) -> bool:
+    """Type-head match ignoring precision and zone suffixes."""
+    head = data_type.strip().upper()
+    return any(
+        head == known or head.startswith(f"{known}(") or head.startswith(f"{known} ")
+        for known in temporal_types
+    )
+
+
+def _looks_event_time(name: str) -> bool:
+    """Name-pattern match: temporal affixes, never bare 'AT' or 'TIME'."""
+    upper = name.strip().upper()
+    return upper.endswith(_EVENT_TIME_NAME_SUFFIXES) or upper.startswith(_EVENT_TIME_NAME_PREFIXES)
+
+
+@traced("runtime.db.classify_event_time")
+@timed("runtime.db.classify_event_time")
+def classify_event_time(
+    columns: tuple[ReflectedColumn, ...], temporal_types: frozenset[str]
+) -> str | None:
+    """Top event-time candidate: first temporal column whose name also fits.
+
+    Zero extra queries; ordinal order wins. None when nothing qualifies.
+    """
+    logger.debug("event-time classification requested columns=%d", len(columns))
+    for column in columns:
+        if _is_temporal(column.data_type, temporal_types) and _looks_event_time(column.name):
+            logger.info("event-time classified columns=%d candidate=%s", len(columns), column.name)
+            return column.name
+    logger.info("event-time classified columns=%d candidate=none", len(columns))
+    return None
+
+
+@traced("runtime.db.select_recent_partitions")
+@timed("runtime.db.select_recent_partitions")
+def select_recent_partitions(
+    partitions: tuple[TablePartition, ...], limit: int
+) -> tuple[TablePartition, ...]:
+    """Newest partitions by dictionary position, bounded. Position-less sorts last."""
+    logger.debug("partition slice requested partitions=%d limit=%d", len(partitions), limit)
+    ordered = sorted(partitions, key=lambda part: (part.position is None, -(part.position or 0)))
+    kept = tuple(ordered[:limit])
+    logger.info("partition slice selected partitions=%d kept=%d", len(partitions), len(kept))
+    return kept
+
+
+@traced("runtime.db.missing_fk_targets")
+@timed("runtime.db.missing_fk_targets")
+def find_missing_fk_targets(tables: list[ReflectedTable]) -> tuple[str, ...]:
+    """Dangling foreign-key targets, qualified dotted and sorted.
+
+    A qualified ref must hit exactly; an unqualified ref resolves in its own
+    schema first, then anywhere when unique. Anything else lands here instead
+    of silently pointing nowhere.
+    """
+    logger.debug("missing-target scan requested tables=%d", len(tables))
+    pairs = {((t.schema_name or "").casefold(), t.name.casefold()) for t in tables}
+    name_counts: dict[str, int] = {}
+    for _, bare in pairs:
+        name_counts[bare] = name_counts.get(bare, 0) + 1
+    missing: set[str] = set()
+    for table in tables:
+        own_schema = (table.schema_name or "").casefold()
+        for foreign in table.foreign_keys:
+            entry_schema, bare = split_table_name(foreign.ref_table)
+            wanted = bare.casefold()
+            if entry_schema is not None:
+                if (entry_schema.casefold(), wanted) in pairs:
+                    continue
+            elif (own_schema, wanted) in pairs:
+                continue
+            elif name_counts.get(wanted, 0) == 1:
+                continue
+            missing.add(f"{entry_schema}.{bare}" if entry_schema else bare)
+    result = tuple(sorted(missing, key=str.casefold))
+    logger.info(
+        "missing foreign-key targets scanned tables=%d missing=%d",
+        len(tables),
+        len(result),
+    )
+    return result
+
+
+@traced("runtime.db.budgeted_call")
+@timed("runtime.db.budgeted_call")
+def run_with_budget[T](fn: Callable[[], T], timeout_s: float, *, label: str = "") -> T:
+    """Run fn with a wall-clock budget. TimeoutError on overrun, never silent.
+
+    The worker thread cannot be killed: callers must pass functions that abort
+    server-side (e.g. driver call timeouts) so overruns release promptly.
+    """
+    if timeout_s <= 0:
+        raise ValueError(f"budget must be positive, got timeout_s={timeout_s}")
+    logger.debug("budgeted call requested label=%s timeout_s=%s", label, timeout_s)
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        future = pool.submit(fn)
+        try:
+            outcome = future.result(timeout=timeout_s)
+        except FuturesTimeoutError:
+            future.cancel()
+            raise TimeoutError(f"budget exhausted label={label} timeout_s={timeout_s}") from None
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    logger.info("budgeted call completed label=%s", label)
+    return outcome
+
+
 def _allowlist_matches(table: TableSchema, requested: str) -> bool:
     """Match a bare name across schemas or a qualified name exactly.
 
@@ -410,6 +626,27 @@ def _log_allowlist_span(
                 entry,
                 bounded(schemas),
             )
+
+
+def _stored_event_time_columns(
+    tables: tuple[TableSchema, ...], dialect: DatabaseDialect
+) -> dict[str, str]:
+    """Classify event-time columns on stored tables. Zero queries, dialect-aware."""
+    temporal = (
+        ORACLE_TEMPORAL_TYPES if dialect is DatabaseDialect.ORACLE else POSTGRES_TEMPORAL_TYPES
+    )
+    found: dict[str, str] = {}
+    for table in tables:
+        hit = classify_event_time(
+            tuple(
+                ReflectedColumn(name=c.name, data_type=c.data_type, nullable=c.nullable)
+                for c in table.columns
+            ),
+            temporal,
+        )
+        if hit is not None:
+            found[qualified_key(table.table_ref.schema_name, table.table_ref.table_name)] = hit
+    return found
 
 
 def _allowlist_missing(tables: Sequence[TableSchema], requested: tuple[str, ...]) -> list[str]:
@@ -659,9 +896,25 @@ class DatabaseCatalogService:
                     dialect=stored.dialect,
                     reflected_at=stored.reflected_at,
                     from_snapshot=True,
+                    event_time_columns=_stored_event_time_columns(tables, stored.dialect),
+                    missing_fk_targets=find_missing_fk_targets(
+                        [
+                            ReflectedTable(
+                                name=table.table_ref.table_name,
+                                schema_name=table.table_ref.schema_name,
+                                foreign_keys=table.foreign_keys,
+                            )
+                            for table in tables
+                        ]
+                    ),
                 )
         try:
-            reflected = await self._reflect(request.source, request.table_allowlist)
+            reflected = await self._reflect(
+                request.source,
+                request.table_allowlist,
+                count_timeout_s=self._config.count_timeout_s if request.include_counts else None,
+                count_budget_s=self._config.count_budget_s if request.include_counts else None,
+            )
         except Exception as exc:
             mapped = map_db_error(exc, request.source.datasource_id)
             logger.exception(
@@ -706,11 +959,29 @@ class DatabaseCatalogService:
         ceiling = min(request.max_tables, self._config.max_tables)
         truncated = len(allowed) > ceiling
         kept = allowed[:ceiling]
-        kept_keys = {
-            f"{table.schema_name}.{table.name}" if table.schema_name else table.name
-            for table in kept
-        }
+        kept_keys = {qualified_key(table.schema_name, table.name) for table in kept}
         grant_forms = {key: form for key, form in grant_forms.items() if key in kept_keys}
+        counts = {
+            qualified_key(table.schema_name, table.name): table.row_count
+            for table in kept
+            if table.row_count is not None
+        }
+        outcomes: dict[str, TableOutcome] = {
+            qualified_key(table.schema_name, table.name): table.outcome
+            for table in kept
+            if table.outcome is not TableOutcome.OK
+        }
+        event_time_columns = {
+            qualified_key(table.schema_name, table.name): table.event_time_column
+            for table in kept
+            if table.event_time_column is not None
+        }
+        event_time_max = {
+            qualified_key(table.schema_name, table.name): table.event_time_max
+            for table in kept
+            if table.event_time_max is not None
+        }
+        missing_fk_targets = find_missing_fk_targets(kept)
         tables = reflect_to_tables(kept, request.source.datasource_id)
         if request.table_allowlist is not None:
             # Scoped captures never touch the snapshot store: a subset must
@@ -730,6 +1001,11 @@ class DatabaseCatalogService:
                 truncated=truncated,
                 limitation_code="truncated" if truncated else "",
                 grant_forms=grant_forms,
+                counts=counts,
+                outcomes=outcomes,
+                event_time_columns=event_time_columns,
+                event_time_max=event_time_max,
+                missing_fk_targets=missing_fk_targets,
             )
         if truncated:
             logger.warning(
@@ -747,6 +1023,11 @@ class DatabaseCatalogService:
                 truncated=True,
                 limitation_code="truncated",
                 grant_forms=grant_forms,
+                counts=counts,
+                outcomes=outcomes,
+                event_time_columns=event_time_columns,
+                event_time_max=event_time_max,
+                missing_fk_targets=missing_fk_targets,
             )
         fingerprint = fingerprint_tables(kept)
         if stored is not None and fingerprint == stored.fingerprint:
@@ -790,22 +1071,43 @@ class DatabaseCatalogService:
             truncated=truncated,
             limitation_code="truncated" if truncated else "",
             grant_forms=grant_forms,
+            counts=counts,
+            outcomes=outcomes,
+            event_time_columns=event_time_columns,
+            event_time_max=event_time_max,
+            missing_fk_targets=missing_fk_targets,
         )
 
     @traced("runtime.db.reflect")
     @timed("runtime.db.reflect")
     async def _reflect(
-        self, source: DatasourceRef, table_allowlist: tuple[str, ...] | None = None
+        self,
+        source: DatasourceRef,
+        table_allowlist: tuple[str, ...] | None = None,
+        count_timeout_s: float | None = None,
+        count_budget_s: float | None = None,
     ) -> list[ReflectedTable]:
-        """Reflect one catalog, allowlisted tables only when scoped."""
+        """Reflect one catalog, allowlisted tables only when scoped.
+
+        Counts travel only for Oracle with an explicit timeout; other
+        dialects ignore the flag and reflect structure only.
+        """
         logger.debug(
-            "catalog reflect sending datasource_id=%s dialect=%s scoped=%s",
+            "catalog reflect sending datasource_id=%s dialect=%s scoped=%s counts=%s",
             source.datasource_id,
             source.dialect.value,
             table_allowlist is not None,
+            count_timeout_s is not None,
         )
         if source.dialect is DatabaseDialect.ORACLE:
-            return await run_blocking(reflect_oracle_sync, source, table_allowlist)
+            return await run_blocking(
+                reflect_oracle_sync,
+                source,
+                table_allowlist,
+                count_timeout_s=count_timeout_s,
+                count_budget_s=count_budget_s,
+                partition_slice_limit=self._config.count_partition_slices,
+            )
         return await _reflect_postgres(source, self._config.db_timeout_s, table_allowlist)
 
 
@@ -861,16 +1163,26 @@ __all__ = [
     "DatasourceRef",
     "DatasourceRefusedError",
     "InMemoryCatalogStore",
+    "ORACLE_TEMPORAL_TYPES",
+    "POSTGRES_TEMPORAL_TYPES",
     "ReflectedColumn",
+    "ReflectedKind",
     "ReflectedTable",
     "StoredCatalog",
+    "TableOutcome",
+    "TablePartition",
     "CatalogSnapshotPort",
     "DatabaseCatalogService",
     "admit_tables",
     "allowlist_wants",
+    "classify_event_time",
+    "find_missing_fk_targets",
     "fingerprint_tables",
     "map_db_error",
+    "qualified_key",
     "reflect_to_tables",
     "resolve_datasource_ref",
     "run_select_one",
+    "run_with_budget",
+    "select_recent_partitions",
 ]

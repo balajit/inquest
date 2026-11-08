@@ -100,9 +100,12 @@ def _service(
 
 def _stub_reflect(*tables: ReflectedTable):  # type: ignore[no-untyped-def]
     async def _fake(
-        source: DatasourceRef, table_allowlist: tuple[str, ...] | None = None
+        source: DatasourceRef,
+        table_allowlist: tuple[str, ...] | None = None,
+        count_timeout_s: float | None = None,
+        count_budget_s: float | None = None,
     ) -> list[ReflectedTable]:
-        _ = (source, table_allowlist)
+        _ = (source, table_allowlist, count_timeout_s, count_budget_s)
         return list(tables)
 
     return _fake
@@ -271,8 +274,12 @@ def _stored_full(now: datetime) -> InMemoryCatalogStore:
 
 
 async def _boom(
-    source: DatasourceRef, table_allowlist: tuple[str, ...] | None = None
+    source: DatasourceRef,
+    table_allowlist: tuple[str, ...] | None = None,
+    count_timeout_s: float | None = None,
+    count_budget_s: float | None = None,
 ) -> list[ReflectedTable]:
+    _ = (table_allowlist, count_timeout_s, count_budget_s)
     raise AssertionError("must not reflect a fresh snapshot")
 
 

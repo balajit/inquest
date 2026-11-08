@@ -86,8 +86,13 @@ def test_capture_result_records_admitting_forms() -> None:
     """Live capture results name the admitting grant form per table."""
     service = DatabaseCatalogService(_grants("billing.orders"), InMemoryCatalogStore())
 
-    async def _reflect(source: object, table_allowlist: object = None) -> list[ReflectedTable]:
-        _ = (source, table_allowlist)
+    async def _reflect(
+        source: object,
+        table_allowlist: object = None,
+        count_timeout_s: object = None,
+        count_budget_s: object = None,
+    ) -> list[ReflectedTable]:
+        _ = (source, table_allowlist, count_timeout_s, count_budget_s)
         return [_table("orders", "billing"), _table("events", "billing")]
 
     service._reflect = _reflect  # type: ignore[method-assign]
