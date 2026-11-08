@@ -19,7 +19,7 @@ Status: planned, no approval to start. Work begins only on explicit go.
 
 ### Phase 2 — Analyzer shapes and index
 
-- `TableSchema.schema`, `AnalyzedTable`, `SchemaNode`, `DatasourceCatalog`, pure `build_catalog_index` — fixture-only unit tests.
+- `TableSchema.schema_name`, `AnalyzedTable`, `SchemaNode`, `DatasourceCatalog`, pure `build_catalog_index` — fixture-only unit tests.
 - Case-insensitive `(schema, name)` matching updates with pins; qualified-first grant precedence with attribution.
 - Gates: fixture goldens, `PresetSnapshots` still parse.
 

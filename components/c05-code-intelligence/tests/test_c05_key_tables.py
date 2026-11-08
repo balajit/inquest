@@ -96,6 +96,25 @@ def test_zero_row_tables_drop_but_stay_listed() -> None:
     assert set(by_name) == {"orders", "order_line", "audit_log", "line_tag"}
 
 
+def test_qualified_owns_and_counts_stay_schema_scoped() -> None:
+    """Qualified owns and counts fire only on their schema's table."""
+    tables = parse_ddl(
+        "CREATE TABLE billing.orders (id INT); CREATE TABLE archive.orders (id INT);",
+        "shop",
+    )
+    ranked = rank_key_tables(
+        tables,
+        [],
+        owns=("billing.orders",),
+        row_counts={"archive.orders": 0},
+    )
+    by_schema = {(e.table.schema_name, e.table.table_name): e for e in ranked}
+    assert "owns" in by_schema[("billing", "orders")].reasons
+    assert "owns" not in by_schema[("archive", "orders")].reasons
+    assert "zero-rows" in by_schema[("archive", "orders")].reasons
+    assert "zero-rows" not in by_schema[("billing", "orders")].reasons
+
+
 def test_ranking_is_deterministic() -> None:
     """Same inputs twice yield byte-equal ranks."""
     tables = parse_ddl(_SCHEMA)

@@ -91,13 +91,20 @@ def assert_snapshot_port_contract(make: Callable[[], CatalogSnapshotPort]) -> No
         primary_key=(),
         foreign_keys=(),
     )
+    namespaced = TableSchema(
+        table_ref=TableRef(datasource_id="shop", schema_name="billing", table_name="invoices"),
+        columns=(ColumnSchema(name="id", data_type="INTEGER"),),
+        primary_key=("id",),
+        foreign_keys=(),
+    )
+    assert namespaced.schema_name == "billing"
     now = datetime.now(UTC)
     snapshot = StoredCatalog(
         tenant_id="t",
         datasource_id="shop",
         dialect=DatabaseDialect.POSTGRESQL,
         fingerprint="fp-1",
-        tables=(table,),
+        tables=(table, namespaced),
         reflected_at=now,
         checked_at=now,
     )

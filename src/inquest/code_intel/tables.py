@@ -9,18 +9,21 @@ from a missed parse.
 
 Covered, with reasons:
 - quoted identifiers (double quotes, backticks, brackets) and ``IF NOT EXISTS``.
+- schema-qualified ``CREATE TABLE`` and ``ALTER TABLE``: the owner lands on
+  ``TableRef.schema_name`` and same-name tables in different schemas stay
+  distinct entries; foreign-key targets keep their dotted form.
 - column and table-level primary keys; inline and table-level foreign keys;
   ``ALTER TABLE ... ADD FOREIGN KEY`` and ``ADD COLUMN`` for migration files.
 - statement splitting and comment stripping aware of string literals, so a
   semicolon or comma inside ``DEFAULT 'a,b'`` never splits a definition.
+- qualified matching everywhere: a qualified ref pins (schema, name)
+  case-insensitively; a bare ref resolves only when unambiguous, otherwise it
+  stays unlinked and ranking ignores it — never a first-hit guess.
 
 Skipped, with reasons:
 - indexes, checks, triggers, and views: no ``TableSchema`` field needs them.
 - duplicate table definitions merge column-first-wins; the catalog describes
   shape, not migration order.
-- name matching tries the name as written, then its last dotted segment, then
-  case-insensitive forms, ignoring quoting throughout; the first catalog
-  hit wins, deterministically.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from typing import Protocol, runtime_checkable
 from pydantic import BaseModel, ConfigDict, Field
 
 from inquest.code_intel.capabilities import CapabilityDescriptor
+from inquest.code_intel.catalog import match_table, split_table_name, split_table_ref
 from inquest.code_intel.model import (
     ColumnSchema,
     DbOperationRef,
@@ -83,9 +87,9 @@ def _strip_identifier(raw: str) -> str:
     return cleaned
 
 
-def _split_name(raw: str) -> str:
-    """Last dotted segment of a possibly qualified name, unquoted."""
-    return _strip_identifier(raw.rsplit(".", 1)[-1].strip())
+def _dotted_name(raw: str) -> str:
+    """Full dotted name with every segment unquoted. Schema identity survives."""
+    return ".".join(_strip_identifier(part) for part in raw.split("."))
 
 
 def _strip_comments(text: str) -> str:
@@ -245,20 +249,15 @@ def _parse_column(definition: str) -> tuple[ColumnSchema, bool, ForeignKeyRef | 
     foreign: ForeignKeyRef | None = None
     ref_match = _INLINE_REF.search(tail)
     if ref_match is not None:
-        parent = _split_name(ref_match.group("table"))
+        parent = _dotted_name(ref_match.group("table"))
         columns = _column_list(ref_match.group("cols") or "")
         foreign = ForeignKeyRef(columns=(name,), ref_table=parent, ref_columns=columns)
     return ColumnSchema(name=name, data_type=data_type, nullable=nullable), is_pk, foreign
 
 
-def _empty_schema(table: str, datasource_id: str) -> TableSchema:
-    """Blank schema a definition merges into."""
-    return TableSchema(
-        table_ref=TableRef(datasource_id=datasource_id, table_name=table),
-        columns=(),
-        primary_key=(),
-        foreign_keys=(),
-    )
+def _table_key(schema_name: str | None, table: str) -> tuple[str, str]:
+    """Case-insensitive (schema, name) identity. One definition per pair."""
+    return ((schema_name or "").casefold(), table.casefold())
 
 
 def _merge_column(schema: TableSchema, column: ColumnSchema) -> TableSchema:
@@ -282,7 +281,9 @@ def _merge_foreign(schema: TableSchema, foreign: ForeignKeyRef) -> TableSchema:
     return schema.model_copy(update={"foreign_keys": (*schema.foreign_keys, foreign)})
 
 
-def _parse_create(statement: str, tables: dict[str, TableSchema], datasource_id: str) -> None:
+def _parse_create(
+    statement: str, tables: dict[tuple[str, str], TableSchema], datasource_id: str
+) -> None:
     """Fold one CREATE TABLE statement into the catalog, merging repeats."""
     match = _CREATE_TABLE.match(statement)
     if match is None:
@@ -290,7 +291,8 @@ def _parse_create(statement: str, tables: dict[str, TableSchema], datasource_id:
     raw_name = match.group("name").strip()
     if not raw_name or "(" in raw_name:
         return
-    table = _split_name(raw_name)
+    schema_name, table = split_table_name(raw_name)
+    key = _table_key(schema_name, table)
     body_start = match.end() - 1
     depth = 0
     end = body_start
@@ -303,7 +305,19 @@ def _parse_create(statement: str, tables: dict[str, TableSchema], datasource_id:
                 end = index
                 break
     body = statement[body_start + 1 : end]
-    schema = tables.get(table, _empty_schema(table, datasource_id))
+    schema = tables.get(
+        key,
+        TableSchema(
+            table_ref=TableRef(
+                datasource_id=datasource_id,
+                schema_name=schema_name,
+                table_name=table,
+            ),
+            columns=(),
+            primary_key=(),
+            foreign_keys=(),
+        ),
+    )
     for definition in _split_definitions(body):
         constrained = _CONSTRAINT_LEAD.match(definition)
         text = constrained.group("rest").strip() if constrained else definition.strip()
@@ -320,7 +334,7 @@ def _parse_create(statement: str, tables: dict[str, TableSchema], datasource_id:
                 schema,
                 ForeignKeyRef(
                     columns=_column_list(fk_match.group("cols")),
-                    ref_table=_split_name(parent),
+                    ref_table=_dotted_name(parent),
                     ref_columns=_column_list(columns),
                 ),
             )
@@ -331,21 +345,36 @@ def _parse_create(statement: str, tables: dict[str, TableSchema], datasource_id:
             schema = _merge_key(schema, (column.name,))
         if foreign is not None:
             schema = _merge_foreign(schema, foreign)
-    tables[table] = schema
+    tables[key] = schema
 
 
-def _parse_alter(statement: str, tables: dict[str, TableSchema], datasource_id: str) -> None:
+def _parse_alter(
+    statement: str, tables: dict[tuple[str, str], TableSchema], datasource_id: str
+) -> None:
     """Fold ADD FOREIGN KEY and ADD COLUMN clauses into the catalog."""
     match = _ALTER_TABLE.match(statement)
     if match is None:
         return
-    table = _split_name(match.group("name"))
+    schema_name, table = split_table_name(match.group("name"))
+    key = _table_key(schema_name, table)
     rest = match.group("rest").strip()
     if not re.match(r"^ADD\s+", rest, re.IGNORECASE):
         return
     body = re.sub(r"^ADD\s+(?:CONSTRAINT\s+\S+\s+)?", "", rest, flags=re.IGNORECASE)
     body = re.sub(r"^COLUMN\s+", "", body, flags=re.IGNORECASE)
-    schema = tables.get(table, _empty_schema(table, datasource_id))
+    schema = tables.get(
+        key,
+        TableSchema(
+            table_ref=TableRef(
+                datasource_id=datasource_id,
+                schema_name=schema_name,
+                table_name=table,
+            ),
+            columns=(),
+            primary_key=(),
+            foreign_keys=(),
+        ),
+    )
     fk_match = _TABLE_FK.match(body)
     if fk_match is not None:
         ref_match = _INLINE_REF.search(fk_match.group(0))
@@ -355,16 +384,16 @@ def _parse_alter(statement: str, tables: dict[str, TableSchema], datasource_id: 
             schema,
             ForeignKeyRef(
                 columns=_column_list(fk_match.group("cols")),
-                ref_table=_split_name(parent),
+                ref_table=_dotted_name(parent),
                 ref_columns=_column_list(columns),
             ),
         )
-        tables[table] = schema
+        tables[key] = schema
         return
     pk_match = _TABLE_PK.match(body)
     if pk_match is not None:
         schema = _merge_key(schema, _column_list(pk_match.group("cols")))
-        tables[table] = schema
+        tables[key] = schema
         return
     if not body:
         return
@@ -374,10 +403,10 @@ def _parse_alter(statement: str, tables: dict[str, TableSchema], datasource_id: 
         schema = _merge_key(schema, (column.name,))
     if foreign is not None:
         schema = _merge_foreign(schema, foreign)
-    tables[table] = schema
+    tables[key] = schema
 
 
-def _parse_into(text: str, tables: dict[str, TableSchema], datasource_id: str) -> None:
+def _parse_into(text: str, tables: dict[tuple[str, str], TableSchema], datasource_id: str) -> None:
     """Fold one DDL text into a shared catalog, merging repeat definitions."""
     cleaned = _strip_comments(text)
     for statement in _split_statements(cleaned):
@@ -390,7 +419,7 @@ def _parse_into(text: str, tables: dict[str, TableSchema], datasource_id: str) -
 def parse_ddl(text: str, datasource_id: str = "default") -> list[TableSchema]:
     """Parse DDL text into table schemas, in first-definition order."""
     logger.debug("ddl parse requested text_chars=%d datasource_id=%s", len(text), datasource_id)
-    tables: dict[str, TableSchema] = {}
+    tables: dict[tuple[str, str], TableSchema] = {}
     _parse_into(text, tables, datasource_id)
     return list(tables.values())
 
@@ -400,23 +429,18 @@ def _plain_dotted(name: str) -> str:
     return ".".join(_strip_identifier(part) for part in name.split("."))
 
 
-def _match_table(tables: list[TableSchema], name: str) -> TableSchema | None:
-    """Match a referenced table: as written, then last segment, then case.
+def _match_table(tables: list[TableSchema], reference: TableRef | str) -> TableSchema | None:
+    """Match one ref with the shared catalog semantics.
 
-    Quoting is ignored throughout: a quoted reference resolves to the same
-    catalog entry as its bare spelling.
+    A qualified ref pins (schema, name) with fallback to an unambiguous bare
+    resolution; a bare ref resolves only when unambiguous. Quoting is ignored
+    throughout. None means unlinked, never a guess.
     """
-    plain = _plain_dotted(name)
-    candidates = [plain, plain.rsplit(".", 1)[-1]]
-    for candidate in candidates:
-        for schema in tables:
-            if schema.table_ref.table_name == candidate:
-                return schema
-    lowered = [candidate.lower() for candidate in candidates]
-    for schema in tables:
-        if schema.table_ref.table_name.lower() in lowered:
-            return schema
-    return None
+    if isinstance(reference, TableRef):
+        wanted_schema, wanted_name = split_table_ref(reference)
+    else:
+        wanted_schema, wanted_name = split_table_name(_plain_dotted(reference))
+    return match_table(tables, wanted_schema, wanted_name)
 
 
 class CodeDdlDocument(BaseModel):
@@ -492,31 +516,31 @@ def rank_hubs(tables: list[TableSchema], operations: list[DbOperationRef]) -> li
     Score mirrors the hub formula without the row-count term, which only
     runtime evidence can supply: fan_in counts linked operations plus
     inbound foreign keys, fan_out counts outbound foreign keys, and link
-    tables score half. Ties break by table name for determinism.
+    tables score half. Ties break by (schema, name) for determinism.
     """
     logger.debug(
         "hub ranking requested table_count=%d operation_count=%d",
         len(tables),
         len(operations),
     )
-    inbound: dict[str, int] = {}
+    inbound: dict[tuple[str, str], int] = {}
     for schema in tables:
         for foreign in schema.foreign_keys:
             parent = _match_table(tables, foreign.ref_table)
             if parent is not None:
-                inbound[parent.table_ref.table_name] = (
-                    inbound.get(parent.table_ref.table_name, 0) + 1
-                )
-    code_hits: dict[str, int] = {}
+                key = _table_key(parent.schema_name, parent.table_ref.table_name)
+                inbound[key] = inbound.get(key, 0) + 1
+    code_hits: dict[tuple[str, str], int] = {}
     for operation in operations:
-        matched = _match_table(tables, operation.table_ref.table_name)
+        matched = _match_table(tables, operation.table_ref)
         if matched is not None:
-            name = matched.table_ref.table_name
-            code_hits[name] = code_hits.get(name, 0) + 1
+            key = _table_key(matched.schema_name, matched.table_ref.table_name)
+            code_hits[key] = code_hits.get(key, 0) + 1
     scored: list[CodeHubScore] = []
     for schema in tables:
         name = schema.table_ref.table_name
-        fan_in = code_hits.get(name, 0) + inbound.get(name, 0)
+        key = _table_key(schema.schema_name, name)
+        fan_in = code_hits.get(key, 0) + inbound.get(key, 0)
         fan_out = len(schema.foreign_keys)
         score = fan_in + 0.5 * fan_out
         link = is_link_table(schema)
@@ -531,7 +555,9 @@ def rank_hubs(tables: list[TableSchema], operations: list[DbOperationRef]) -> li
                 is_link_table=link,
             )
         )
-    scored.sort(key=lambda entry: (-entry.score, entry.table.table_name))
+    scored.sort(
+        key=lambda entry: (-entry.score, entry.table.schema_name or "", entry.table.table_name)
+    )
     return scored
 
 
@@ -545,14 +571,14 @@ def link_tables(request: CodeTableLinkRequest) -> CodeTableLinkResult:
         len(request.operations),
         request.datasource_id,
     )
-    catalog: dict[str, TableSchema] = {}
+    catalog: dict[tuple[str, str], TableSchema] = {}
     for document in request.ddl_documents:
         _parse_into(document.text, catalog, request.datasource_id)
     tables = list(catalog.values())
     linked: list[DbOperationRef] = []
     unlinked: set[str] = set()
     for operation in request.operations:
-        if _match_table(tables, operation.table_ref.table_name) is None:
+        if _match_table(tables, operation.table_ref) is None:
             unlinked.add(operation.table_ref.table_name)
         else:
             linked.append(operation)
@@ -580,7 +606,7 @@ def rank_key_tables(
     Score is code fan-in plus inbound foreign keys plus an owns seed, with
     outbound keys at half weight; link tables halve again. Tables the live
     database reports as empty drop to half score but stay in the list: a
-    zero-row table still counts as a reference. Ties break by table name.
+    zero-row table still counts as a reference. Ties break by (schema, name).
     """
     logger.debug(
         "key-table ranking requested table_count=%d operation_count=%d owns=%d",
@@ -588,32 +614,33 @@ def rank_key_tables(
         len(operations),
         len(owns),
     )
-    inbound: dict[str, int] = {}
+    inbound: dict[tuple[str, str], int] = {}
     for schema in tables:
         for foreign in schema.foreign_keys:
             parent = _match_table(tables, foreign.ref_table)
             if parent is not None:
-                inbound[parent.table_ref.table_name] = (
-                    inbound.get(parent.table_ref.table_name, 0) + 1
-                )
-    code_hits: dict[str, int] = {}
+                key = _table_key(parent.schema_name, parent.table_ref.table_name)
+                inbound[key] = inbound.get(key, 0) + 1
+    code_hits: dict[tuple[str, str], int] = {}
     for operation in operations:
-        matched = _match_table(tables, operation.table_ref.table_name)
+        matched = _match_table(tables, operation.table_ref)
         if matched is not None:
-            name = matched.table_ref.table_name
-            code_hits[name] = code_hits.get(name, 0) + 1
-    owned = {name.lower() for name in owns}
+            key = _table_key(matched.schema_name, matched.table_ref.table_name)
+            code_hits[key] = code_hits.get(key, 0) + 1
+    owned = {name.casefold() for name in owns}
     counts = row_counts or {}
     ranked: list[KeyTableRank] = []
     for schema in tables:
         name = schema.table_ref.table_name
+        key = _table_key(schema.schema_name, name)
         reasons: list[str] = []
-        fan_in = code_hits.get(name, 0) + inbound.get(name, 0)
-        if code_hits.get(name, 0):
-            reasons.append(f"call:{code_hits[name]}")
-        if inbound.get(name, 0):
-            reasons.append(f"hub:{inbound[name]}")
-        seed = 2.0 if name.lower() in owned else 0.0
+        fan_in = code_hits.get(key, 0) + inbound.get(key, 0)
+        if code_hits.get(key, 0):
+            reasons.append(f"call:{code_hits[key]}")
+        if inbound.get(key, 0):
+            reasons.append(f"hub:{inbound[key]}")
+        qualified_name = f"{schema.schema_name}.{name}" if schema.schema_name else name
+        seed = 2.0 if name.casefold() in owned or qualified_name.casefold() in owned else 0.0
         if seed:
             reasons.append("owns")
         score = fan_in + 0.5 * len(schema.foreign_keys) + seed
@@ -621,11 +648,14 @@ def rank_key_tables(
         if link:
             score *= 0.5
             reasons.append("link-table")
-        if name in counts and counts[name] == 0:
+        count = counts.get(qualified_name.casefold(), counts.get(name.casefold()))
+        if count == 0:
             score *= 0.5
             reasons.append("zero-rows")
         ranked.append(KeyTableRank(table=schema.table_ref, score=score, reasons=tuple(reasons)))
-    ranked.sort(key=lambda entry: (-entry.score, entry.table.table_name))
+    ranked.sort(
+        key=lambda entry: (-entry.score, entry.table.schema_name or "", entry.table.table_name)
+    )
     return ranked
 
 

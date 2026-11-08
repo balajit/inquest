@@ -57,19 +57,25 @@ def reflect_oracle_sync(
     source: DatasourceRef, table_allowlist: tuple[str, ...] | None = None
 ) -> list[ReflectedTable]:
     """Reflect an Oracle catalog. Sync driver; always runs on the blocking bridge."""
-    from inquest.runtime.db import ReflectedColumn, ReflectedTable, _inspector
+    from inquest.runtime.db import (
+        ReflectedColumn,
+        ReflectedTable,
+        _inspector,
+        allowlist_wants,
+    )
 
     engine = create_oracle_engine(source.dsn.get_secret_value())
     try:
         with engine.connect() as conn:
             inspector = _inspector(conn)
             owners = _owners(inspector, source.namespace)
-            wanted = set(table_allowlist) if table_allowlist is not None else None
             tables: list[ReflectedTable] = []
             for owner in owners:
                 names = sorted(inspector.get_table_names(schema=owner))
-                if wanted is not None:
-                    names = [name for name in names if name in wanted]
+                if table_allowlist is not None:
+                    names = [
+                        name for name in names if allowlist_wants(table_allowlist, owner, name)
+                    ]
                 for name in names:
                     try:
                         columns = tuple(

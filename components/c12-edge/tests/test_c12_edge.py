@@ -247,6 +247,7 @@ def test_catalog_capture_refused_maps_to_403() -> None:
     assert response.status_code == 403
     assert response.json()["table"] == "orders"
     assert "no_match" in response.json()["reason"]
+    assert response.json()["forms"] == []
 
 
 def test_logs_auth_failure_maps_to_502() -> None:

@@ -47,11 +47,11 @@ The unit `_key_tables` consumes is the whole snapshot. Snapshot present: merged 
 
 ### D2 — Schema-qualified identity with bare compatibility
 
-`TableRef` carries optional `schema_name` while keeping `table_name` bare. Reflection preserves the owner/schema on every live table and includes it in the structure fingerprint; existing name-keyed consumers and bare UI scopes continue matching by table name until the analyzer’s qualified matching phase lands. Rejected: qualified-only scopes — rejected, invalidates every stored scope; and bare-only identity — rejected, collides on same-name tables across owners.
+`TableRef` carries optional `schema_name` while keeping `table_name` bare. Reflection preserves the owner/schema on every live table and includes it in the structure fingerprint; static DDL parsing preserves it too, with same-name definitions in different schemas kept as distinct entries. Qualified matching has landed for parse, link, rank, index, grants, and capture scopes: qualified refs pin (schema, name) with fallback to an unambiguous bare resolution, and bare refs resolve only when unambiguous. Bare allowlist entries intentionally select every same-name schema (legacy scope semantics, grant-gated per table); the runtime diagnostic planner still matches by bare name and resolves qualified in its own phase. Rejected: qualified-only scopes — rejected, invalidates every stored scope; and bare-only identity — rejected, collides on same-name tables across owners.
 
 ### D3 — Grant check precedence, attributed
 
-Per-object check goes out qualified-first, bare-fallback; the recorded outcome reason names which form matched. Rejected: qualified-only checks — rejected, every existing bare grant would mass-refuse on day one.
+Per-object check goes out qualified-first, bare-fallback, case-insensitively; the capture result records the admitting form per table (`grant_forms`) and refusals carry every form tried (`forms`), while the reason keeps the closed grant vocabulary. Rejected: qualified-only checks — rejected, every existing bare grant would mass-refuse on day one.
 
 ### D4 — Guarded sweep with abort-on-auth-death
 

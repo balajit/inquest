@@ -82,6 +82,16 @@ def test_wildcard_resource_covers_all() -> None:
     assert _check(grants, datasource="other", resource="orders").reason is GrantReason.NO_MATCH
 
 
+def test_scope_matching_folds_case() -> None:
+    """Datasource and resource match case-insensitively, like catalog matching."""
+    grants = [_grant(datasource_id="SHOP", resource="Billing.Orders")]
+    assert _check(grants, datasource="shop", resource="billing.orders").allow is True
+    assert _check(grants, datasource="shop", resource="BILLING.ORDERS").allow is True
+    assert _check(grants, datasource="shop", resource="billing.customers").reason is (
+        GrantReason.NO_MATCH
+    )
+
+
 def test_validity_window_bounds() -> None:
     """Window is half-open: inclusive start, exclusive end."""
     grants = [

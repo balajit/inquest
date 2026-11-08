@@ -77,8 +77,19 @@ def _utcnow() -> datetime:
 
 
 def _covers(grant: Grant, datasource_id: str, resource: str) -> bool:
-    """Scope match: exact datasource, exact or wildcard resource."""
-    return grant.datasource_id == datasource_id and grant.resource in ("*", resource)
+    """Scope match: datasource and resource, case-insensitively, or wildcard.
+
+    Catalog matching folds case, so grants must too — otherwise a grant for
+    BILLING.ORDERS would never admit billing.orders.
+    """
+    return (
+        grant.datasource_id.casefold() == datasource_id.casefold()
+        and grant.resource.casefold()
+        in (
+            "*",
+            resource.casefold(),
+        )
+    )
 
 
 @traced("profiles.check_grants")

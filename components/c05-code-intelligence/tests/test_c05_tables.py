@@ -81,14 +81,14 @@ def test_inline_and_table_level_keys() -> None:
     order = _by_name(tables, "order")
     assert order.primary_key == ("id",)
     assert [(f.columns, f.ref_table, f.ref_columns) for f in order.foreign_keys] == [
-        (("sku",), "product", ("sku",)),
+        (("sku",), "public.product", ("sku",)),
     ]
     line = _by_name(tables, "order_line")
     assert line.primary_key == ("order_id", "sku")
     assert [(f.columns, f.ref_table, f.ref_columns) for f in line.foreign_keys] == [
         (("order_id",), "order", ("id",)),
-        (("sku",), "product", ()),
-        (("sku",), "product", ("sku",)),
+        (("sku",), "public.product", ()),
+        (("sku",), "public.product", ("sku",)),
     ]
     assert ("discount_cents", "INT", True) in [
         (c.name, c.data_type, c.nullable) for c in line.columns
@@ -99,6 +99,18 @@ def test_comments_indexes_and_drops_ignored() -> None:
     """Non-table statements and dropped columns leave no trace."""
     tables = parse_ddl(_SCHEMA, "shop")
     assert sorted(t.table_ref.table_name for t in tables) == ["order", "order_line", "product"]
+
+
+def test_qualified_tables_keep_schema_identity() -> None:
+    """Same-named qualified tables remain separate static catalog entries."""
+    tables = parse_ddl(
+        "CREATE TABLE billing.orders (id INT); CREATE TABLE archive.orders (id INT);",
+        "shop",
+    )
+    assert [(table.schema_name, table.table_ref.table_name) for table in tables] == [
+        ("billing", "orders"),
+        ("archive", "orders"),
+    ]
 
 
 def test_cross_document_merge() -> None:

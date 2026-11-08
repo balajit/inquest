@@ -287,6 +287,33 @@ def test_ranking_empty_is_empty() -> None:
     assert rank_hubs([], []) == []
 
 
+def test_bare_operation_does_not_guess_between_schemas() -> None:
+    """A bare static operation stays unlinked when schemas collide."""
+    operation = DbOperationRef(
+        symbol_ref=SymbolRef(scope=_scope(), qualified_name="m.func", content_key="0" * 64),
+        table_ref=TableRef(datasource_id="shop", table_name="orders"),
+        operation=DbOperation.SELECT,
+        confidence=OutcomeStatus.RESOLVED,
+    )
+    result = link_tables(
+        CodeTableLinkRequest(
+            scope=_scope(),
+            ddl_documents=[
+                CodeDdlDocument(
+                    path="schemas.sql",
+                    text=(
+                        "CREATE TABLE billing.orders (id INT);"
+                        " CREATE TABLE archive.orders (id INT);"
+                    ),
+                )
+            ],
+            operations=[operation],
+        )
+    )
+    assert result.linked == []
+    assert result.unlinked_tables == ["orders"]
+
+
 def test_links_feed_ranking_end_to_end() -> None:
     """The link step output plugs directly into hub ranking."""
     scope = _scope()

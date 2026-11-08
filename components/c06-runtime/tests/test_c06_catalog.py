@@ -198,6 +198,25 @@ def test_allowlist_missing_names_warn_and_exclude(monkeypatch: pytest.MonkeyPatc
     assert result.truncated is False
 
 
+def test_allowlist_qualified_name_selects_one_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Qualified allowlists select one schema while bare names select all matches."""
+    service = _service()
+    monkeypatch.setattr(
+        service,
+        "_reflect",
+        _stub_reflect(
+            _orders_table().model_copy(update={"schema_name": "billing"}),
+            _orders_table().model_copy(update={"schema_name": "archive"}),
+        ),
+    )
+    qualified = asyncio.run(service.capture(_request(table_allowlist=("BILLING.orders",))))
+    assert [
+        (table.table_ref.schema_name, table.table_ref.table_name) for table in qualified.tables
+    ] == [("billing", "orders")]
+    bare = asyncio.run(service.capture(_request(table_allowlist=("orders",))))
+    assert {table.table_ref.schema_name for table in bare.tables} == {"billing", "archive"}
+
+
 def test_collect_pushes_allowlist_past_table_listing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Allowlisted tables only: per-table inspection never touches the rest."""
     from unittest import mock

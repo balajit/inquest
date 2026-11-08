@@ -24,6 +24,7 @@ class _ListHandler(_stdlib_logging.Handler):
 
 
 _LOGGERS = [
+    "inquest.code_intel.catalog",
     "inquest.code_intel.db_mapping",
     "inquest.code_intel.search",
     "inquest.code_intel.facts",
@@ -374,6 +375,41 @@ def test_catalog_capture_logs_request_and_landmark(
     )
     assert any("catalog captured" in line and "tenant_id=t" in line for line in infos)
     assert not any("db.internal" in line for line in debugs + infos)
+
+
+def test_catalog_index_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Catalog indexing logs one DEBUG plus one terminal INFO with identifiers."""
+    from inquest.code_intel import TableRef, TableSchema, build_catalog_index
+
+    result = build_catalog_index(
+        (TableSchema(table_ref=TableRef(datasource_id="shop", table_name="orders")),),
+        datasource_id="shop",
+    )
+    assert result.datasource_id == "shop"
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any("catalog index requested" in line and "tables=1" in line for line in debugs)
+    assert any("catalog indexed" in line and "datasource_id=shop" in line for line in infos)
+
+
+def test_catalog_grants_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Catalog grant gating logs one DEBUG plus one terminal INFO with identifiers."""
+    from inquest.runtime.db import ReflectedTable, admit_tables
+    from tests.doubles import AllowAllGrants
+
+    admitted, forms = admit_tables(AllowAllGrants(), "t", "shop", [ReflectedTable(name="orders")])
+    assert [table.name for table in admitted] == ["orders"]
+    assert forms == {"orders": "orders"}
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any(
+        "catalog grant check requested" in line and "datasource_id=shop" in line for line in debugs
+    )
+    assert any("catalog grants admitted" in line and "tenant_id=t" in line for line in infos)
 
 
 def test_evidence_retrieve_logs_request_and_landmark(

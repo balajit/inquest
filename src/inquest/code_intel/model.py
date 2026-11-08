@@ -153,3 +153,8 @@ class TableSchema(BaseModel):
     columns: tuple[ColumnSchema, ...] = Field(default=(), description="Declared columns.")
     primary_key: tuple[str, ...] = Field(default=(), description="Key columns.")
     foreign_keys: tuple[ForeignKeyRef, ...] = Field(default=(), description="Outbound edges.")
+
+    @property
+    def schema_name(self) -> str:
+        """Database schema or owner, empty when the source reports none."""
+        return self.table_ref.schema_name or ""

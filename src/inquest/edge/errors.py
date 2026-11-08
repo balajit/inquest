@@ -42,7 +42,9 @@ async def _refused_handler(request: Request, exc: Exception) -> JSONResponse:
     _ = request
     assert isinstance(exc, DatasourceRefusedError)
     logger.warning("catalog capture refused table=%s reason=%s", exc.table, exc.reason)
-    return _error(403, "refused", str(exc), table=exc.table, reason=exc.reason)
+    return _error(
+        403, "refused", str(exc), table=exc.table, reason=exc.reason, forms=list(exc.forms)
+    )
 
 
 async def _auth_failed_handler(request: Request, exc: Exception) -> JSONResponse:

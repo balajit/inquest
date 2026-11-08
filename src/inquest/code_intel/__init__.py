@@ -7,6 +7,16 @@ Generic modules dispatch to language modules with lazy imports; language
 modules import shared scaffolding from generic modules.
 """
 
+from inquest.code_intel.catalog import (
+    AnalyzedTable,
+    DatasourceCatalog,
+    SchemaNode,
+    build_catalog_index,
+    grant_resource_forms,
+    match_table,
+    split_table_name,
+    split_table_ref,
+)
 from inquest.code_intel.config import CodeIntelligenceConfig
 from inquest.code_intel.db_mapping import (
     DbMappingFinding,
@@ -101,6 +111,7 @@ from inquest.code_intel.traversal import (
 )
 
 __all__ = [
+    "AnalyzedTable",
     "CallEdge",
     "CodeFactsDocument",
     "CodeFactsPort",
@@ -135,6 +146,7 @@ __all__ = [
     "CodeTraversalResult",
     "CodeTraversalService",
     "ColumnSchema",
+    "DatasourceCatalog",
     "DbMappingFinding",
     "DbMappingKind",
     "DbOperation",
@@ -155,20 +167,24 @@ __all__ = [
     "PythonDbMappingRequest",
     "PythonDbMappingResult",
     "RevisionScope",
+    "SchemaNode",
     "SymbolKind",
     "SymbolRef",
     "TableRef",
     "TableSchema",
     "TraversalDirection",
     "UnsupportedLanguageError",
+    "build_catalog_index",
     "build_code_intelligence_services",
     "build_proposal",
     "content_key_for",
     "count_lines",
     "extract_java_mappings",
     "extract_python_mappings",
+    "grant_resource_forms",
     "is_link_table",
     "link_tables",
+    "match_table",
     "parse_ddl",
     "parse_source",
     "assemble_graph",
@@ -179,5 +195,7 @@ __all__ = [
     "search_documents",
     "split_identifiers",
     "split_lines",
+    "split_table_name",
+    "split_table_ref",
     "traverse_graph",
 ]

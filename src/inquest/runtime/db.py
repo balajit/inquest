@@ -32,6 +32,7 @@ from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
+from inquest.code_intel.catalog import grant_resource_forms, split_table_name
 from inquest.code_intel.model import ColumnSchema, ForeignKeyRef, TableRef, TableSchema
 from inquest.foundation.http.core.blocking import run_blocking
 from inquest.foundation.logging import bounded, get_logger
@@ -138,7 +139,12 @@ class DatabaseCatalogRequest(BaseModel):
     tenant_id: str = Field(min_length=1, description="Owning tenant, always enforced.")
     source: DatasourceRef = Field(description="Where and how to connect.")
     table_allowlist: tuple[str, ...] | None = Field(
-        default=None, description="Restrict capture to these tables. None scans all visible."
+        default=None,
+        description=(
+            "Restrict capture to these tables. None scans all visible. "
+            "'schema.table' pins one schema; a bare name intentionally "
+            "selects every same-name schema, case-insensitively."
+        ),
     )
     max_tables: int = Field(default=500, ge=1, description="Ceiling on returned tables.")
     max_age_s: float | None = Field(
@@ -159,6 +165,14 @@ class DatabaseCatalogResult(BaseModel):
     truncated: bool = Field(default=False, description="True when ceilings cut the page.")
     limitation_code: str = Field(
         default="", description="Closed vocab: '' ok, 'truncated' when ceilings cut."
+    )
+    grant_forms: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Admitting grant form per live table, keyed by qualified "
+            "'schema.name' (bare name when schema-less). Empty on snapshot "
+            "serves: those tables were admitted before this contract."
+        ),
     )
 
 
@@ -183,10 +197,11 @@ class DatasourceError(ValueError):
 class DatasourceRefusedError(ValueError):
     """Grant refusal during capture. Names the table that stopped the capture."""
 
-    def __init__(self, table: str, reason: str) -> None:
+    def __init__(self, table: str, reason: str, forms: tuple[str, ...] = ()) -> None:
         super().__init__(f"datasource refused table: {table} ({reason})")
         self.table = table
         self.reason = reason
+        self.forms = forms
 
 
 @runtime_checkable
@@ -222,6 +237,84 @@ class CatalogSnapshotPort(Protocol):
     async def atouch(self, tenant_id: str, datasource_id: str, at: datetime) -> None:
         """Async twin of touch, for callers already on a loop."""
         ...
+
+
+def allowlist_wants(allowlist: tuple[str, ...], schema: str | None, name: str) -> bool:
+    """Reflection scoping predicate. Bare or qualified entry, case-insensitive.
+
+    Over-reflection is safe: admission still grant-gates every table, and
+    bare entries spanning several schemas are logged by _log_allowlist_span.
+    """
+    for entry in allowlist:
+        entry_schema, bare = split_table_name(entry)
+        if bare.casefold() != name.casefold():
+            continue
+        if entry_schema is None or entry_schema.casefold() == (schema or "").casefold():
+            return True
+    return False
+
+
+@traced("runtime.db.admit_tables")
+@timed("runtime.db.admit_tables")
+def admit_tables(
+    grants: GrantPort,
+    tenant_id: str,
+    datasource_id: str,
+    tables: list[ReflectedTable],
+) -> tuple[list[ReflectedTable], dict[str, str]]:
+    """Grant-gate reflected tables. Qualified form first, bare fallback.
+
+    A qualified refusal falls back to the bare resource before failing the
+    capture closed; the debug line records which form admitted each table.
+    Returns the admitted tables plus the admitting form per qualified key.
+    """
+    logger.debug(
+        "catalog grant check requested tenant_id=%s datasource_id=%s tables=%d",
+        tenant_id,
+        datasource_id,
+        len(tables),
+    )
+    allowed: list[ReflectedTable] = []
+    forms: dict[str, str] = {}
+    for table in tables:
+        schema = table.schema_name or ""
+        admitted_form = ""
+        tried: list[str] = []
+        refusal = None
+        for resource in grant_resource_forms(schema, table.name):
+            tried.append(resource)
+            verdict = grants.check(tenant_id, "db.read", datasource_id, resource)
+            if verdict.allow:
+                admitted_form = resource
+                refusal = None
+                break
+            refusal = verdict
+        if refusal is not None:
+            logger.warning(
+                "catalog refused tenant_id=%s datasource_id=%s table=%s reason=%s",
+                tenant_id,
+                datasource_id,
+                table.name,
+                refusal.reason.value,
+            )
+            raise DatasourceRefusedError(table.name, refusal.reason.value, tuple(tried))
+        logger.debug(
+            "catalog grant admitted tenant_id=%s datasource_id=%s table=%s form=%s",
+            tenant_id,
+            datasource_id,
+            table.name,
+            admitted_form,
+        )
+        allowed.append(table)
+        key = f"{schema}.{table.name}" if schema else table.name
+        forms[key] = admitted_form
+    logger.info(
+        "catalog grants admitted tenant_id=%s datasource_id=%s tables=%d",
+        tenant_id,
+        datasource_id,
+        len(allowed),
+    )
+    return allowed, forms
 
 
 @runtime_checkable
@@ -273,6 +366,57 @@ def reflect_to_tables(
         )
         for table in tables
     )
+
+
+def _allowlist_matches(table: TableSchema, requested: str) -> bool:
+    """Match a bare name across schemas or a qualified name exactly.
+
+    A bare entry intentionally selects every same-name schema (legacy scope
+    semantics); qualification pins one. Case-insensitive, quoting ignored.
+    """
+    schema, name = split_table_name(requested)
+    if table.table_ref.table_name.casefold() != name.casefold():
+        return False
+    return schema is None or table.schema_name.casefold() == schema.casefold()
+
+
+def _reflected_allowlist_matches(table: ReflectedTable, requested: str) -> bool:
+    """Live-table twin of the snapshot matcher above."""
+    schema, name = split_table_name(requested)
+    if table.name.casefold() != name.casefold():
+        return False
+    return schema is None or (table.schema_name or "").casefold() == schema.casefold()
+
+
+def _log_allowlist_span(
+    catalog: list[tuple[str | None, str]],
+    allowlist: tuple[str, ...],
+    tenant_id: str,
+    datasource_id: str,
+) -> None:
+    """Name bare entries that span several schemas, once per capture."""
+    for entry in allowlist:
+        entry_schema, bare = split_table_name(entry)
+        if entry_schema is not None:
+            continue
+        schemas = sorted(
+            {schema or "" for schema, name in catalog if name.casefold() == bare.casefold()}
+        )
+        if len(schemas) > 1:
+            logger.info(
+                "catalog allowlist spans schemas tenant_id=%s datasource_id=%s entry=%s schemas=%s",
+                tenant_id,
+                datasource_id,
+                entry,
+                bounded(schemas),
+            )
+
+
+def _allowlist_missing(tables: Sequence[TableSchema], requested: tuple[str, ...]) -> list[str]:
+    """Return allowlist entries with no matching reflected table."""
+    return [
+        item for item in requested if not any(_allowlist_matches(table, item) for table in tables)
+    ]
 
 
 def _sqlstate(exc: BaseException) -> str | None:
@@ -329,12 +473,11 @@ def _collect_postgres(
         if source.namespace is not None
         else sorted(s for s in inspector.get_schema_names() if s not in _PG_SYSTEM_SCHEMAS)
     )
-    wanted = set(table_allowlist) if table_allowlist is not None else None
     tables: list[ReflectedTable] = []
     for schema in schemas:
         names = sorted(inspector.get_table_names(schema=schema))
-        if wanted is not None:
-            names = [name for name in names if name in wanted]
+        if table_allowlist is not None:
+            names = [name for name in names if allowlist_wants(table_allowlist, schema, name)]
         for name in names:
             columns = tuple(
                 ReflectedColumn(
@@ -483,9 +626,7 @@ class DatabaseCatalogService:
             if age_s <= max_age:
                 tables = stored.tables
                 if request.table_allowlist is not None:
-                    wanted = set(request.table_allowlist)
-                    present = {table.table_ref.table_name for table in tables}
-                    missing = sorted(wanted - present)
+                    missing = _allowlist_missing(tables, request.table_allowlist)
                     if missing:
                         logger.warning(
                             "catalog tables missing tenant_id=%s datasource_id=%s names=%s",
@@ -493,8 +634,19 @@ class DatabaseCatalogService:
                             request.source.datasource_id,
                             bounded(missing),
                         )
+                    _log_allowlist_span(
+                        [(t.table_ref.schema_name, t.table_ref.table_name) for t in tables],
+                        request.table_allowlist,
+                        request.tenant_id,
+                        request.source.datasource_id,
+                    )
                     tables = tuple(
-                        table for table in tables if table.table_ref.table_name in wanted
+                        table
+                        for table in tables
+                        if any(
+                            _allowlist_matches(table, requested)
+                            for requested in request.table_allowlist
+                        )
                     )
                 logger.info(
                     "catalog snapshot reused tenant_id=%s datasource_id=%s tables=%d",
@@ -519,9 +671,12 @@ class DatabaseCatalogService:
                 mapped.kind.value if isinstance(mapped, ResiliencyError) else type(mapped).__name__,
             )
             raise mapped from exc
-        discovered_names = {table.name for table in reflected}
         if request.table_allowlist is not None:
-            missing = sorted(set(request.table_allowlist) - discovered_names)
+            missing = [
+                requested
+                for requested in request.table_allowlist
+                if not any(_reflected_allowlist_matches(table, requested) for table in reflected)
+            ]
             if missing:
                 logger.warning(
                     "catalog tables missing tenant_id=%s datasource_id=%s names=%s",
@@ -529,27 +684,33 @@ class DatabaseCatalogService:
                     request.source.datasource_id,
                     bounded(missing),
                 )
-            candidates = [table for table in reflected if table.name in request.table_allowlist]
+            _log_allowlist_span(
+                [(t.schema_name, t.name) for t in reflected],
+                request.table_allowlist,
+                request.tenant_id,
+                request.source.datasource_id,
+            )
+            candidates = [
+                table
+                for table in reflected
+                if any(
+                    _reflected_allowlist_matches(table, requested)
+                    for requested in request.table_allowlist
+                )
+            ]
         else:
             candidates = list(reflected)
-        allowed: list[ReflectedTable] = []
-        for table in candidates:
-            verdict = self._grants.check(
-                request.tenant_id, "db.read", request.source.datasource_id, table.name
-            )
-            if not verdict.allow:
-                logger.warning(
-                    "catalog refused tenant_id=%s datasource_id=%s table=%s reason=%s",
-                    request.tenant_id,
-                    request.source.datasource_id,
-                    table.name,
-                    verdict.reason.value,
-                )
-                raise DatasourceRefusedError(table.name, verdict.reason.value)
-            allowed.append(table)
+        allowed, grant_forms = admit_tables(
+            self._grants, request.tenant_id, request.source.datasource_id, candidates
+        )
         ceiling = min(request.max_tables, self._config.max_tables)
         truncated = len(allowed) > ceiling
         kept = allowed[:ceiling]
+        kept_keys = {
+            f"{table.schema_name}.{table.name}" if table.schema_name else table.name
+            for table in kept
+        }
+        grant_forms = {key: form for key, form in grant_forms.items() if key in kept_keys}
         tables = reflect_to_tables(kept, request.source.datasource_id)
         if request.table_allowlist is not None:
             # Scoped captures never touch the snapshot store: a subset must
@@ -568,6 +729,7 @@ class DatabaseCatalogService:
                 from_snapshot=False,
                 truncated=truncated,
                 limitation_code="truncated" if truncated else "",
+                grant_forms=grant_forms,
             )
         if truncated:
             logger.warning(
@@ -584,6 +746,7 @@ class DatabaseCatalogService:
                 from_snapshot=False,
                 truncated=True,
                 limitation_code="truncated",
+                grant_forms=grant_forms,
             )
         fingerprint = fingerprint_tables(kept)
         if stored is not None and fingerprint == stored.fingerprint:
@@ -626,6 +789,7 @@ class DatabaseCatalogService:
             from_snapshot=False,
             truncated=truncated,
             limitation_code="truncated" if truncated else "",
+            grant_forms=grant_forms,
         )
 
     @traced("runtime.db.reflect")
@@ -702,6 +866,8 @@ __all__ = [
     "StoredCatalog",
     "CatalogSnapshotPort",
     "DatabaseCatalogService",
+    "admit_tables",
+    "allowlist_wants",
     "fingerprint_tables",
     "map_db_error",
     "reflect_to_tables",
