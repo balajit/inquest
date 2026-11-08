@@ -55,8 +55,8 @@ def test_normalize_meets_equivalent_names() -> None:
     """Dir, class, and label spellings converge; display names untouched."""
     assert normalize_service_name("cart-service") == "cart"
     assert normalize_service_name("CartService") == "cart"
-    assert normalize_service_name("CTP-Localization") == "ctplocalization"
-    assert normalize_service_name("ctp-localization-service") == "ctplocalization"
+    assert normalize_service_name("Fare-Estimator") == "fareestimator"
+    assert normalize_service_name("fare-estimator-service") == "fareestimator"
 
 
 def test_identity_dir_only_is_firm() -> None:
@@ -105,7 +105,7 @@ def test_identity_label_agreement_is_strong() -> None:
 def test_identity_label_mismatch_is_affinity_not_conflict() -> None:
     """A label naming another system rides as a tag; no spurious split."""
     route_map = build_route_map(
-        (_server(owner="ShopController", labels=("CTP-Localization",)),),
+        (_server(owner="ShopController", labels=("Fare-Estimator",)),),
         (),
         tenant_id="t",
         repo_roots={"shop": "shop"},
@@ -114,7 +114,7 @@ def test_identity_label_mismatch_is_affinity_not_conflict() -> None:
     (node,) = route_map.nodes
     assert node.identity_grade == "firm"
     assert node.identity_candidates == ()
-    assert node.labels == ("CTP-Localization",)
+    assert node.labels == ("Fare-Estimator",)
 
 
 def test_identity_independent_resolver_can_split() -> None:

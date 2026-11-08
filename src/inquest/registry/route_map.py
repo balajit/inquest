@@ -133,8 +133,8 @@ _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 def normalize_service_name(text: str) -> str:
     """Comparison form: lowercase, alnum only, trailing service dropped.
 
-    cart-service, CartService, and CTP-Localization (against
-    ctp-localization-service) meet here; display names never change.
+    cart-service, CartService, and Fare-Estimator (against
+    fare-estimator-service) meet here; display names never change.
     """
     folded = _NON_ALNUM_RE.sub("", text.lower())
     return folded[: -len("service")] if folded.endswith("service") else folded

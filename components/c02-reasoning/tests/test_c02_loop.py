@@ -578,10 +578,10 @@ def test_route_hint_persists_engine_and_control_rows() -> None:
                 ),
             )
             control = ScriptedRepoGuidingAgent(
-                RepoHint(repo_root="xcp-price", rank=1, reason="ranker reads refs"),
+                RepoHint(repo_root="acme-price", rank=1, reason="ranker reads refs"),
                 inventory=(
                     RepoEntry(
-                        repo_root="xcp-price",
+                        repo_root="acme-price",
                         service_names=("pricing-engine",),
                         datasource_ids=("pricing",),
                     ),
@@ -607,7 +607,7 @@ def test_route_hint_persists_engine_and_control_rows() -> None:
             ]
             by_strategy = {row.strategy: row for row in rows}
             assert [hint.repo_root for hint in by_strategy["llm"].hints] == ["acme-shop"]
-            assert [hint.repo_root for hint in by_strategy["deterministic"].hints] == ["xcp-price"]
+            assert [hint.repo_root for hint in by_strategy["deterministic"].hints] == ["acme-price"]
             assert (
                 by_strategy["llm"].inventory_digest == by_strategy["deterministic"].inventory_digest
             )
