@@ -13,8 +13,12 @@ from inquest.foundation.logging import get_logger
 from inquest.foundation.persistence import DatabaseName, EnginePool
 from inquest.foundation.telemetry import timed, traced
 from inquest.profiles.persistence.bridge import run_await
-from inquest.runtime.db import StoredCatalog
-from inquest.runtime.persistence.repositories import CatalogSnapshotRepository, QueryBankRepository
+from inquest.runtime.db import StoredCatalog, TableSample
+from inquest.runtime.persistence.repositories import (
+    CatalogSnapshotRepository,
+    QueryBankRepository,
+    TableStatsRepository,
+)
 from inquest.runtime.querybank import SavedQuery
 
 logger = get_logger(__name__)
@@ -93,6 +97,46 @@ class DbCatalogStore:
         """Async twin of touch: same write on the caller's own loop, no bridge."""
         await self._touch(tenant_id, datasource_id, at)
 
+    @traced("runtime.store.catalog.aput_with_samples")
+    @timed("runtime.store.catalog.aput_with_samples")
+    async def aput_with_samples(
+        self, snapshot: StoredCatalog, samples: list[TableSample]
+    ) -> StoredCatalog:
+        """Dual-write one poll tick: raw samples plus folded windows, one commit.
+
+        One session, one transaction: samples without windows (or windows
+        without samples) never persist. Async-only; the poller is the sole
+        caller and already runs on a loop.
+        """
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            await TableStatsRepository(session).put_samples(samples)
+            stored = await CatalogSnapshotRepository(session).put(snapshot)
+            await session.commit()
+        logger.info(
+            "poll tick stored tenant_id=%s datasource_id=%s samples=%d tables=%d",
+            stored.tenant_id,
+            stored.datasource_id,
+            len(samples),
+            len(stored.tables),
+        )
+        return stored
+
+
+class DbTableStatsStore:
+    """Raw poll samples over the investigations database. Janitor home."""
+
+    def __init__(self, pool: EnginePool) -> None:
+        self._pool = pool
+
+    @traced("runtime.store.stats.delete_older_than")
+    @timed("runtime.store.stats.delete_older_than")
+    async def delete_older_than(self, tenant_id: str, cutoff: datetime) -> int:
+        """Delete one tenant's samples older than the cutoff. Returns rows removed."""
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            removed = await TableStatsRepository(session).delete_older_than(tenant_id, cutoff)
+            await session.commit()
+            return removed
+
 
 class DbQueryBankStore:
     """QueryBankPort backed by the investigations database."""
@@ -156,4 +200,4 @@ class DbQueryBankStore:
             return await QueryBankRepository(session).list(tenant_id, limit)
 
 
-__all__ = ["DbQueryBankStore", "DbCatalogStore"]
+__all__ = ["DbQueryBankStore", "DbCatalogStore", "DbTableStatsStore"]

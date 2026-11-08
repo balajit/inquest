@@ -26,6 +26,9 @@ class TenantDatasource(BaseModel):
     schemas: tuple[str, ...] = Field(default=(), description="Approved schemas.")
     tables: tuple[str, ...] = Field(default=(), description="Approved tables.")
     verified: bool = Field(default=False, description="True after a passing probe.")
+    stats_polling_disabled: bool = Field(
+        default=False, description="True opts out of the hourly stats poller."
+    )
 
 
 __all__ = ["TenantDatasource"]

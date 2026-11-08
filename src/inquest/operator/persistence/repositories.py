@@ -252,6 +252,21 @@ class TenantRepository:
             status=row.status,
         )
 
+    async def list_all(self) -> list[Tenant]:
+        """Every tenant, in tenant_id order. System loops only, never a route."""
+
+        def _domain(row: TenantRow) -> Tenant:
+            return Tenant(
+                tenant_id=row.tenant_id,
+                operator_id=row.operator_id,
+                display_name=row.display_name,
+                contact=row.contact,
+                status=row.status,
+            )
+
+        result = await self._session.execute(select(TenantRow).order_by(TenantRow.tenant_id))
+        return [_domain(row) for row in result.scalars().all()]
+
     async def list_for_operator(self, operator_id: str) -> list[Tenant]:
         """All tenants of one operator, in tenant_id order."""
         result = await self._session.execute(
@@ -1257,6 +1272,7 @@ class DatasourceCatalogRepository:
             schemas=tuple(row.schemas),
             tables=tuple(row.tables),
             verified=row.verified,
+            stats_polling_disabled=bool(row.stats_polling_disabled),
         )
 
     async def put(self, entry: TenantDatasource) -> TenantDatasource:
@@ -1270,6 +1286,7 @@ class DatasourceCatalogRepository:
         row.schemas = list(entry.schemas)
         row.tables = list(entry.tables)
         row.verified = entry.verified
+        row.stats_polling_disabled = entry.stats_polling_disabled
         await self._session.flush()
         logger.debug(
             "datasource catalog stored tenant_id=%s datasource_id=%s",

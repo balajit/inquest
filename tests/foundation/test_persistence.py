@@ -76,6 +76,7 @@ def test_bases_split_chains() -> None:
     assert set(InvestigationsBase.metadata.tables) == {
         "outbox",
         "datasource_catalog_snapshot",
+        "datasource_table_stats",
         "diagnostic_query_bank",
         "reasoning_turn",
         "reasoning_memory",
@@ -196,6 +197,12 @@ def test_migration_chain_offline_round_trip(
         assert "RENAME COLUMN IDEMPOTENCY_KEY TO OUTBOX_KEY" in upgrade_sql
         assert "DROP TABLE INTAKE_JOB" in downgrade_sql
         assert "DROP TABLE INTAKE_FRAME" in downgrade_sql
+        assert "CREATE TABLE DATASOURCE_TABLE_STATS" in upgrade_sql
+        assert "CREATE POLICY DATASOURCE_TABLE_STATS_TENANT_ISOLATION" in upgrade_sql
+        assert "ADD COLUMN WINDOWS" in upgrade_sql
+        assert "DROP TABLE DATASOURCE_TABLE_STATS" in downgrade_sql
+    if chain == "metadata":
+        assert "ADD COLUMN STATS_POLLING_DISABLED" in upgrade_sql
 
 
 @pytest.mark.asyncio

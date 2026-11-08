@@ -270,6 +270,7 @@ class TenantDatasourceRow(MetadataBase):
     schemas: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     tables: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    stats_polling_disabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

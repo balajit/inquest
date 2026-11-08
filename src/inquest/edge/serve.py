@@ -8,13 +8,17 @@ Refuses non-local DSNs and missing credentials at import time, loudly.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
 from fastapi import FastAPI
+
+from inquest.operator.poller import PollerDeps, poller_loop
+from inquest.runtime.persistence.stores import DbCatalogStore, DbTableStatsStore
 
 _REPO_MARKERS = ("pyproject.toml",)
 
@@ -232,6 +236,7 @@ def create_dev_app() -> FastAPI:
 
     @asynccontextmanager
     async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+        poller_task: asyncio.Task[None] | None = None
         try:
             for name, base in (
                 (DatabaseName.METADATA, MetadataBase),
@@ -251,8 +256,26 @@ def create_dev_app() -> FastAPI:
         except Exception:
             logger.warning("ephemeral sweep at startup failed", exc_info=True)
         try:
+            poller_task = asyncio.create_task(
+                poller_loop(
+                    PollerDeps(
+                        pool=pool,
+                        tenants=tenant_store,
+                        datasources=_datasource_store,
+                        credentials=_credential_store,
+                        snapshots=DbCatalogStore(pool),
+                        stats=DbTableStatsStore(pool),
+                        retention_days=operator_config.stats_retention_days,
+                    ),
+                    operator_config.stats_tick_s,
+                )
+            )
             yield
         finally:
+            if poller_task is not None:
+                poller_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await poller_task
             await es_client.close()
             await http_pool.close_all()
             await pool.dispose()

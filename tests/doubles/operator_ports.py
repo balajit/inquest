@@ -121,6 +121,10 @@ class FakeTenants:
             key=lambda row: row.tenant_id,
         )
 
+    async def list_all(self) -> list[Tenant]:
+        """Every tenant. System loops only, never a route."""
+        return sorted(self.rows.values(), key=lambda row: row.tenant_id)
+
     async def set_profile(
         self, tenant_id: str, display_name: str | None, contact: str | None
     ) -> Tenant | None:

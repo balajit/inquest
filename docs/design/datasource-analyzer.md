@@ -33,9 +33,9 @@ Goals:
 Non-Goals:
 
 - No new REST route; `capture()` builds the graph for whatever it reflects and inheritors (propose, verify, key-tables) consume it.
-- No migration for graph, outcomes, windows, or freshness (snapshot JSON, optional fields); counts graduate to one stats table with one migration (see §Data Storage).
+- Counts, outcomes, and folded windows persist as nullable row columns on the snapshot (migrations 0013, 0014); raw samples live in one stats table with one migration (see §Data Storage).
 - No read-hot or update-hot claims from counts; the observability matrix (§Decisions D6) states the source per hot type.
-- No raw sample history; windows fold incrementally, O(1) per table.
+- Raw samples serve audit and ad-hoc windows under a 90d TTL with janitor delete; readers use the O(1) folded snapshot path and never scan them.
 - No automatic scheduling; refresh cadence is caller-driven via staleness (`counts_max_age`).
 - Activity signals never narrow scope: they reorder consult order and truncation survival only, never exclude a table from a pull (the routing R3/R4 law).
 
@@ -99,7 +99,7 @@ A scheduled in-process loop (serve lifespan; single-fleet holds per the scaling 
 
 ## Data Storage
 
-Two homes. Graph, outcomes, windows, and freshness live in the snapshot JSON; raw count samples live in a new stats table:
+Two homes. Graph, outcomes, windows, and freshness live as nullable row columns on the snapshot (single schema: Phase 3 banked signals as columns, Phase 4 extends them); raw count samples live in a new stats table:
 
 ```text
 snapshot: {
@@ -115,13 +115,13 @@ snapshot: {
 
 The structure hash (stored in the `fingerprint` field, name retained for schema stability) covers structure fields only (tables, columns, keys, FKs) — counts, outcomes, windows, freshness, and missing lists are explicitly excluded. It is a drift-detection hash over the single live state, not a version identifier: there is exactly one live database, no version history is retained, and every refresh overwrites in place. `reflected_at` marks the last structural sweep; `counts_at` marks the last count refresh; `checked_at` keeps its verification meaning.
 
-Raw samples live in a new `datasource_table_stats` table (investigations chain, migration after 0012):
+Raw samples live in a new `datasource_table_stats` table (investigations chain, migration 0014):
 
 ```text
 datasource_table_stats:
   id UUID PK, tenant_id String(128) indexed, datasource_id String(128),
-  schema String(128), table String(128), taken_at DateTime(tz),
-  row_count BigInteger, source String(16), duration_ms BigInteger,
+  schema_name String(128), table_name String(128), taken_at DateTime(tz),
+  row_count BigInteger, source String(16), duration_ms BigInteger nullable,
   created_at / updated_at (house timestamps)
   unique (tenant_id, datasource_id, schema, table, taken_at),
   index (tenant_id, datasource_id, schema, table, taken_at desc),
@@ -213,7 +213,7 @@ Assembly order: (1) sweep runner — run records, single-flight, verify-handle p
 
 ## Migrations
 
-One: `datasource_table_stats` (shape in §Data Storage) on the investigations chain after 0012, with tenant RLS predicate matching sibling tables. JSON snapshot extension stays migration-free with defaulted fields; old rows parse, new rows are self-describing. No dual-schema readers: the stats table is new surface, not a rewritten one.
+One: `datasource_table_stats` (shape in §Data Storage) on the investigations chain as 0014, with tenant RLS predicate matching sibling tables. Column names spell out `schema_name`/`table_name` (`table` is reserved in PostgreSQL). No dual-schema readers: the stats table is new surface, not a rewritten one.
 
 ## Testing Philosophy
 

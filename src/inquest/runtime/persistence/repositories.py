@@ -10,15 +10,25 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from inquest.code_intel.model import TableRef, TableSchema
 from inquest.foundation.logging import get_logger
 from inquest.foundation.telemetry import timed, traced
-from inquest.runtime.db import DatabaseDialect, StoredCatalog, TableOutcome
+from inquest.runtime.db import (
+    DatabaseDialect,
+    StoredCatalog,
+    TableOutcome,
+    TableSample,
+    TableWindowFold,
+)
 from inquest.runtime.diagnostics import PlanReason
-from inquest.runtime.persistence.models import DatasourceCatalogRow, DiagnosticQueryRow
+from inquest.runtime.persistence.models import (
+    DatasourceCatalogRow,
+    DatasourceTableStatRow,
+    DiagnosticQueryRow,
+)
 from inquest.runtime.querybank import BANK_HARD_CAP, QueryBankFullError, SavedQuery
 
 logger = get_logger(__name__)
@@ -54,6 +64,11 @@ def _to_domain(row: DatasourceCatalogRow) -> StoredCatalog:
         missing_fk_targets=(
             tuple(row.missing_fk_targets) if row.missing_fk_targets is not None else ()
         ),
+        windows=(
+            {key: TableWindowFold.model_validate(document) for key, document in row.windows.items()}
+            if row.windows is not None
+            else {}
+        ),
         reflected_at=reflected,
         checked_at=checked,
     )
@@ -73,6 +88,7 @@ class CatalogSnapshotRepository:
         payload = [table.model_dump(mode="json") for table in snapshot.tables]
         outcomes = {key: outcome.value for key, outcome in snapshot.outcomes.items()}
         missing = list(snapshot.missing_fk_targets)
+        windows = {key: fold.model_dump(mode="json") for key, fold in snapshot.windows.items()}
         if row is None:
             self._session.add(
                 DatasourceCatalogRow(
@@ -85,6 +101,7 @@ class CatalogSnapshotRepository:
                     counts_at=snapshot.counts_at,
                     outcomes=outcomes,
                     missing_fk_targets=missing,
+                    windows=windows,
                     reflected_at=snapshot.reflected_at,
                     checked_at=snapshot.checked_at,
                 )
@@ -97,6 +114,7 @@ class CatalogSnapshotRepository:
             row.counts_at = snapshot.counts_at
             row.outcomes = outcomes
             row.missing_fk_targets = missing
+            row.windows = windows
             row.reflected_at = snapshot.reflected_at
             row.checked_at = snapshot.checked_at
         await self._session.flush()
@@ -147,6 +165,58 @@ class CatalogSnapshotRepository:
                 )
             )
         ).scalar_one_or_none()
+
+
+class TableStatsRepository:
+    """Raw poll samples keyed by (tenant, datasource, schema, table, taken_at)."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    @traced("runtime.db.stats.put_samples")
+    @timed("runtime.db.stats.put_samples")
+    async def put_samples(self, samples: list[TableSample]) -> int:
+        """Insert one tick's samples. Caller owns commit; flush only."""
+        for sample in samples:
+            self._session.add(
+                DatasourceTableStatRow(
+                    tenant_id=sample.tenant_id,
+                    datasource_id=sample.datasource_id,
+                    schema_name=sample.schema_name,
+                    table_name=sample.table_name,
+                    taken_at=sample.taken_at,
+                    row_count=sample.row_count,
+                    source=sample.source,
+                    duration_ms=sample.duration_ms,
+                )
+            )
+        await self._session.flush()
+        logger.debug(
+            "stats samples staged tenant_id=%s datasource_id=%s samples=%d",
+            samples[0].tenant_id if samples else "",
+            samples[0].datasource_id if samples else "",
+            len(samples),
+        )
+        return len(samples)
+
+    @traced("runtime.db.stats.delete_older_than")
+    @timed("runtime.db.stats.delete_older_than")
+    async def delete_older_than(self, tenant_id: str, cutoff: datetime) -> int:
+        """Janitor delete for one tenant's samples older than the cutoff.
+
+        One statement, no row materialization: retention cost stays flat no
+        matter how long the janitor has been away.
+        """
+        result = await self._session.execute(
+            delete(DatasourceTableStatRow).where(
+                DatasourceTableStatRow.tenant_id == tenant_id,
+                DatasourceTableStatRow.taken_at < cutoff,
+            )
+        )
+        await self._session.flush()
+        removed = result.rowcount or 0
+        logger.info("stats janitor deleted tenant_id=%s rows=%d", tenant_id, removed)
+        return removed
 
 
 def _query_to_domain(row: DiagnosticQueryRow) -> SavedQuery:

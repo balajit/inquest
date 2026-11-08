@@ -489,6 +489,9 @@ class TenantDatasourceRead(BaseModel):
     schemas: list[str] = Field(default_factory=list, description="Approved schemas.")
     tables: list[str] = Field(default_factory=list, description="Approved tables.")
     verified: bool = Field(default=False, description="True after a passing probe.")
+    stats_polling_disabled: bool = Field(
+        default=False, description="True opts out of the hourly stats poller."
+    )
     sweep_state: SweepState = Field(
         default_factory=SweepState, description="Latest sweep handle; idle when never swept."
     )
@@ -512,6 +515,9 @@ class TenantDatasourceBody(BaseModel):
     credential: str | None = Field(default=None, max_length=128)
     schemas: list[str] | None = Field(default=None, description="Approved schemas.")
     tables: list[str] | None = Field(default=None, description="Approved tables.")
+    stats_polling_disabled: bool | None = Field(
+        default=None, description="True opts out of the hourly stats poller."
+    )
 
 
 class VerifyTenantDatasourceBody(BaseModel):

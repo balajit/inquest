@@ -31,8 +31,54 @@ class DatasourceCatalogRow(InvestigationsBase):
     counts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     outcomes: Mapped[dict[str, str] | None] = mapped_column(JSON, nullable=True, default=None)
     missing_fk_targets: Mapped[list[str] | None] = mapped_column(JSON, nullable=True, default=None)
+    windows: Mapped[dict[str, dict[str, object]] | None] = mapped_column(
+        JSON, nullable=True, default=None
+    )
     reflected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class DatasourceTableStatRow(InvestigationsBase):
+    """One raw poll sample. One row per table per poll tick, janitor-trimmed."""
+
+    __tablename__ = "datasource_table_stats"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "datasource_id",
+            "schema_name",
+            "table_name",
+            "taken_at",
+            name="uq_stats_tenant_source_table_taken",
+        ),
+        Index(
+            "ix_stats_tenant_source_table_taken",
+            "tenant_id",
+            "datasource_id",
+            "schema_name",
+            "table_name",
+            "taken_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    datasource_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    schema_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    table_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    taken_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    row_count: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    duration_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -76,4 +122,4 @@ class DiagnosticQueryRow(InvestigationsBase):
     )
 
 
-__all__ = ["DatasourceCatalogRow", "DiagnosticQueryRow"]
+__all__ = ["DatasourceCatalogRow", "DatasourceTableStatRow", "DiagnosticQueryRow"]

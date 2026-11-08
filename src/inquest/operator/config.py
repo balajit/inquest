@@ -41,6 +41,12 @@ class OperatorConfig(InquestBaseSettings):
     signin_rate_per_minute: int = Field(
         default=30, ge=1, description="Signin/signup attempts allowed per minute."
     )
+    stats_tick_s: float = Field(
+        default=3600.0, gt=0.0, description="Seconds between stats-poller ticks."
+    )
+    stats_retention_days: int = Field(
+        default=90, ge=1, description="Raw sample retention for the stats janitor."
+    )
 
 
 __all__ = ["OperatorConfig"]

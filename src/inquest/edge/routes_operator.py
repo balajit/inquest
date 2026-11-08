@@ -1215,6 +1215,7 @@ async def create_tenant_datasource(
             schemas=tuple(sorted({item.strip() for item in (body.schemas or []) if item.strip()})),
             tables=tuple(sorted({item.strip() for item in (body.tables or []) if item.strip()})),
             verified=False,
+            stats_polling_disabled=body.stats_polling_disabled or False,
         )
     )
     logger.info(
@@ -1332,6 +1333,7 @@ async def patch_tenant_datasource(
                         else tuple(sorted({item.strip() for item in body.tables if item.strip()}))
                     ),
                     "verified": False,
+                    "stats_polling_disabled": body.stats_polling_disabled,
                 }.items()
                 if value is not None
             }

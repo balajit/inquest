@@ -66,6 +66,9 @@ _LOGGERS = [
     "inquest.operator.bao_credentials",
     "inquest.operator.credentials",
     "inquest.operator.sweep",
+    "inquest.operator.poller",
+    "inquest.operator.persistence.repositories",
+    "inquest.operator.persistence.stores",
     "inquest.runtime.clone_lock",
     "inquest.foundation.resiliency.core.breaker",
     "inquest.foundation.resiliency.core.retry",
@@ -1562,3 +1565,123 @@ def test_datasource_sweep_failure_logs_terminal_error(
         and "datasource_id=brittle" in line
         for line in errors
     )
+
+
+def test_stats_repository_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Stats put plus janitor log one DEBUG each and one INFO landmark per call."""
+    import asyncio
+    from datetime import UTC, datetime
+
+    from sqlalchemy import func, select
+
+    from inquest.foundation.persistence import DatabaseName, EnginePool
+    from inquest.foundation.persistence.core.base import InvestigationsBase
+    from inquest.runtime.db import TableSample
+    from inquest.runtime.persistence.models import DatasourceTableStatRow
+    from inquest.runtime.persistence.repositories import TableStatsRepository
+
+    pool = EnginePool(
+        metadata_dsn="sqlite+aiosqlite:///:memory:",
+        investigations_dsn="sqlite+aiosqlite:///:memory:",
+    )
+
+    async def scenario() -> tuple[int, int]:
+        async with pool.engine(DatabaseName.INVESTIGATIONS).begin() as conn:
+            await conn.run_sync(InvestigationsBase.metadata.create_all)
+        async with pool.session(DatabaseName.INVESTIGATIONS) as session:
+            repo = TableStatsRepository(session)
+            await repo.put_samples(
+                [
+                    TableSample(
+                        tenant_id="t",
+                        datasource_id="shop",
+                        schema_name="billing",
+                        table_name="orders",
+                        taken_at=datetime.now(UTC),
+                        row_count=7,
+                        source="count",
+                        duration_ms=None,
+                    )
+                ]
+            )
+            await session.commit()
+        async with pool.session(DatabaseName.INVESTIGATIONS) as session:
+            rows = (
+                await session.execute(
+                    select(func.count())
+                    .select_from(DatasourceTableStatRow)
+                    .where(DatasourceTableStatRow.tenant_id == "t")
+                )
+            ).scalar()
+            removed = await TableStatsRepository(session).delete_older_than("t", datetime.now(UTC))
+            await session.commit()
+            return int(rows or 0), removed
+
+    staged, removed = asyncio.run(scenario())
+    asyncio.run(pool.dispose())
+    assert staged == 1
+    assert removed == 1
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any(
+        "stats samples staged" in line and "tenant_id=t" in line and "datasource_id=shop" in line
+        for line in debugs
+    )
+    assert sum("stats janitor deleted" in line and "tenant_id=t" in line for line in infos) == 1
+
+
+def test_poller_tick_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """A poll tick logs one DEBUG at entry and one INFO landmark with the count."""
+    import asyncio
+    from datetime import datetime
+
+    from inquest.foundation.persistence import EnginePool
+    from inquest.operator.model import Tenant
+    from inquest.operator.poller import PollerDeps, run_poll_tick
+    from inquest.runtime.db import StoredCatalog, TableSample
+    from tests.doubles.operator_ports import FakeDatasourceCatalog, FakeTenants
+
+    class _Credentials:
+        async def fetch_plaintext(self, tenant_id: str, name: str) -> bytes | None:
+            _ = (tenant_id, name)
+            return None
+
+    class _Snapshots:
+        async def aget(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
+            _ = (tenant_id, datasource_id)
+            return None
+
+        async def aput_with_samples(
+            self, snapshot: StoredCatalog, samples: list[TableSample]
+        ) -> StoredCatalog:
+            raise AssertionError("no enrolled target should write")
+
+    class _Stats:
+        async def delete_older_than(self, tenant_id: str, cutoff: datetime) -> int:
+            _ = (tenant_id, cutoff)
+            return 0
+
+    tenants = FakeTenants()
+    tenants.rows["t"] = Tenant(tenant_id="t", operator_id="op")
+
+    deps = PollerDeps(
+        pool=EnginePool(
+            metadata_dsn="sqlite+aiosqlite:///:memory:",
+            investigations_dsn="sqlite+aiosqlite:///:memory:",
+        ),
+        tenants=tenants,
+        datasources=FakeDatasourceCatalog(),
+        credentials=_Credentials(),
+        snapshots=_Snapshots(),
+        stats=_Stats(),
+    )
+    report = asyncio.run(run_poll_tick(deps, datetime.now()))
+    assert report.targets == ()
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any("poll tick starting" in line for line in debugs)
+    assert sum("poll tick finished" in line and "targets=0" in line for line in infos) == 1

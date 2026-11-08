@@ -31,7 +31,8 @@ Status: planned, no approval to start. Work begins only on explicit go.
 
 ### Phase 4 — Stats table and poller
 
-- Migration (investigations chain, after 0012): `datasource_table_stats` with RLS, indexes, 90d TTL plus janitor.
+- Migration 0014 (investigations chain, after 0013): `datasource_table_stats` with RLS, indexes, 90d TTL plus janitor; folded windows live as nullable row columns on the snapshot (single schema, not the snapshot JSON — Phase 3 banked signals as columns, windows extend them).
+- Metadata migration 0016: nullable `stats_polling_disabled` on `tenant_datasource` (NULL means enabled) for the per-datasource disable flag.
 - Poller loop: 1h tick, auto-enroll on first sweep, disable flag, running-sweep skip, per-table timeout plus global budget, single-transaction dual-write (sample row plus folded windows), never flips `verified`.
 - Gates: dual-write atomicity tests, skip-rule tests, janitor test, migration upgrade/downgrade test.
 
@@ -52,4 +53,4 @@ Status: planned, no approval to start. Work begins only on explicit go.
 - Temporal migration of the poller (named split trigger, not work).
 - Phase-2 dictionary depth (`DBA_TAB_MODIFICATIONS`, segment stats) — shaped, gated, unbuilt.
 - Automatic scheduling beyond the 1h poller tick; refresh cadence stays caller-driven via `counts_max_age`.
-- Any production Oracle run before an app-read login exists (still blocked on the credential, which gates only the live proof — never the design).
+- Any production Oracle run before the designated investigation login exists (still gated on the credential, which gates only the live proof — never the design).

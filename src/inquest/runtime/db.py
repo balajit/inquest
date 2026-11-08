@@ -125,12 +125,106 @@ class ReflectedKind(StrEnum):
 
 
 class TableOutcome(StrEnum):
-    """Per-object outcome. Absent from the result map means OK."""
+    """Per-object outcome. Absent from the result map means OK.
+
+    RELOAD_SUSPECTED and CHURN are set by the stats poller from folded
+    windows, never by capture: capture records what one read saw, the
+    poller judges what the trend means.
+    """
 
     OK = "ok"
     GUARDED = "guarded"
     TIMEOUT = "timeout"
     SKIPPED = "skipped"
+    RELOAD_SUSPECTED = "reload-suspected"
+    CHURN = "churn"
+
+
+class TableWindowFold(BaseModel):
+    """Folded velocity windows for one table. O(1) read path, no raw history.
+
+    Rates are rows per day. A velocity stays None until two samples exist;
+    on a negative cliff every window resets to zero (a reload contributes
+    no hotness). Keys are qualified table keys, same as the counts map.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    last_count: int = Field(ge=0, description="Newest sampled row count.")
+    last_ts: datetime = Field(description="When the newest sample was taken.")
+    v_1h: float | None = Field(default=None, description="Hourly EWMA, rows/day.")
+    v_24h: float | None = Field(default=None, description="Daily EWMA, rows/day.")
+    v_7d: float | None = Field(default=None, description="Weekly EWMA, rows/day.")
+    v_30d: float | None = Field(default=None, description="Monthly EWMA, rows/day.")
+
+
+_WindowAlpha = {"v_1h": 0.5, "v_24h": 0.3, "v_7d": 0.15, "v_30d": 0.05}
+
+_CLIFF_RATIO = 0.5
+
+
+class FoldedSample(BaseModel):
+    """One fold step. Flags name the trend; the poller maps them to outcomes."""
+
+    model_config = ConfigDict(frozen=True)
+
+    fold: TableWindowFold = Field(description="Updated windows.")
+    cliff: bool = Field(default=False, description="Count fell below half the prior.")
+    shrinking: bool = Field(default=False, description="Every known window velocity is negative.")
+
+
+def fold_sample(previous: TableWindowFold | None, new_count: int, new_ts: datetime) -> FoldedSample:
+    """Fold one sample into windows per D5. Pure: no I/O, no clock.
+
+    Rate is (new - old) rows per day over the elapsed time. Large alpha on
+    the hourly window reacts fast, small alpha on the monthly window rides
+    through sampling gaps. A non-positive elapsed time keeps the prior
+    velocities: a duplicate tick is not new information.
+    """
+    if previous is None:
+        return FoldedSample(
+            fold=TableWindowFold(last_count=new_count, last_ts=new_ts),
+            cliff=False,
+            shrinking=False,
+        )
+    elapsed_days = (new_ts - previous.last_ts).total_seconds() / 86400.0
+    if elapsed_days <= 0:
+        return FoldedSample(fold=previous, cliff=False, shrinking=False)
+    cliff = previous.last_count > 0 and new_count * 2 < previous.last_count
+    rate = (new_count - previous.last_count) / elapsed_days
+    windows: dict[str, float | None] = {}
+    for window, alpha in _WindowAlpha.items():
+        prior = getattr(previous, window)
+        if cliff:
+            windows[window] = 0.0
+        elif prior is None:
+            windows[window] = rate
+        else:
+            windows[window] = alpha * rate + (1.0 - alpha) * prior
+    values = [value for value in windows.values() if value is not None]
+    shrinking = not cliff and len(values) == len(_WindowAlpha) and all(v < 0 for v in values)
+    return FoldedSample(
+        fold=TableWindowFold(last_count=new_count, last_ts=new_ts, **windows),
+        cliff=cliff,
+        shrinking=shrinking,
+    )
+
+
+class TableSample(BaseModel):
+    """One raw poll sample. Audit grain; the fold carries the read path."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tenant_id: str = Field(min_length=1)
+    datasource_id: str = Field(min_length=1)
+    schema_name: str = Field(default="", description="Empty when the dialect is schema-less.")
+    table_name: str = Field(min_length=1)
+    taken_at: datetime = Field(description="When the sample was taken.")
+    row_count: int = Field(ge=0, description="Bounded exact count.")
+    source: str = Field(default="count", description="How the count was read: count or slice.")
+    duration_ms: int | None = Field(
+        default=None, ge=0, description="Wall time for this table's read, when measured."
+    )
 
 
 class TablePartition(BaseModel):
@@ -276,6 +370,10 @@ class StoredCatalog(BaseModel):
     )
     missing_fk_targets: tuple[str, ...] = Field(
         default=(), description="Dangling foreign-key targets at persist time."
+    )
+    windows: dict[str, TableWindowFold] = Field(
+        default_factory=dict,
+        description="Folded velocity windows per qualified table key.",
     )
     reflected_at: datetime
     checked_at: datetime

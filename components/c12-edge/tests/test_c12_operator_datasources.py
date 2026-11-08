@@ -272,3 +272,26 @@ def test_datasource_connection_refuses_missing_pieces() -> None:
     revoked = client.delete("/v1/operator/op-1/tenants/Apple-billing/credentials/billing-ro")
     assert revoked.json() == {"revoked": True}
     assert client.get(f"{base}/billing-db/connection").status_code == 404
+
+
+def test_tenant_datasource_stats_polling_opt_out_round_trip() -> None:
+    """The poller flag defaults off, patches on, and survives unrelated edits."""
+    client = _catalog_client()
+    base = "/v1/operator/op-1/tenants/Apple-billing/datasources"
+    created = client.post(
+        base,
+        json={
+            "datasource_id": "billing-db",
+            "credential": "billing-ro",
+            "schemas": ["billing"],
+        },
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["stats_polling_disabled"] is False
+    opted_out = client.patch(f"{base}/billing-db", json={"stats_polling_disabled": True})
+    assert opted_out.status_code == 200, opted_out.text
+    assert opted_out.json()["stats_polling_disabled"] is True
+    rescoped = client.patch(f"{base}/billing-db", json={"schemas": ["billing", "audit"]})
+    assert rescoped.status_code == 200, rescoped.text
+    assert rescoped.json()["stats_polling_disabled"] is True
+    assert rescoped.json()["schemas"] == ["audit", "billing"]

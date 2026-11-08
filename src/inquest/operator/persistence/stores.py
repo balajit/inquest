@@ -61,6 +61,13 @@ class DbTenantStore:
         async with self._pool.session(DatabaseName.METADATA) as session:
             return await TenantRepository(session).list_for_operator(operator_id)
 
+    @traced("operator.store.tenant.list_all")
+    @timed("operator.store.tenant.list_all")
+    async def list_all(self) -> list[Tenant]:
+        """Every tenant. System loops only, never a route."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await TenantRepository(session).list_all()
+
     @traced("operator.store.tenant.create")
     @timed("operator.store.tenant.create")
     async def create(self, tenant: Tenant) -> Tenant:
