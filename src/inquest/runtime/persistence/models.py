@@ -27,6 +27,10 @@ class DatasourceCatalogRow(InvestigationsBase):
     dialect: Mapped[str] = mapped_column(String(16), nullable=False)
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     snapshot: Mapped[list[dict[str, object]]] = mapped_column(JSON, nullable=False, default=list)
+    counts: Mapped[dict[str, int] | None] = mapped_column(JSON, nullable=True, default=None)
+    counts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    outcomes: Mapped[dict[str, str] | None] = mapped_column(JSON, nullable=True, default=None)
+    missing_fk_targets: Mapped[list[str] | None] = mapped_column(JSON, nullable=True, default=None)
     reflected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(

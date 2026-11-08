@@ -30,6 +30,7 @@ from inquest.runtime.db import (
     ReflectedColumn,
     ReflectedTable,
     StoredCatalog,
+    TableOutcome,
     fingerprint_tables,
     map_db_error,
     reflect_to_tables,
@@ -458,6 +459,130 @@ def _sqlite_pool() -> EnginePool:
 
     asyncio.run(_create())
     return pool
+
+
+def _orders_counted() -> ReflectedTable:
+    return _orders_table().model_copy(update={"row_count": 7, "outcome": TableOutcome.GUARDED})
+
+
+def test_fresh_capture_with_counts_persists_signals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """include_counts stores counts/outcomes/missing with a counts_at stamp."""
+    store = InMemoryCatalogStore()
+    service = _service(store=store)
+    monkeypatch.setattr(service, "_reflect", _stub_reflect(_orders_counted(), _offers_table()))
+    before = datetime.now(UTC)
+    result = asyncio.run(service.capture(_request(include_counts=True)))
+    assert result.from_snapshot is False
+    assert result.counts == {"orders": 7}
+    assert result.outcomes == {"orders": TableOutcome.GUARDED}
+    assert result.missing_fk_targets == ()
+    stored = store.get("t", "shop")
+    assert stored is not None
+    assert stored.counts == {"orders": 7}
+    assert stored.counts_at is not None and stored.counts_at >= before
+    assert stored.outcomes == {"orders": TableOutcome.GUARDED}
+    assert stored.missing_fk_targets == ()
+
+
+def _stored_with_signals(now: datetime) -> StoredCatalog:
+    return StoredCatalog(
+        tenant_id="t",
+        datasource_id="shop",
+        dialect=DatabaseDialect.POSTGRESQL,
+        fingerprint=fingerprint_tables([_orders_table(), _offers_table()]),
+        tables=reflect_to_tables([_orders_table(), _offers_table()], "shop"),
+        counts={"orders": 7},
+        counts_at=now,
+        outcomes={"orders": TableOutcome.GUARDED},
+        missing_fk_targets=("ghost.ref",),
+        reflected_at=now,
+        checked_at=now,
+    )
+
+
+def test_reuse_path_serves_stored_signals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A young snapshot serves its persisted count signals without reflecting."""
+    now = datetime.now(UTC)
+    service = _service(store=InMemoryCatalogStore([_stored_with_signals(now)]))
+    monkeypatch.setattr(service, "_reflect", _boom)
+    result = asyncio.run(service.capture(_request(max_age_s=3600.0)))
+    assert result.from_snapshot is True
+    assert result.counts == {"orders": 7}
+    assert result.outcomes == {"orders": TableOutcome.GUARDED}
+    assert result.missing_fk_targets == ("ghost.ref",)
+
+
+def test_structure_only_refresh_preserves_last_good_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rescan without counts keeps last-good counts; outcomes stay fresh."""
+    now = datetime.now(UTC)
+    stale = _stored_with_signals(now).model_copy(update={"fingerprint": "stale-fp"})
+    store = InMemoryCatalogStore([stale])
+    service = _service(store=store)
+    monkeypatch.setattr(service, "_reflect", _stub_reflect(_orders_table(), _offers_table()))
+    result = asyncio.run(service.capture(_request(force_refresh=True)))
+    assert result.from_snapshot is False
+    assert result.counts == {"orders": 7}
+    assert result.outcomes == {}
+    stored = store.get("t", "shop")
+    assert stored is not None
+    assert stored.counts == {"orders": 7}
+    assert stored.counts_at == now
+    assert stored.outcomes == {}
+
+
+def test_unchanged_fingerprint_serves_stored_signals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same fingerprint on rescan touches checked_at and serves stored signals."""
+    now = datetime.now(UTC)
+    store = InMemoryCatalogStore([_stored_with_signals(now)])
+    service = _service(store=store)
+    monkeypatch.setattr(service, "_reflect", _stub_reflect(_orders_table(), _offers_table()))
+    result = asyncio.run(service.capture(_request(force_refresh=True)))
+    assert result.from_snapshot is True
+    assert result.counts == {"orders": 7}
+    assert result.outcomes == {"orders": TableOutcome.GUARDED}
+    assert result.missing_fk_targets == ("ghost.ref",)
+
+
+def test_store_round_trip_with_count_signals_sqlite() -> None:
+    """Snapshot put/get round-trips counts, outcomes, missing, and counts_at."""
+    pool = _sqlite_pool()
+    try:
+        store = DbCatalogStore(pool)
+        now = datetime.now(UTC)
+        snapshot = _stored_with_signals(now)
+        assert store.get("t", "shop") is None
+        store.put(snapshot)
+        found = store.get("t", "shop")
+        assert found is not None
+        assert found.counts == {"orders": 7}
+        assert found.counts_at == now
+        assert found.outcomes == {"orders": TableOutcome.GUARDED}
+        assert found.missing_fk_targets == ("ghost.ref",)
+    finally:
+        asyncio.run(pool.dispose())
+
+
+def test_migration_offline_adds_count_signals(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Migration 0013 adds the count-signal columns with a matching downgrade."""
+    cfg = _chain_config(monkeypatch)
+    command.upgrade(cfg, "head", sql=True)
+    upgrade_sql = capsys.readouterr().out.upper()
+    assert "ADD COLUMN COUNTS JSON" in upgrade_sql
+    assert "ADD COLUMN COUNTS_AT" in upgrade_sql
+    assert "ADD COLUMN OUTCOMES JSON" in upgrade_sql
+    assert "ADD COLUMN MISSING_FK_TARGETS JSON" in upgrade_sql
+    command.downgrade(cfg, "head:base", sql=True)
+    downgrade_sql = capsys.readouterr().out.upper()
+    assert "DROP COLUMN MISSING_FK_TARGETS" in downgrade_sql
+    assert "DROP COLUMN COUNTS" in downgrade_sql
 
 
 def test_store_round_trip_sqlite() -> None:

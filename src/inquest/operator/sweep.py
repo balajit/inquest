@@ -178,10 +178,10 @@ async def run_datasource_sweep(
     Unscoped request: no namespace, no allowlist, so the snapshot serves every
     binding. Failure marks the run failed with a reason and leaves verified
     untouched: the probe proved the connection, the sweep is enrichment.
-    Per-owner progress and per-object outcomes land with later phases; this
-    worker reports estate totals only. Cancellation marks the run failed and
-    re-raises, so a cancelled task never sticks the single-flight key in
-    running: the next trigger starts a fresh run.
+    Per-owner totals and the non-OK per-object outcome count land on the
+    handle; the full per-object maps ride the snapshot row and the result.
+    Cancellation marks the run failed and re-raises, so a cancelled task never
+    sticks the single-flight key in running: the next trigger starts a fresh run.
     """
     logger.debug(
         "datasource sweep started tenant_id=%s datasource_id=%s run_id=%s",

@@ -263,6 +263,20 @@ class StoredCatalog(BaseModel):
     dialect: DatabaseDialect
     fingerprint: str = Field(min_length=1, description="Canonical catalog sha256.")
     tables: tuple[TableSchema, ...] = Field(default=())
+    counts: dict[str, int] = Field(
+        default_factory=dict,
+        description="Last measured row counts, same keys as the result maps.",
+    )
+    counts_at: datetime | None = Field(
+        default=None, description="When counts were measured; None when never taken."
+    )
+    outcomes: dict[str, TableOutcome] = Field(
+        default_factory=dict,
+        description="Non-OK per-object outcomes at persist time; absent means OK.",
+    )
+    missing_fk_targets: tuple[str, ...] = Field(
+        default=(), description="Dangling foreign-key targets at persist time."
+    )
     reflected_at: datetime
     checked_at: datetime
 
@@ -897,16 +911,9 @@ class DatabaseCatalogService:
                     reflected_at=stored.reflected_at,
                     from_snapshot=True,
                     event_time_columns=_stored_event_time_columns(tables, stored.dialect),
-                    missing_fk_targets=find_missing_fk_targets(
-                        [
-                            ReflectedTable(
-                                name=table.table_ref.table_name,
-                                schema_name=table.table_ref.schema_name,
-                                foreign_keys=table.foreign_keys,
-                            )
-                            for table in tables
-                        ]
-                    ),
+                    counts=dict(stored.counts),
+                    outcomes=dict(stored.outcomes),
+                    missing_fk_targets=tuple(stored.missing_fk_targets),
                 )
         try:
             reflected = await self._reflect(
@@ -982,6 +989,14 @@ class DatabaseCatalogService:
             if table.event_time_max is not None
         }
         missing_fk_targets = find_missing_fk_targets(kept)
+        if request.include_counts:
+            served_counts = counts
+            served_counts_at: datetime | None = now
+        else:
+            # Structure-only refresh preserves last-good counts; D8 staleness
+            # marking arrives in Phase 5.
+            served_counts = dict(stored.counts) if stored is not None else {}
+            served_counts_at = stored.counts_at if stored is not None else None
         tables = reflect_to_tables(kept, request.source.datasource_id)
         if request.table_allowlist is not None:
             # Scoped captures never touch the snapshot store: a subset must
@@ -1043,6 +1058,10 @@ class DatabaseCatalogService:
                 dialect=stored.dialect,
                 reflected_at=stored.reflected_at,
                 from_snapshot=True,
+                event_time_columns=_stored_event_time_columns(stored.tables, stored.dialect),
+                counts=dict(stored.counts),
+                outcomes=dict(stored.outcomes),
+                missing_fk_targets=tuple(stored.missing_fk_targets),
             )
         snapshot = StoredCatalog(
             tenant_id=request.tenant_id,
@@ -1050,6 +1069,10 @@ class DatabaseCatalogService:
             dialect=request.source.dialect,
             fingerprint=fingerprint,
             tables=tables,
+            counts=served_counts,
+            counts_at=served_counts_at,
+            outcomes=outcomes,
+            missing_fk_targets=missing_fk_targets,
             reflected_at=now,
             checked_at=now,
         )
@@ -1071,7 +1094,7 @@ class DatabaseCatalogService:
             truncated=truncated,
             limitation_code="truncated" if truncated else "",
             grant_forms=grant_forms,
-            counts=counts,
+            counts=served_counts,
             outcomes=outcomes,
             event_time_columns=event_time_columns,
             event_time_max=event_time_max,

@@ -14,6 +14,7 @@ from inquest.runtime.db import (
     DatabaseCatalogResult,
     DatabaseDialect,
     StoredCatalog,
+    TableOutcome,
 )
 
 
@@ -112,6 +113,19 @@ def assert_snapshot_port_contract(make: Callable[[], CatalogSnapshotPort]) -> No
     assert port.get("t", "shop") == snapshot
     assert port.get("other", "shop") is None
     port.touch("t", "shop", now)
+
+    with_signals = snapshot.model_copy(
+        update={
+            "datasource_id": "shop-counts",
+            "counts": {"orders": 7},
+            "counts_at": now,
+            "outcomes": {"orders": TableOutcome.GUARDED},
+            "missing_fk_targets": ("ghost.ref",),
+        }
+    )
+    assert port.put(with_signals) == with_signals
+    assert port.get("t", "shop-counts") == with_signals
+    assert port.get("t", "shop") == snapshot
 
     async def _async_round_trip() -> None:
         assert await port.aget("t", "shop") == snapshot

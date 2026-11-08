@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from inquest.code_intel.model import TableRef, TableSchema
 from inquest.foundation.logging import get_logger
 from inquest.foundation.telemetry import timed, traced
-from inquest.runtime.db import DatabaseDialect, StoredCatalog
+from inquest.runtime.db import DatabaseDialect, StoredCatalog, TableOutcome
 from inquest.runtime.diagnostics import PlanReason
 from inquest.runtime.persistence.models import DatasourceCatalogRow, DiagnosticQueryRow
 from inquest.runtime.querybank import BANK_HARD_CAP, QueryBankFullError, SavedQuery
@@ -44,6 +44,16 @@ def _to_domain(row: DatasourceCatalogRow) -> StoredCatalog:
         dialect=DatabaseDialect(row.dialect),
         fingerprint=row.fingerprint,
         tables=tuple(TableSchema.model_validate(document) for document in row.snapshot),
+        counts=dict(row.counts) if row.counts is not None else {},
+        counts_at=_utc(row.counts_at),
+        outcomes=(
+            {key: TableOutcome(value) for key, value in row.outcomes.items()}
+            if row.outcomes is not None
+            else {}
+        ),
+        missing_fk_targets=(
+            tuple(row.missing_fk_targets) if row.missing_fk_targets is not None else ()
+        ),
         reflected_at=reflected,
         checked_at=checked,
     )
@@ -61,6 +71,8 @@ class CatalogSnapshotRepository:
         """Upsert by key. Returns the snapshot as stored."""
         row = await self._row(snapshot.tenant_id, snapshot.datasource_id)
         payload = [table.model_dump(mode="json") for table in snapshot.tables]
+        outcomes = {key: outcome.value for key, outcome in snapshot.outcomes.items()}
+        missing = list(snapshot.missing_fk_targets)
         if row is None:
             self._session.add(
                 DatasourceCatalogRow(
@@ -69,6 +81,10 @@ class CatalogSnapshotRepository:
                     dialect=snapshot.dialect.value,
                     fingerprint=snapshot.fingerprint,
                     snapshot=payload,
+                    counts=dict(snapshot.counts),
+                    counts_at=snapshot.counts_at,
+                    outcomes=outcomes,
+                    missing_fk_targets=missing,
                     reflected_at=snapshot.reflected_at,
                     checked_at=snapshot.checked_at,
                 )
@@ -77,6 +93,10 @@ class CatalogSnapshotRepository:
             row.dialect = snapshot.dialect.value
             row.fingerprint = snapshot.fingerprint
             row.snapshot = payload
+            row.counts = dict(snapshot.counts)
+            row.counts_at = snapshot.counts_at
+            row.outcomes = outcomes
+            row.missing_fk_targets = missing
             row.reflected_at = snapshot.reflected_at
             row.checked_at = snapshot.checked_at
         await self._session.flush()
