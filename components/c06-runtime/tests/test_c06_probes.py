@@ -91,7 +91,7 @@ def test_database_probe_pass_measures_latency(monkeypatch: pytest.MonkeyPatch) -
     async def _ok(source: DatasourceRef, timeout_s: float) -> None:
         _ = (source, timeout_s)
 
-    monkeypatch.setattr("inquest.runtime.probes._select_postgres", _ok)
+    monkeypatch.setattr("inquest.runtime.probes.run_select_one", _ok)
     result = asyncio.run(run_database_probe("shop-db", _pg_source(), 5.0))
     assert result.status is ProbeStatus.PASS
     assert result.probe == "shop-db"
@@ -106,7 +106,7 @@ def test_database_probe_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
         _ = (source, timeout_s)
         await asyncio.sleep(0.5)
 
-    monkeypatch.setattr("inquest.runtime.probes._select_postgres", _slow)
+    monkeypatch.setattr("inquest.runtime.probes.run_select_one", _slow)
     result = asyncio.run(run_database_probe("shop-db", _pg_source(), 0.01))
     assert result.status is ProbeStatus.TIMEOUT
     assert result.detail == "timeout"
@@ -119,7 +119,7 @@ def test_database_probe_auth_is_fail(monkeypatch: pytest.MonkeyPatch) -> None:
         _ = (source, timeout_s)
         raise PermissionError("bad password")
 
-    monkeypatch.setattr("inquest.runtime.probes._select_postgres", _denied)
+    monkeypatch.setattr("inquest.runtime.probes.run_select_one", _denied)
     result = asyncio.run(run_database_probe("shop-db", _pg_source(), 5.0))
     assert result.status is ProbeStatus.FAIL
     assert result.detail == "auth_failed"
@@ -132,23 +132,23 @@ def test_database_probe_unavailable_is_fail(monkeypatch: pytest.MonkeyPatch) -> 
         _ = (source, timeout_s)
         raise ConnectionError("refused")
 
-    monkeypatch.setattr("inquest.runtime.probes._select_postgres", _down)
+    monkeypatch.setattr("inquest.runtime.probes.run_select_one", _down)
     result = asyncio.run(run_database_probe("shop-db", _pg_source(), 5.0))
     assert result.status is ProbeStatus.FAIL
     assert result.detail == "unavailable"
 
 
 def test_database_probe_oracle_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Oracle dialects ride the sync bridge instead of the async engine."""
+    """Oracle dialects ride the sync bridge behind the db seam, unseen by probes."""
     called: list[str] = []
 
-    def _oracle(source: DatasourceRef) -> None:
-        called.append(source.datasource_id)
+    def _oracle(dsn: str) -> None:
+        called.append(dsn)
 
-    monkeypatch.setattr("inquest.runtime.probes._select_oracle_sync", _oracle)
+    monkeypatch.setattr("inquest.runtime.db.select_one_sync", _oracle)
     result = asyncio.run(run_database_probe("shop-db", _oracle_source(), 5.0))
     assert result.status is ProbeStatus.PASS
-    assert called == ["shop"]
+    assert called == ["oracle+oracledb://u:p@localhost/db"]
 
 
 def test_search_probe_pass() -> None:
@@ -194,7 +194,7 @@ def test_database_runner_resolves_and_passes(monkeypatch: pytest.MonkeyPatch) ->
     async def _ok(source: DatasourceRef, timeout_s: float) -> None:
         _ = (source, timeout_s)
 
-    monkeypatch.setattr("inquest.runtime.probes._select_postgres", _ok)
+    monkeypatch.setattr("inquest.runtime.probes.run_select_one", _ok)
     runner = DatabaseProbeRunner(_profiles(), _secret, "t", "checkout")
     assert isinstance(runner, ProbePort)
     result = runner.run(_definition())
@@ -240,7 +240,7 @@ def test_builders_return_ports() -> None:
 
 def test_oracle_tcps_args_builds_descriptor() -> None:
     """TCPS DSNs translate to a real descriptor with coerced driver flags."""
-    from inquest.runtime.db import oracle_tcps_connect_args
+    from inquest.runtime.oracle.engine import oracle_tcps_connect_args
 
     args = oracle_tcps_connect_args(
         "oracle+oracledb://u:p%40ss@db.internal:1575/svc?protocol=tcps&ssl_server_dn_match=false"
@@ -254,7 +254,7 @@ def test_oracle_tcps_args_builds_descriptor() -> None:
 
 def test_oracle_tcps_args_defaults() -> None:
     """Port, service fallback, and DN-match default behave; plain DSNs pass."""
-    from inquest.runtime.db import oracle_tcps_connect_args
+    from inquest.runtime.oracle.engine import oracle_tcps_connect_args
 
     assert oracle_tcps_connect_args("oracle+oracledb://u:p@db.internal:1521/svc") is None
     args = oracle_tcps_connect_args(
@@ -272,7 +272,7 @@ def test_oracle_tcps_args_defaults() -> None:
 
 def test_create_oracle_engine_plain_passthrough() -> None:
     """Non-TCPS DSNs reach create_engine byte-identical."""
-    from inquest.runtime.db import create_oracle_engine
+    from inquest.runtime.oracle.engine import create_oracle_engine
 
     engine = create_oracle_engine("oracle+oracledb://u:p@db.internal:1521/svc")
     assert str(engine.url) == "oracle+oracledb://u:***@db.internal:1521/svc"
@@ -280,7 +280,7 @@ def test_create_oracle_engine_plain_passthrough() -> None:
 
 def test_create_oracle_engine_tcps_rebuilds_url() -> None:
     """TCPS DSNs become a bare URL with the descriptor in connect args."""
-    from inquest.runtime.db import create_oracle_engine
+    from inquest.runtime.oracle.engine import create_oracle_engine
 
     engine = create_oracle_engine("oracle+oracledb://u:p@db.internal:1575/svc?protocol=tcps")
     assert str(engine.url) == "oracle+oracledb://"

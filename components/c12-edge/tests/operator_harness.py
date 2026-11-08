@@ -95,7 +95,9 @@ def _bff(operator: OperatorServices) -> BffServices:
     )
 
 
-def _client(operator: OperatorServices | None = None) -> TestClient:
+def _client(
+    operator: OperatorServices | None = None, tenant_id: str = "Apple-billing"
+) -> TestClient:
     """Edge app with fakes; operator omitted means the 503 path.
 
     Authenticated variants carry a root session cookie, so the tests prove
@@ -118,12 +120,14 @@ def _client(operator: OperatorServices | None = None) -> TestClient:
     client._transport.portal_factory = _shared_portal_factory  # type: ignore[attr-defined]
     client.cookies.set(
         SESSION_COOKIE,
-        mint_session("op-1", "Apple-billing", "local", _TEST_SECRET, 3600, True),
+        mint_session("op-1", tenant_id, "local", _TEST_SECRET, 3600, True),
     )
     return client
 
 
-def _operator(prefix: str = "Apple-", db_supported: bool = True) -> OperatorServices:
+def _operator(
+    prefix: str = "Apple-", db_supported: bool = True, tenant_id: str = "Apple-billing"
+) -> OperatorServices:
     services = OperatorServices(
         operators=FakeOperators(),
         tenants=FakeTenants(),
@@ -138,8 +142,8 @@ def _operator(prefix: str = "Apple-", db_supported: bool = True) -> OperatorServ
     )
     services.operators.rows["op-1"] = Operator(id="op-1", tenant_prefix=prefix)
     services.operators.credentials["op-1"] = LocalCredential(salt_hex="salt", hash_hex="hash")
-    services.tenants.rows["Apple-billing"] = Tenant(
-        tenant_id="Apple-billing", operator_id="op-1", display_name="Billing"
+    services.tenants.rows[tenant_id] = Tenant(
+        tenant_id=tenant_id, operator_id="op-1", display_name="Billing"
     )
     return services
 
@@ -464,22 +468,26 @@ def _db_tables() -> list:
     return [table("orders"), table("order_item")]
 
 
-def _bound_client() -> tuple:
+def _bound_client(
+    tenant_id: str = "Apple-billing",
+    credential_name: str = "billing-ro",
+    datasource_id: str = "billing-db",
+) -> tuple:
     """Root client with an app, a stored DB credential, and a scripted catalog."""
     import asyncio
 
     from inquest.edge.deps import EdgeServices
     from tests.doubles import ScriptedCatalog
 
-    operator = _operator()
-    client = _client(operator)
+    operator = _operator(tenant_id=tenant_id)
+    client = _client(operator, tenant_id=tenant_id)
     asyncio.run(
         operator.credentials.put(
-            "Apple-billing", "billing-ro", "db", b"postgresql://db:5432/orders", ("db.read",)
+            tenant_id, credential_name, "db", b"postgresql://db:5432/orders", ("db.read",)
         )
     )
     created = client.post(
-        "/v1/operator/op-1/tenants/Apple-billing/applications",
+        f"/v1/operator/op-1/tenants/{tenant_id}/applications",
         json={"name": "shop", "repos": ["shop"]},
     )
     assert created.status_code == 201, created.text
@@ -487,9 +495,7 @@ def _bound_client() -> tuple:
     client.app.state.services = EdgeServices(
         code_search=services.code_search,
         log_search=services.log_search,
-        catalog=ScriptedCatalog(
-            *_db_tables(), tenant_id="Apple-billing", datasource_id="billing-db"
-        ),
+        catalog=ScriptedCatalog(*_db_tables(), tenant_id=tenant_id, datasource_id=datasource_id),
         evidence=services.evidence,
         checkout_root=services.checkout_root,
     )

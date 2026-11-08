@@ -65,6 +65,10 @@ Innate knowledge is stale until verified. Check docs, code, and live behavior be
 
 Phase codes (`S1`, `F01`, `Wave 3`, …) live in plan docs only (`docs/plans/`, `docs/architecture/` sequencing) and never anywhere else — including `src/`, `tests/`, `components/`, and config. Never use them in identifiers, docstrings, comments, or test names — use the artifact's actual name (module, port, class, function). Component IDs (`C05`) are architecture identifiers, not phase codes, and stay.
 
+## Source file size
+
+No source file exceeds 2500 lines going forward (`wc -l`). Files already over the cap at adoption stay as recorded exceptions and are split only when their area is next rewritten, never for the cap alone; do not grow them without need. Split by area before crossing the cap: dialect-specific logic into dialect subpackages (`runtime/oracle/` behind the `db.py` seam, `code_intel/java/` precedent), routes by area into modules. Generalization lives in the common folder; specifics go into child folders. Consumers never import specialized children: ports, the closed enum vocabulary, and dispatcher functions are the whole seam — the Bridge pattern in house port terms. The same rule covers language support: consumers use the code-intel ports, never the language children.
+
 ## Best practices
 
 ### Async and thread pools

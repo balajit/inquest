@@ -508,6 +508,7 @@ def catalog_fingerprint(catalog: Sequence[TableSchema]) -> str:
     reflected = [
         ReflectedTable(
             name=schema.table_ref.table_name,
+            schema_name=schema.table_ref.schema_name,
             columns=tuple(
                 ReflectedColumn(name=c.name, data_type=c.data_type, nullable=c.nullable)
                 for c in schema.columns

@@ -9,6 +9,10 @@ Snapshots persist in the investigations DB keyed by (tenant, datasource) with
 a content fingerprint; rescans rebuild only on fingerprint mismatch. Grant
 checks run per table through the injected ``GrantPort`` before any row is
 returned — a refusal fails the whole capture closed.
+
+Oracle specifics (engine, reflection, error codes) live in
+``inquest.runtime.oracle``; this module keeps the generalization: models,
+ports, capture orchestration, and the shared error taxonomy.
 """
 
 from __future__ import annotations
@@ -19,13 +23,12 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Protocol, runtime_checkable
-from urllib.parse import parse_qsl, unquote, urlparse
+from urllib.parse import parse_qsl, urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
-from sqlalchemy import create_engine, inspect
-from sqlalchemy.engine import Connection, Engine
+from sqlalchemy import inspect, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.engine.reflection import Inspector
-from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -42,67 +45,16 @@ from inquest.foundation.telemetry import timed, traced
 from inquest.profiles.grants import GrantPort
 from inquest.profiles.model import ProfilePort
 from inquest.runtime.config import RuntimeConfig
+from inquest.runtime.oracle.errors import AUTH_ORACLE_CODES, oracle_code
+from inquest.runtime.oracle.probe import select_one_sync
+from inquest.runtime.oracle.reflect import reflect_oracle_sync
 
 logger = get_logger(__name__)
-
-_ORACLE_SYSTEM_OWNERS = frozenset(
-    {
-        "AUDSYS",
-        "SYS",
-        "SYSTEM",
-        "OUTLN",
-        "DIP",
-        "DBSNMP",
-        "APPQOSSYS",
-        "WMSYS",
-        "XDB",
-        "ANONYMOUS",
-        "CTXSYS",
-        "EXFSYS",
-        "MDSYS",
-        "OLAPSYS",
-        "ORDSYS",
-        "SI_INFORMTN_SCHEMA",
-    }
-)
 
 _PG_SYSTEM_SCHEMAS = frozenset({"pg_catalog", "information_schema"})
 
 _AUTH_SQLSTATES = ("28",)
-_AUTH_ORACLE_CODES = frozenset({1017, 1005})
 _MISSING_CATALOG_SQLSTATES = frozenset({"3D000"})
-
-_FALSE_STRINGS = frozenset({"0", "false", "no", "off"})
-"""Closed falsy vocabulary for boolean DSN query flags. Anything else is true."""
-
-
-def oracle_tcps_connect_args(dsn: str) -> dict[str, object] | None:
-    """TCPS connect args for an Oracle DSN, or None for plain TCP.
-
-    The SQLAlchemy oracle dialect builds a DESCRIPTION with PROTOCOL=TCP and
-    ignores ?protocol=tcps beside it, so a TCPS listener resets the
-    handshake. When the DSN query carries protocol=tcps, translate it into a
-    real Easy Connect Plus TCPS descriptor plus driver kwargs: ssl_server_dn
-    follows ssl_server_dn_match (default on; explicit falsy strings opt out
-    for grid names whose certs never match the resolved address).
-    Pure string work; never connects, never logs the password.
-    """
-    parts = urlparse(dsn)
-    query = dict(parse_qsl(parts.query))
-    if query.get("protocol", "tcp").lower() != "tcps":
-        return None
-    host = parts.hostname or ""
-    port = parts.port or 1521
-    service = parts.path.lstrip("/") or query.get("service_name", "")
-    descriptor = f"tcps://{host}:{port}/{service}"
-    args: dict[str, object] = {
-        "dsn": descriptor,
-        "user": unquote(parts.username or ""),
-        "password": unquote(parts.password or ""),
-    }
-    if "ssl_server_dn_match" in query:
-        args["ssl_server_dn_match"] = query["ssl_server_dn_match"].lower() not in _FALSE_STRINGS
-    return args
 
 
 def dsn_connection_metadata(dsn: str) -> tuple[str, str, str, bool] | None:
@@ -128,23 +80,6 @@ def dsn_connection_metadata(dsn: str) -> tuple[str, str, str, bool] | None:
     if not host or not database:
         return None
     return host, port, database, tcps
-
-
-def create_oracle_engine(dsn: str, **kwargs: object) -> Engine:
-    """Create an Oracle sync engine, honoring ?protocol=tcps when present.
-
-    Plain DSNs pass through to create_engine untouched. TCPS DSNs are
-    rebuilt as oracle+oracledb:// with the descriptor and credentials as
-    connect args, since the dialect cannot express TCPS from the URL alone.
-    """
-    tcps = oracle_tcps_connect_args(dsn)
-    if tcps is None:
-        return create_engine(dsn, **kwargs)
-    existing = kwargs.get("connect_args")
-    connect_args: dict[str, object] = dict(existing) if isinstance(existing, dict) else {}
-    connect_args.update(tcps)
-    kwargs["connect_args"] = connect_args
-    return create_engine("oracle+oracledb://", **kwargs)
 
 
 class DatabaseDialect(StrEnum):
@@ -183,6 +118,9 @@ class ReflectedTable(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     name: str = Field(min_length=1, description="Table name as the database reports it.")
+    schema_name: str | None = Field(
+        default=None, description="Database schema or owner as reported by reflection."
+    )
     columns: tuple[ReflectedColumn, ...] = Field(
         default=(), description="Columns in ordinal order."
     )
@@ -299,6 +237,7 @@ def fingerprint_tables(tables: Sequence[ReflectedTable]) -> str:
     """Canonical catalog hash. Order-insensitive; structure only, never row counts."""
     canonical = sorted(
         (
+            table.schema_name,
             table.name,
             tuple(sorted((c.name, c.data_type, c.nullable) for c in table.columns)),
             tuple(sorted(table.primary_key)),
@@ -320,7 +259,11 @@ def reflect_to_tables(
     """Project reflected tables onto the shared TableSchema shape."""
     return tuple(
         TableSchema(
-            table_ref=TableRef(datasource_id=datasource_id, table_name=table.name),
+            table_ref=TableRef(
+                datasource_id=datasource_id,
+                schema_name=table.schema_name,
+                table_name=table.name,
+            ),
             columns=tuple(
                 ColumnSchema(name=column.name, data_type=column.data_type, nullable=column.nullable)
                 for column in table.columns
@@ -330,11 +273,6 @@ def reflect_to_tables(
         )
         for table in tables
     )
-
-
-def _oracle_code(exc: BaseException) -> int | None:
-    code = getattr(exc, "code", None)
-    return code if isinstance(code, int) else None
 
 
 def _sqlstate(exc: BaseException) -> str | None:
@@ -353,8 +291,8 @@ def map_db_error(exc: BaseException, datasource_id: str) -> BaseException:
         return AuthFailedError(f"datasource refused credentials: {datasource_id}")
     if state is not None and state in _MISSING_CATALOG_SQLSTATES:
         return DatasourceError(f"datasource catalog missing: {datasource_id}")
-    code = _oracle_code(exc)
-    if code is not None and code in _AUTH_ORACLE_CODES:
+    code = oracle_code(exc)
+    if code is not None and code in AUTH_ORACLE_CODES:
         return AuthFailedError(f"datasource refused credentials: {datasource_id}")
     if isinstance(exc, PermissionError):
         return AuthFailedError(f"datasource refused credentials: {datasource_id}")
@@ -418,9 +356,40 @@ def _collect_postgres(
                 for fk in inspector.get_foreign_keys(name, schema=schema)
             )
             tables.append(
-                ReflectedTable(name=name, columns=columns, primary_key=pk, foreign_keys=fks)
+                ReflectedTable(
+                    name=name,
+                    schema_name=schema,
+                    columns=columns,
+                    primary_key=pk,
+                    foreign_keys=fks,
+                )
             )
     return tables
+
+
+async def run_select_one(source: DatasourceRef, timeout_s: float) -> None:
+    """Prove one database answers SELECT 1. Raises on any failure.
+
+    The dialect dispatch lives here behind the catalog seam: callers pass a
+    ref and never utter dialect SQL or build dialect engines — the Bridge
+    pattern in house port terms. Callers enforce the overall
+    budget; the connect args carry the per-attempt timeout.
+    """
+    if source.dialect is DatabaseDialect.ORACLE:
+        await run_blocking(select_one_sync, source.dsn.get_secret_value())
+        return
+    engine = create_async_engine(
+        source.dsn.get_secret_value(),
+        poolclass=NullPool,
+        connect_args={"timeout": timeout_s},
+    )
+    try:
+        async with engine.connect() as conn:
+            value = await conn.scalar(text("SELECT 1"))
+            if value != 1:
+                raise ResiliencyError(FailureKind.UNAVAILABLE, "unexpected probe row")
+    finally:
+        await engine.dispose()
 
 
 async def _reflect_postgres(
@@ -440,66 +409,6 @@ async def _reflect_postgres(
             return reflected
     finally:
         await engine.dispose()
-
-
-def _reflect_oracle_sync(
-    source: DatasourceRef, table_allowlist: tuple[str, ...] | None = None
-) -> list[ReflectedTable]:
-    """Reflect an Oracle catalog. Sync driver; always runs on the blocking bridge."""
-    engine = create_oracle_engine(source.dsn.get_secret_value())
-    try:
-        with engine.connect() as conn:
-            inspector = _inspector(conn)
-            owners = (
-                [source.namespace]
-                if source.namespace is not None
-                else sorted(
-                    o
-                    for o in inspector.get_schema_names()
-                    if o.upper() not in _ORACLE_SYSTEM_OWNERS
-                )
-            )
-            wanted = set(table_allowlist) if table_allowlist is not None else None
-            tables: list[ReflectedTable] = []
-            for owner in owners:
-                names = sorted(inspector.get_table_names(schema=owner))
-                if wanted is not None:
-                    names = [name for name in names if name in wanted]
-                for name in names:
-                    try:
-                        columns = tuple(
-                            ReflectedColumn(
-                                name=str(column["name"]),
-                                data_type=str(column["type"]),
-                                nullable=bool(column.get("nullable", True)),
-                            )
-                            for column in inspector.get_columns(name, schema=owner)
-                        )
-                        pk = tuple(
-                            inspector.get_pk_constraint(name, schema=owner).get(
-                                "constrained_columns", ()
-                            )
-                        )
-                        fks = tuple(
-                            ForeignKeyRef(
-                                columns=tuple(fk.get("constrained_columns", ())),
-                                ref_table=str(fk.get("referred_table", "")),
-                                ref_columns=tuple(fk.get("referred_columns", ())),
-                            )
-                            for fk in inspector.get_foreign_keys(name, schema=owner)
-                        )
-                    except NoSuchTableError:
-                        logger.warning(
-                            "oracle table vanished mid-scan table=%s",
-                            bounded(f"{owner}.{name}"),
-                        )
-                        continue
-                    tables.append(
-                        ReflectedTable(name=name, columns=columns, primary_key=pk, foreign_keys=fks)
-                    )
-            return tables
-    finally:
-        engine.dispose()
 
 
 class InMemoryCatalogStore:
@@ -610,9 +519,9 @@ class DatabaseCatalogService:
                 mapped.kind.value if isinstance(mapped, ResiliencyError) else type(mapped).__name__,
             )
             raise mapped from exc
-        discovered = {table.name: table for table in reflected}
+        discovered_names = {table.name for table in reflected}
         if request.table_allowlist is not None:
-            missing = sorted(set(request.table_allowlist) - set(discovered))
+            missing = sorted(set(request.table_allowlist) - discovered_names)
             if missing:
                 logger.warning(
                     "catalog tables missing tenant_id=%s datasource_id=%s names=%s",
@@ -620,9 +529,7 @@ class DatabaseCatalogService:
                     request.source.datasource_id,
                     bounded(missing),
                 )
-            candidates = [
-                discovered[name] for name in request.table_allowlist if name in discovered
-            ]
+            candidates = [table for table in reflected if table.name in request.table_allowlist]
         else:
             candidates = list(reflected)
         allowed: list[ReflectedTable] = []
@@ -661,6 +568,22 @@ class DatabaseCatalogService:
                 from_snapshot=False,
                 truncated=truncated,
                 limitation_code="truncated" if truncated else "",
+            )
+        if truncated:
+            logger.warning(
+                "catalog full capture truncated tenant_id=%s datasource_id=%s tables=%d ceiling=%d",
+                request.tenant_id,
+                request.source.datasource_id,
+                len(tables),
+                ceiling,
+            )
+            return DatabaseCatalogResult(
+                tables=tables,
+                dialect=request.source.dialect,
+                reflected_at=now,
+                from_snapshot=False,
+                truncated=True,
+                limitation_code="truncated",
             )
         fingerprint = fingerprint_tables(kept)
         if stored is not None and fingerprint == stored.fingerprint:
@@ -718,7 +641,7 @@ class DatabaseCatalogService:
             table_allowlist is not None,
         )
         if source.dialect is DatabaseDialect.ORACLE:
-            return await run_blocking(_reflect_oracle_sync, source, table_allowlist)
+            return await run_blocking(reflect_oracle_sync, source, table_allowlist)
         return await _reflect_postgres(source, self._config.db_timeout_s, table_allowlist)
 
 
@@ -783,4 +706,5 @@ __all__ = [
     "map_db_error",
     "reflect_to_tables",
     "resolve_datasource_ref",
+    "run_select_one",
 ]

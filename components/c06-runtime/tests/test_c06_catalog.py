@@ -292,6 +292,19 @@ def test_max_tables_ceiling_truncates(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(result.tables) == 1
     assert result.truncated is True
     assert result.limitation_code == "truncated"
+    assert service._snapshots.get("t", "shop") is None  # type: ignore[attr-defined]
+
+
+def test_reflected_schema_is_preserved_in_table_identity() -> None:
+    """Same-named tables from different schemas remain distinguishable."""
+    tables = reflect_to_tables(
+        [
+            _orders_table().model_copy(update={"schema_name": "sales"}),
+            _orders_table().model_copy(update={"schema_name": "archive"}),
+        ],
+        "shop",
+    )
+    assert [table.table_ref.schema_name for table in tables] == ["sales", "archive"]
 
 
 def test_fresh_snapshot_reused_without_reflect_or_grants(

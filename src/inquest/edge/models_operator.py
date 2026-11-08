@@ -433,6 +433,50 @@ class SelectCandidatesBody(BaseModel):
     value: bool = Field(default=True, description="True selects, false deselects.")
 
 
+class SweepProgress(BaseModel):
+    """Sweep counters. Totals fill at completion; per-owner progress is a later phase."""
+
+    model_config = ConfigDict(frozen=True)
+
+    done: int = Field(default=0, description="Tables swept so far.")
+    total: int = Field(default=0, description="Tables expected; 0 while unknown.")
+
+
+class SweepState(BaseModel):
+    """Sweep handle on datasource reads. Absence of a run reads as idle."""
+
+    model_config = ConfigDict(frozen=True)
+
+    state: Literal["idle", "running", "done", "failed"] = Field(
+        default="idle", description="Latest sweep state, idle when never swept."
+    )
+    run_id: str = Field(default="", description="Poll handle; empty when idle.")
+    progress: SweepProgress = Field(default_factory=SweepProgress)
+    complete: bool = Field(
+        default=False, description="True only when the catalog was not truncated."
+    )
+    truncated: bool = Field(default=False, description="True when the catalog ceiling cut results.")
+    updated_at: str = Field(default="", description="ISO timestamp; empty when idle.")
+
+
+class SweepRunRead(BaseModel):
+    """Polled run state. Failed runs keep their reason; verified stays untouched."""
+
+    model_config = ConfigDict(frozen=True)
+
+    run_id: str = Field(description="Run handle from the verify act.")
+    tenant_id: str = Field(description="Owning tenant, always enforced.")
+    datasource_id: str = Field(description="Swept datasource.")
+    state: Literal["running", "done", "failed"] = Field(description="Run state.")
+    detail: str = Field(default="", description="Failure reason when state is failed.")
+    progress: SweepProgress = Field(default_factory=SweepProgress)
+    complete: bool = Field(
+        default=False, description="True only when the catalog was not truncated."
+    )
+    truncated: bool = Field(default=False, description="True when the catalog ceiling cut results.")
+    updated_at: str = Field(default="", description="ISO timestamp of the last update.")
+
+
 class TenantDatasourceRead(BaseModel):
     """One shared datasource definition. Names only, never secrets."""
 
@@ -445,6 +489,9 @@ class TenantDatasourceRead(BaseModel):
     schemas: list[str] = Field(default_factory=list, description="Approved schemas.")
     tables: list[str] = Field(default_factory=list, description="Approved tables.")
     verified: bool = Field(default=False, description="True after a passing probe.")
+    sweep_state: SweepState = Field(
+        default_factory=SweepState, description="Latest sweep handle; idle when never swept."
+    )
 
 
 class TenantDatasourceBody(BaseModel):

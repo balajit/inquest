@@ -98,6 +98,9 @@ class TableRef(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     datasource_id: str = Field(min_length=1, description="Owning datasource.")
+    schema_name: str | None = Field(
+        default=None, description="Database schema or owner when the source reports one."
+    )
     table_name: str = Field(min_length=1, description="Table name.")
 
 

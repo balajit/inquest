@@ -8,7 +8,7 @@ Change name: datasource-analyzer. Scope: extend the runtime catalog sweep (`c06-
 
 ## References
 
-- `src/inquest/runtime/db.py` — `capture()`, `_reflect_oracle_sync`, `fingerprint_tables`, `StoredCatalog`, `DatabaseCatalogResult`; the extension seam.
+- `src/inquest/runtime/db.py` — `capture()`, snapshot persistence, error taxonomy; Oracle specifics live in `src/inquest/runtime/oracle/` (`reflect.reflect_oracle_sync` is the extension seam). New code never imports the dialect child from consumers: `DatabaseCatalogPort`, `run_select_one`, and `DatabaseDialect` are the whole seam.
 - `src/inquest/code_intel/graph.py` — port/request/result skeleton, closed edge vocabulary, missing-targets-stay-missing doctrine; the pattern source.
 - `src/inquest/code_intel/traversal.py` — forward/reverse adjacency plus missing list; the index pattern.
 - `src/inquest/code_intel/tables.py` — `rank_key_tables` formula and reason vocabulary; the consumer contract.
@@ -47,7 +47,7 @@ The unit `_key_tables` consumes is the whole snapshot. Snapshot present: merged 
 
 ### D2 — Schema-qualified identity with bare compatibility
 
-`TableSchema` gains `schema: str = ""`. All name-keyed comparisons (allowlist, validate unbound check, `_match_table`, ranking, diagnostics) compare case-insensitively on `(schema, name)`. Stored scopes and UI inputs stay bare; the analyzer matches qualified underneath. Rejected: qualified-only scopes — rejected, invalidates every stored scope; and bare-only matching — rejected, collides on same-name tables across owners.
+`TableRef` carries optional `schema_name` while keeping `table_name` bare. Reflection preserves the owner/schema on every live table and includes it in the structure fingerprint; existing name-keyed consumers and bare UI scopes continue matching by table name until the analyzer’s qualified matching phase lands. Rejected: qualified-only scopes — rejected, invalidates every stored scope; and bare-only identity — rejected, collides on same-name tables across owners.
 
 ### D3 — Grant check precedence, attributed
 
@@ -91,7 +91,7 @@ Every consumer of velocity, freshness, and hot lists obeys the routing R3/R4 law
 
 ### D13 — Hybrid verify: fast probe, background sweep, visible handle
 
-`verify_tenant_datasource` keeps its throwaway-probe shape and returns `verified=true` plus a sweep handle (`sweep_state`, `run_id`, progress counters) in the same response. The sweep runs supervised in the background (run record, per-datasource single-flight — a second trigger returns the existing `run_id` — blocking reflection on the shared bridge/pool, never the event loop). `GET datasource` exposes `sweep_state` so the UI renders it on every visit; a new `GET .../sweeps/{run_id}` mirrors the org-capture status endpoint for polling. Completion writes the snapshot row in one transaction. Failure marks the run `failed` with reason and leaves `verified` untouched: the probe proved the connection, the sweep is enrichment, and a failed sweep must never un-verify. Rejected: eager inline sweep — rejected, full-estate reflection inside verify makes the endpoint feel broken on large estates; and silent background work with no handle — rejected, the admin must see "sweep in progress" without a second call.
+`verify_tenant_datasource` keeps its throwaway-probe shape and returns `verified=true` plus a sweep handle (`sweep_state`, `run_id`, progress counters) in the same response. The sweep runs supervised in the background (run record, per-datasource single-flight — a second trigger returns the existing `run_id` — blocking reflection on the shared bridge/pool, never the event loop). `GET datasource` exposes `sweep_state` so the UI renders it on every visit; a new `GET .../sweeps/{run_id}` mirrors the org-capture status endpoint for polling. Completion reports `complete=false` and `truncated=true` when the catalog ceiling cuts the result, and never persists that partial reflection as the authoritative full snapshot. Configuration changes supersede and cancel the old run, and terminal handles are pruned opportunistically. Failure marks the run `failed` with a closed public reason and leaves `verified` untouched: the probe proved the connection, the sweep is enrichment, and a failed sweep must never un-verify. Rejected: eager inline sweep — rejected, full-estate reflection inside verify makes the endpoint feel broken on large estates; and silent background work with no handle — rejected, the admin must see "sweep in progress" without a second call.
 
 ### D14 — Count poller with write-time rollup and a stats table
 

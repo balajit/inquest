@@ -14,11 +14,7 @@ from datetime import UTC, datetime
 
 from elasticsearch import AsyncElasticsearch
 from pydantic import SecretStr
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import NullPool
 
-from inquest.foundation.http.core.blocking import run_blocking
 from inquest.foundation.logging import get_logger
 from inquest.foundation.resiliency import FailureKind, ResiliencyError
 from inquest.foundation.secrets.core.refs import SecretRef
@@ -28,46 +24,16 @@ from inquest.profiles.persistence.bridge import run_await
 from inquest.profiles.probes import ProbeDefinition, ProbePort, ProbeResult, ProbeStatus
 from inquest.runtime.config import RuntimeConfig
 from inquest.runtime.db import (
-    DatabaseDialect,
     DatasourceError,
     DatasourceRef,
     DatasourceRefusedError,
     map_db_error,
     resolve_datasource_ref,
+    run_select_one,
 )
 from inquest.runtime.elastic import map_search_error
 
 logger = get_logger(__name__)
-
-
-async def _select_postgres(source: DatasourceRef, timeout_s: float) -> None:
-    """Run SELECT 1 over an async engine. Raises on any failure."""
-    engine = create_async_engine(
-        source.dsn.get_secret_value(),
-        poolclass=NullPool,
-        connect_args={"timeout": timeout_s},
-    )
-    try:
-        async with engine.connect() as conn:
-            value = await conn.scalar(text("SELECT 1"))
-            if value != 1:
-                raise ResiliencyError(FailureKind.UNAVAILABLE, "unexpected probe row")
-    finally:
-        await engine.dispose()
-
-
-def _select_oracle_sync(source: DatasourceRef) -> None:
-    """Run SELECT 1 FROM DUAL over a sync engine. Blocking; runs on the bridge."""
-    from inquest.runtime.db import create_oracle_engine
-
-    engine = create_oracle_engine(source.dsn.get_secret_value())
-    try:
-        with engine.connect() as conn:
-            value = conn.scalar(text("SELECT 1 FROM DUAL"))
-            if value != 1:
-                raise ResiliencyError(FailureKind.UNAVAILABLE, "unexpected probe row")
-    finally:
-        engine.dispose()
 
 
 def _db_status(exc: BaseException, datasource_id: str) -> tuple[ProbeStatus, str]:
@@ -98,10 +64,7 @@ async def run_database_probe(probe: str, source: DatasourceRef, timeout_s: float
     )
     started = time.monotonic()
     try:
-        if source.dialect is DatabaseDialect.ORACLE:
-            await asyncio.wait_for(run_blocking(_select_oracle_sync, source), timeout_s)
-        else:
-            await asyncio.wait_for(_select_postgres(source, timeout_s), timeout_s)
+        await asyncio.wait_for(run_select_one(source, timeout_s), timeout_s)
     except Exception as exc:
         status, detail = _db_status(exc, source.datasource_id)
         latency_ms = max(0, int((time.monotonic() - started) * 1000))

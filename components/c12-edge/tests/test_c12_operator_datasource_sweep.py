@@ -1,0 +1,286 @@
+"""C12 operator routes: datasource sweep handles, single-flight, and polling over fakes."""
+
+from __future__ import annotations
+
+import asyncio
+import time as _time
+from datetime import UTC, datetime
+
+from operator_harness import _bound_client
+
+from inquest.edge.deps import EdgeServices
+from inquest.operator.sweep import (
+    register_sweep_task,
+    run_datasource_sweep,
+    start_sweep_record,
+)
+from inquest.runtime.db import (
+    DatabaseCatalogRequest,
+    DatabaseCatalogResult,
+    DatabaseDialect,
+    DatasourceRef,
+)
+
+
+def _define(client: object, datasource_id: str) -> str:
+    """Store one shared definition; returns the tenant datasource base path."""
+    base = "/v1/operator/op-1/tenants/acme-billing/datasources"
+    created = client.post(  # type: ignore[union-attr]
+        base,
+        json={"datasource_id": datasource_id, "credential": "db-readonly", "schemas": ["billing"]},
+    )
+    assert created.status_code == 201, created.text
+    return base
+
+
+def _verify(client: object, base: str, datasource_id: str) -> dict[str, object]:
+    """Verify one definition; returns the read body including the sweep handle."""
+    verified = client.post(  # type: ignore[union-attr]
+        f"{base}/verify", json={"datasource_id": datasource_id}
+    )
+    assert verified.status_code == 200, verified.text
+    return verified.json()  # type: ignore[no-any-return]
+
+
+def _poll_sweep(client: object, run_id: str, tries: int = 200) -> dict[str, object]:
+    """Poll one run to a terminal state. Done and failed both stop the poll."""
+    for _ in range(tries):
+        status = client.get(  # type: ignore[union-attr]
+            f"/v1/operator/op-1/tenants/acme-billing/datasources/sweeps/{run_id}"
+        )
+        assert status.status_code == 200, status.text
+        body = status.json()
+        if body["state"] in ("done", "failed"):
+            return body
+        _time.sleep(0.05)
+    raise AssertionError("sweep never reached a terminal state")
+
+
+def test_verify_returns_sweep_handle_and_poll_reaches_done() -> None:
+    """Verify flips the flag and encloses a sweep handle; the poll reaches done."""
+    client, _ = _bound_client(
+        tenant_id="acme-billing", credential_name="db-readonly", datasource_id="billing-db"
+    )
+    base = _define(client, "billing-db")
+    body = _verify(client, base, "billing-db")
+    assert body["verified"] is True
+    handle = body["sweep_state"]
+    assert handle["state"] in ("running", "done")
+    assert handle["run_id"] != ""
+    final = _poll_sweep(client, handle["run_id"])
+    assert final["state"] == "done"
+    assert final["progress"] == {"done": 2, "total": 2}
+    assert final["complete"] is True
+    assert final["truncated"] is False
+    fetched = client.get(f"{base}/billing-db")
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["verified"] is True
+    assert fetched.json()["sweep_state"]["run_id"] == handle["run_id"]
+    listed = client.get(base)
+    assert listed.status_code == 200, listed.text
+    rows = {row["datasource_id"]: row for row in listed.json()}
+    assert rows["billing-db"]["sweep_state"]["run_id"] == handle["run_id"]
+
+
+class _SlowCatalog:
+    """Catalog double that holds the sweep running so single-flight is observable."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def capture(self, request: DatabaseCatalogRequest) -> DatabaseCatalogResult:
+        """Sleep through the second trigger, then answer empty."""
+        self.calls += 1
+        await asyncio.sleep(3)
+        return DatabaseCatalogResult(
+            tables=(), dialect=request.source.dialect, reflected_at=datetime.now(UTC)
+        )
+
+
+def test_second_trigger_returns_same_run() -> None:
+    """A verify while the sweep runs returns the existing run; one capture total."""
+    client, _ = _bound_client(
+        tenant_id="acme-billing", credential_name="db-readonly", datasource_id="billing-db"
+    )
+    services = client.app.state.services
+    slow = _SlowCatalog()
+    client.app.state.services = EdgeServices(
+        code_search=services.code_search,
+        log_search=services.log_search,
+        catalog=slow,
+        evidence=services.evidence,
+        checkout_root=services.checkout_root,
+    )
+    base = _define(client, "slow-db")
+    first = _verify(client, base, "slow-db")
+    second = _verify(client, base, "slow-db")
+    assert first["sweep_state"]["run_id"] != ""
+    assert second["sweep_state"]["run_id"] == first["sweep_state"]["run_id"]
+    final = _poll_sweep(client, first["sweep_state"]["run_id"])
+    assert final["state"] == "done"
+    third = _verify(client, base, "slow-db")
+    assert third["sweep_state"]["run_id"] != first["sweep_state"]["run_id"]
+    _poll_sweep(client, third["sweep_state"]["run_id"])
+    assert slow.calls == 2
+
+
+class _BrokenCatalog:
+    """Catalog double that always refuses, proving failure never un-verifies."""
+
+    async def capture(self, request: DatabaseCatalogRequest) -> DatabaseCatalogResult:
+        """Fail every sweep with a named reason."""
+        raise RuntimeError("reflection refused: gone")
+
+
+def test_failed_sweep_leaves_verified_true() -> None:
+    """A failed sweep marks the run failed with reason; verified stays true."""
+    client, _ = _bound_client(
+        tenant_id="acme-billing", credential_name="db-readonly", datasource_id="billing-db"
+    )
+    services = client.app.state.services
+    client.app.state.services = EdgeServices(
+        code_search=services.code_search,
+        log_search=services.log_search,
+        catalog=_BrokenCatalog(),
+        evidence=services.evidence,
+        checkout_root=services.checkout_root,
+    )
+    base = _define(client, "brittle-db")
+    body = _verify(client, base, "brittle-db")
+    assert body["verified"] is True
+    final = _poll_sweep(client, body["sweep_state"]["run_id"])
+    assert final["state"] == "failed"
+    assert final["detail"] == "catalog capture failed"
+    fetched = client.get(f"{base}/brittle-db")
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["verified"] is True
+    assert fetched.json()["sweep_state"]["state"] == "failed"
+
+
+def test_sweep_poll_is_tenant_scoped() -> None:
+    """Foreign-tenant and unknown run ids 404; idle reads before any verify."""
+    client, _ = _bound_client(
+        tenant_id="acme-billing", credential_name="db-readonly", datasource_id="billing-db"
+    )
+    base = _define(client, "scoped-db")
+    idle = client.get(f"{base}/scoped-db")
+    assert idle.status_code == 200, idle.text
+    assert idle.json()["sweep_state"]["state"] == "idle"
+    assert idle.json()["sweep_state"]["run_id"] == ""
+    body = _verify(client, base, "scoped-db")
+    run_id = body["sweep_state"]["run_id"]
+    created = client.post(
+        "/v1/operator/op-1/tenants", json={"entered": "other", "display_name": "Other"}
+    )
+    assert created.status_code == 201, created.text
+    foreign = client.get(f"/v1/operator/op-1/tenants/acme-other/datasources/sweeps/{run_id}")
+    assert foreign.status_code == 404
+    ghost = client.get("/v1/operator/op-1/tenants/acme-billing/datasources/sweeps/does-not-exist")
+    assert ghost.status_code == 404
+
+
+class _HangingCatalog:
+    """Catalog double that never answers, so the driver cancels the sweep."""
+
+    async def capture(self, request: DatabaseCatalogRequest) -> DatabaseCatalogResult:
+        """Sleep past every budget; cancellation is the only way out."""
+        await asyncio.sleep(30)
+        raise AssertionError("unreachable")
+
+
+def test_configuration_change_supersedes_running_sweep() -> None:
+    """A new configuration gets a new handle and cancels the stale worker."""
+
+    async def _drive() -> tuple[str, str, str]:
+        run, fresh = start_sweep_record("t", "shop", "old-config")
+        assert fresh is True
+        request = DatabaseCatalogRequest(
+            tenant_id="t",
+            source=DatasourceRef(
+                datasource_id="shop",
+                dialect=DatabaseDialect.POSTGRESQL,
+                dsn="postgresql+asyncpg://u:p@db.internal/db",
+            ),
+            force_refresh=True,
+        )
+        task = asyncio.create_task(
+            run_datasource_sweep(run=run, catalog=_HangingCatalog(), request=request)  # type: ignore[arg-type]
+        )
+        register_sweep_task(run.run_id, task)
+        await asyncio.sleep(0)
+        replacement, replacement_fresh = start_sweep_record("t", "shop", "new-config")
+        assert replacement_fresh is True
+        assert replacement.run_id != run.run_id
+        assert run.detail == "sweep superseded by datasource change"
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return run.state, run.detail, replacement.state
+
+    state, detail, replacement_state = asyncio.run(_drive())
+    assert state == "failed"
+    assert detail == "sweep superseded by datasource change"
+    assert replacement_state == "running"
+
+
+def test_cancelled_sweep_marks_run_failed() -> None:
+    """Cancellation marks the run failed instead of sticking it in running."""
+    from pydantic import SecretStr
+
+    async def _drive() -> tuple[str, str]:
+        run, fresh = start_sweep_record("t", "cancel-db")
+        assert fresh is True
+        request = DatabaseCatalogRequest(
+            tenant_id="t",
+            source=DatasourceRef(
+                datasource_id="cancel-db",
+                dialect=DatabaseDialect.POSTGRESQL,
+                dsn=SecretStr("postgresql+asyncpg://u:p@db.internal/db"),
+            ),
+            force_refresh=True,
+        )
+        worker = run_datasource_sweep(run=run, catalog=_HangingCatalog(), request=request)  # type: ignore[arg-type]
+        try:
+            await asyncio.wait_for(worker, 0.05)
+        except TimeoutError:
+            pass
+        return run.state, run.detail
+
+    state, detail = asyncio.run(_drive())
+    assert state == "failed"
+    assert detail == "sweep cancelled"
+
+
+def test_superseded_run_keeps_reason_on_late_completion() -> None:
+    """A stale worker finishing after supersede never overwrites the terminal reason."""
+
+    class _DoneCatalog:
+        async def capture(self, request: DatabaseCatalogRequest) -> DatabaseCatalogResult:
+            """Answer one table; the caller already superseded this run."""
+            return DatabaseCatalogResult(
+                tables=(),
+                dialect=request.source.dialect,
+                reflected_at=datetime.now(UTC),
+            )
+
+    async def _drive() -> tuple[str, str]:
+        run, _ = start_sweep_record("t", "stale-db", "old-config")
+        replacement, _ = start_sweep_record("t", "stale-db", "new-config")
+        assert replacement.run_id != run.run_id
+        assert run.detail == "sweep superseded by datasource change"
+        request = DatabaseCatalogRequest(
+            tenant_id="t",
+            source=DatasourceRef(
+                datasource_id="stale-db",
+                dialect=DatabaseDialect.POSTGRESQL,
+                dsn="postgresql+asyncpg://u:p@db.internal/db",
+            ),
+            force_refresh=True,
+        )
+        await run_datasource_sweep(run=run, catalog=_DoneCatalog(), request=request)  # type: ignore[arg-type]
+        return run.state, run.detail
+
+    state, detail = asyncio.run(_drive())
+    assert state == "failed"
+    assert detail == "sweep superseded by datasource change"

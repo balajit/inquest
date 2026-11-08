@@ -88,6 +88,9 @@ from inquest.edge.models_operator import (
     ServiceNameProposal,
     SetOperatorSecretBody,
     SubmitCredentialBody,
+    SweepProgress,
+    SweepRunRead,
+    SweepState,
     TenantDatasourceBody,
     TenantDatasourceConnectionRead,
     TenantDatasourceRead,
@@ -141,6 +144,15 @@ from inquest.operator.org_capture import (
     sweep_ephemeral_checkouts,
 )
 from inquest.operator.sso import check_sso_config
+from inquest.operator.sweep import (
+    cancel_sweep,
+    configuration_key,
+    get_sweep_run,
+    register_sweep_task,
+    run_datasource_sweep,
+    start_sweep_record,
+    sweep_summary_for,
+)
 from inquest.profiles.probes import ProbeStatus
 from inquest.registry.assembly import onboard_repository
 from inquest.registry.model import RepositoryDetails
@@ -1134,6 +1146,23 @@ async def process_candidates(
     return await _run_status(services, run)
 
 
+def _datasource_read(row: TenantDatasource) -> TenantDatasourceRead:
+    """One shared definition plus its latest sweep handle. Idle when never swept."""
+    run = sweep_summary_for(row.tenant_id, row.datasource_id)
+    if run is None:
+        sweep = SweepState(state="idle")
+    else:
+        sweep = SweepState(
+            state=run.state,
+            run_id=run.run_id,
+            progress=SweepProgress(done=run.tables_swept, total=run.tables_swept),
+            complete=run.complete,
+            truncated=run.truncated,
+            updated_at=run.updated_at.isoformat(),
+        )
+    return TenantDatasourceRead(**row.model_dump(), sweep_state=sweep)
+
+
 @router.get(
     "/{operator_id}/tenants/{tenant_id}/datasources",
     response_model=list[TenantDatasourceRead],
@@ -1149,10 +1178,7 @@ async def list_tenant_datasources(
     tenant = await services.tenants.get(tenant_id)
     if tenant is None or tenant.operator_id != operator_id:
         raise HTTPException(status_code=404, detail=f"unknown tenant: {tenant_id}")
-    return [
-        TenantDatasourceRead(**row.model_dump())
-        for row in await services.datasources.list_for_tenant(tenant_id)
-    ]
+    return [_datasource_read(row) for row in await services.datasources.list_for_tenant(tenant_id)]
 
 
 @router.post(
@@ -1196,7 +1222,7 @@ async def create_tenant_datasource(
         tenant_id,
         datasource_id,
     )
-    return TenantDatasourceRead(**stored.model_dump())
+    return _datasource_read(stored)
 
 
 @router.get(
@@ -1217,7 +1243,7 @@ async def get_tenant_datasource(
     stored = await services.datasources.get(tenant_id, datasource_id.strip())
     if stored is None:
         raise HTTPException(status_code=404, detail=f"unknown datasource: {datasource_id}")
-    return TenantDatasourceRead(**stored.model_dump())
+    return _datasource_read(stored)
 
 
 @router.get(
@@ -1311,12 +1337,13 @@ async def patch_tenant_datasource(
             }
         )
     )
+    cancel_sweep(tenant_id, stored.datasource_id)
     logger.info(
         "tenant datasource updated tenant_id=%s datasource_id=%s",
         tenant_id,
         datasource_id,
     )
-    return TenantDatasourceRead(**updated.model_dump())
+    return _datasource_read(updated)
 
 
 @router.delete("/{operator_id}/tenants/{tenant_id}/datasources/{datasource_id}")
@@ -1332,6 +1359,7 @@ async def delete_tenant_datasource(
     if tenant is None or tenant.operator_id != operator_id:
         raise HTTPException(status_code=404, detail=f"unknown tenant: {tenant_id}")
     deleted = await services.datasources.delete(tenant_id, datasource_id.strip())
+    cancel_sweep(tenant_id, datasource_id.strip())
     logger.info(
         "tenant datasource deleted tenant_id=%s datasource_id=%s",
         tenant_id,
@@ -1355,7 +1383,10 @@ async def verify_tenant_datasource(
     """Prove one shared datasource with a bounded live probe. Flips verified.
 
     A test connection opens a direct, throwaway connection: no pooled
-    checkout, no snapshot read or write. Only a PASS flips the flag.
+    checkout, no snapshot read or write. Only a PASS flips the flag. The
+    estate sweep follows in the background: unscoped reflection over every
+    visible owner, supervised with a visible handle. A failed sweep never
+    un-verifies the proven connection.
     """
     await _may_use_tenant(request, operator_id, tenant_id, admin=True)
     services = require_operator_services(request)
@@ -1370,9 +1401,10 @@ async def verify_tenant_datasource(
     plaintext = await services.credentials.fetch_plaintext(tenant_id, stored.credential)
     if plaintext is None:
         raise HTTPException(status_code=404, detail=f"unknown credential: {stored.credential}")
+    dsn = SecretStr(plaintext.decode("utf-8", errors="replace"))
     try:
         await require_db_probe(request)(
-            SecretStr(plaintext.decode("utf-8", errors="replace")),
+            dsn,
             stored.dialect,
             probe="datasource-verify",
         )
@@ -1380,12 +1412,72 @@ async def verify_tenant_datasource(
         _raise_probe_failure(exc)
     verified = await services.datasources.set_verified(tenant_id, stored.datasource_id, True)
     assert verified is not None
+    catalog = require_services(request).catalog
+    sweep_request = DatabaseCatalogRequest(
+        tenant_id=tenant_id,
+        source=DatasourceRef(
+            datasource_id=stored.datasource_id,
+            dialect=DatabaseDialect(stored.dialect),
+            dsn=dsn,
+        ),
+        force_refresh=True,
+    )
+    sweep_key = configuration_key(sweep_request)
+    run, fresh = start_sweep_record(tenant_id, stored.datasource_id, sweep_key)
+
+    async def _supervised() -> None:
+        try:
+            await run_datasource_sweep(run=run, catalog=catalog, request=sweep_request)
+        except Exception:
+            logger.exception(
+                "datasource sweep task failed tenant_id=%s datasource_id=%s run_id=%s",
+                tenant_id,
+                stored.datasource_id,
+                run.run_id,
+            )
+
+    if fresh:
+        task = asyncio.create_task(_supervised())
+        register_sweep_task(run.run_id, task)
+        task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
     logger.info(
-        "tenant datasource verified tenant_id=%s datasource_id=%s",
+        "tenant datasource verified tenant_id=%s datasource_id=%s run_id=%s",
         tenant_id,
         stored.datasource_id,
+        run.run_id,
     )
-    return TenantDatasourceRead(**verified.model_dump())
+    return _datasource_read(verified)
+
+
+@router.get(
+    "/{operator_id}/tenants/{tenant_id}/datasources/sweeps/{run_id}",
+    response_model=SweepRunRead,
+)
+@traced("edge.operator.datasource.sweep.status")
+@timed("edge.operator.datasource.sweep.status")
+async def datasource_sweep_status(
+    request: Request, operator_id: str, tenant_id: str, run_id: str
+) -> SweepRunRead:
+    """Polled sweep state. Members read; foreign or unknown runs 404."""
+    await _may_use_tenant(request, operator_id, tenant_id, admin=False)
+    run = get_sweep_run(run_id.strip())
+    if run is None or run.tenant_id != tenant_id:
+        raise HTTPException(status_code=404, detail=f"unknown run: {run_id}")
+    services = require_operator_services(request)
+    tenant = await services.tenants.get(tenant_id)
+    if tenant is None or tenant.operator_id != operator_id:
+        raise HTTPException(status_code=404, detail=f"unknown tenant: {tenant_id}")
+    return SweepRunRead(
+        run_id=run.run_id,
+        tenant_id=run.tenant_id,
+        datasource_id=run.datasource_id,
+        state=run.state,
+        detail=run.detail,
+        progress=SweepProgress(done=run.tables_swept, total=run.tables_swept),
+        complete=run.complete,
+        truncated=run.truncated,
+        updated_at=run.updated_at.isoformat(),
+    )
 
 
 def _canonical_root(entry: str) -> str:

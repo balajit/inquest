@@ -64,6 +64,7 @@ _LOGGERS = [
     "inquest.operator.org_capture",
     "inquest.operator.bao_credentials",
     "inquest.operator.credentials",
+    "inquest.operator.sweep",
     "inquest.runtime.clone_lock",
     "inquest.foundation.resiliency.core.breaker",
     "inquest.foundation.resiliency.core.retry",
@@ -360,7 +361,7 @@ def test_catalog_capture_logs_request_and_landmark(
         source=DatasourceRef(
             datasource_id="shop",
             dialect=DatabaseDialect.POSTGRESQL,
-            dsn=SecretStr("postgresql+asyncpg://u:p@localhost/db"),
+            dsn=SecretStr("postgresql+asyncpg://u:p@db.internal/db"),
         ),
         force_refresh=True,
     )
@@ -372,7 +373,7 @@ def test_catalog_capture_logs_request_and_landmark(
         "catalog capture requested" in line and "datasource_id=shop" in line for line in debugs
     )
     assert any("catalog captured" in line and "tenant_id=t" in line for line in infos)
-    assert not any("localhost" in line for line in debugs + infos)
+    assert not any("db.internal" in line for line in debugs + infos)
 
 
 def test_evidence_retrieve_logs_request_and_landmark(
@@ -476,7 +477,7 @@ def test_probe_run_logs_request_and_landmark(
     async def _ok(source: DatasourceRef, timeout_s: float) -> None:
         _ = (source, timeout_s)
 
-    monkeypatch.setattr("inquest.runtime.probes._select_postgres", _ok)
+    monkeypatch.setattr("inquest.runtime.probes.run_select_one", _ok)
     profiles = PresetProfiles(
         TenantProfile(
             tenant_id="t",
@@ -1399,3 +1400,86 @@ def test_database_intake_logs_request_and_landmark(
     assert sum("database credential accepted" in line for line in infos) == 1
     assert any("name=billing" in line for line in infos)
     assert all("s3cret" not in line for line in debugs + infos)
+
+
+def test_datasource_sweep_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Sweep worker logs one DEBUG plus one terminal INFO with identifiers."""
+    import asyncio
+
+    from pydantic import SecretStr
+
+    from inquest.operator.sweep import run_datasource_sweep, start_sweep_record
+    from inquest.runtime.db import (
+        DatabaseCatalogRequest,
+        DatabaseDialect,
+        DatasourceRef,
+    )
+    from tests.doubles import ScriptedCatalog
+
+    run, fresh = start_sweep_record("t", "shop")
+    assert fresh is True
+    request = DatabaseCatalogRequest(
+        tenant_id="t",
+        source=DatasourceRef(
+            datasource_id="shop",
+            dialect=DatabaseDialect.POSTGRESQL,
+            dsn=SecretStr("postgresql+asyncpg://u:p@db.internal/db"),
+        ),
+        force_refresh=True,
+    )
+    asyncio.run(run_datasource_sweep(run=run, catalog=ScriptedCatalog(), request=request))
+    assert run.state == "done"
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any(
+        "datasource sweep started" in line
+        and "tenant_id=t" in line
+        and "datasource_id=shop" in line
+        for line in debugs
+    )
+    assert sum("datasource sweep completed" in line for line in infos) == 1
+    assert any("run_id=" + run.run_id in line for line in infos)
+    assert not any("localhost" in line for line in debugs + infos)
+
+
+def test_datasource_sweep_failure_logs_terminal_error(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Sweep failure logs a terminal ERROR with traceback and keeps the reason."""
+    import asyncio
+
+    from pydantic import SecretStr
+
+    from inquest.operator.sweep import run_datasource_sweep, start_sweep_record
+    from inquest.runtime.db import (
+        DatabaseCatalogRequest,
+        DatabaseDialect,
+        DatasourceRef,
+    )
+
+    class _Broken:
+        async def capture(self, request: DatabaseCatalogRequest) -> object:
+            raise RuntimeError("reflection refused: gone")
+
+    run, _ = start_sweep_record("t", "brittle")
+    request = DatabaseCatalogRequest(
+        tenant_id="t",
+        source=DatasourceRef(
+            datasource_id="brittle",
+            dialect=DatabaseDialect.POSTGRESQL,
+            dsn=SecretStr("postgresql+asyncpg://u:p@db.internal/db"),
+        ),
+        force_refresh=True,
+    )
+    asyncio.run(run_datasource_sweep(run=run, catalog=_Broken(), request=request))  # type: ignore[arg-type]
+    assert run.state == "failed"
+    assert run.detail == "catalog capture failed"
+    errors = _messages(_logs, _stdlib_logging.ERROR)
+    assert any(
+        "datasource sweep failed" in line
+        and "tenant_id=t" in line
+        and "datasource_id=brittle" in line
+        for line in errors
+    )

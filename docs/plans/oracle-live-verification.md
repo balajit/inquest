@@ -22,11 +22,7 @@ do not implement on hope.
 
 ## Step 2 — implement synonym resolve plus row counts (repo change)
 
-Only on a Step-1 proof. In `src/inquest/runtime/db.py`: always-on Oracle
-synonym resolution in the reflector plus `ReflectedTable.row_count` from the
-bounded exact count, threaded through the capture path. Unit tests with
-fakes; no live backend in unit tests. Gates: `uv run ruff check .`,
-`uv run ruff format --check .`, `uv run mypy src/`, `uv run pytest -q`.
+Only on a Step-1 proof. In `src/inquest/runtime/oracle/` (reflection in `reflect.py`, behind the `DatabaseCatalogPort` seam in `db.py` — consumers never import the dialect child): always-on Oracle synonym resolution in the reflector plus `ReflectedTable.row_count` from the bounded exact count, threaded through the capture path. Unit tests with fakes; no live backend in unit tests. Gates: `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy src/`, `uv run pytest -q`.
 
 ## Step 3 — verify and scoped capture (live, UI-driven)
 
