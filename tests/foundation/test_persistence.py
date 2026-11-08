@@ -67,7 +67,11 @@ def test_bases_split_chains() -> None:
         "application_profile",
         "tenant_credential",
         "tenant_key",
+        "operator_secret",
+        "operator_key",
         "profile_change",
+        "profile_repo_candidate",
+        "tenant_datasource",
     }
     assert set(InvestigationsBase.metadata.tables) == {
         "outbox",

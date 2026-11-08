@@ -282,18 +282,20 @@ def test_static_inventory_round_trips_add_remove() -> None:
             json.dumps({"name": "t", "revision": "bench-1", "repos": []}),
             encoding="utf-8",
         )
-        store = StaticRepoInventory(path)
+        store = StaticRepoInventory(path, "t")
 
         async def scenario() -> None:
             assert await store.list_repos("t") == ()
             entry = _inventory()[0]
-            await store.add_or_update(entry)
-            await store.add_or_update(entry)
+            await store.add_or_update("t", entry)
+            await store.add_or_update("t", entry)
             assert await store.list_repos("t") == (entry,)
-            await store.remove("shop/checkout")
+            with pytest.raises(RepoInventoryError):
+                await store.list_repos("other")
+            await store.remove("t", "shop/checkout")
             assert await store.list_repos("t") == ()
             with pytest.raises(RepoInventoryError):
-                await store.remove("shop/checkout")
+                await store.remove("t", "shop/checkout")
 
         asyncio.run(scenario())
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -322,7 +324,7 @@ def test_prompt_renders_system_and_user() -> None:
     assert "repo_roots" in system.content
     assert "datasource_id" not in system.content
     assert "datasource_ids=" not in user.content
-    assert "xcp-buy" not in system.content
+    assert "acme-shop" not in system.content
     tools = routing_tools()
     assert [tool.name for tool in tools] == ["submit_repo_ranking"]
     assert user.role.value == "user"

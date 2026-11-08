@@ -18,7 +18,6 @@ from inquest.evidence.fanout import (
     GatewayProviders,
     build_fanned_out_gateway,
 )
-from inquest.evidence.inventory import StaticRepoInventory
 from inquest.evidence.model import EvidenceRequest
 from inquest.foundation.llm.interface import LlmCompletionPort
 from inquest.foundation.logging import get_logger
@@ -115,7 +114,6 @@ class BenchmarkHarness:
         router_llm: LlmCompletionPort | None = None,
     ) -> None:
         self._estate_root = Path(estate_root)
-        self._inventory = StaticRepoInventory(":memory:")
         self._inventory_entries = tuple(inventory)
         self._router_llm = router_llm
         self._pool = EnginePool(
@@ -285,19 +283,19 @@ class BenchmarkHarness:
 class _ScriptedInventory:
     """In-memory inventory for the harness. Corpus file stays the source of truth."""
 
-    def __init__(self, entries: list[RepoEntry]) -> None:
+    def __init__(self, entries: list[RepoEntry], tenant_id: str = _TENANT) -> None:
         from tests.doubles import ScriptedRepoInventory
 
-        self._inner = ScriptedRepoInventory(*entries)
+        self._inner = ScriptedRepoInventory(*entries, tenant_id=tenant_id)
 
     async def list_repos(self, tenant_id: str):  # type: ignore[no-untyped-def]
         return await self._inner.list_repos(tenant_id)
 
-    async def add_or_update(self, entry: RepoEntry) -> None:
-        return await self._inner.add_or_update(entry)
+    async def add_or_update(self, tenant_id: str, entry: RepoEntry) -> None:
+        return await self._inner.add_or_update(tenant_id, entry)
 
-    async def remove(self, repo_root: str) -> None:
-        return await self._inner.remove(repo_root)
+    async def remove(self, tenant_id: str, repo_root: str) -> None:
+        return await self._inner.remove(tenant_id, repo_root)
 
 
 def run_benchmark(

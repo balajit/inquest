@@ -101,6 +101,7 @@ _SQL_UPDATE = re.compile(
     r"^\s*\(?\s*update\s+([A-Za-z_][\w$]*(?:\s*\.\s*[A-Za-z_][\w$]*)*)", re.IGNORECASE
 )
 _SQL_JOIN = re.compile(r"\bjoin\b", re.IGNORECASE)
+_SQL_SET = re.compile(r"\bset\b", re.IGNORECASE)
 
 _PRIMITIVES = frozenset(
     {"void", "boolean", "byte", "short", "int", "long", "char", "float", "double"}
@@ -1262,7 +1263,7 @@ def _emit_sql(
             tables.append(match.group(1))
     elif operation is DbOperation.UPDATE:
         match = _SQL_UPDATE.match(value)
-        if match is not None:
+        if match is not None and _SQL_SET.search(value, match.end()):
             tables.append(match.group(1))
     else:
         tables.extend(match.group(1) for match in _SQL_FROM.finditer(value))

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start dev backends (postgres + elasticsearch). Crystal MCP is opt-in.
+# Start dev backends (postgres + elasticsearch + openbao). Crystal MCP is opt-in.
 # Usage: bin/dev-up [--env-file PATH] [--with-mcp]
 set -euo pipefail
 
@@ -34,12 +34,16 @@ fi
 
 if [[ "$WITH_MCP" == "1" ]]; then
   # shellcheck disable=SC3043
-  docker compose -f "$COMPOSE" --profile mcp up -d pg es crystal
-  SERVICES="pg es crystal"
+  docker compose -f "$COMPOSE" --profile mcp up -d pg es bao crystal
+  SERVICES="pg es bao crystal"
 else
-  docker compose -f "$COMPOSE" up -d pg es
-  SERVICES="pg es"
+  docker compose -f "$COMPOSE" up -d pg es bao
+  SERVICES="pg es bao"
 fi
+
+# Bao boots sealed on a persistent volume: init once, unseal every boot,
+# mount kv-v2. Idempotent; prints first-boot keys for the env file.
+"$ROOT/bin/dev-bao-ensure" --compose-file "$COMPOSE"
 
 deadline=$((SECONDS + 180))
 # shellcheck disable=SC2086
@@ -59,5 +63,6 @@ done
 
 echo "pg: 127.0.0.1:5552 (dbs: metadata, investigations)"
 echo "es: 127.0.0.1:5660"
+echo "bao: 127.0.0.1:5772 (persistent raft volume, unsealed by dev-bao-ensure)"
 if [[ "$WITH_MCP" == "1" ]]; then echo "crystal sse: 127.0.0.1:5771"; fi
 echo "next: bin/dev-serve --env-file <same-env-file>"

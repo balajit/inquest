@@ -10,17 +10,20 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from inquest.foundation.logging import get_logger
-from inquest.operator.applications import ApplicationProfile
+from inquest.operator.applications import ApplicationProfile, RepoCandidate
+from inquest.operator.auth import LocalCredential
+from inquest.operator.datasources import TenantDatasource
 from inquest.operator.model import (
     Membership,
     MembershipRole,
     Operator,
     OperatorUser,
     ProfileChange,
+    SsoKind,
     Tenant,
 )
 from inquest.operator.onboarding import OperatorRecord, RecordTransitionError, transition_record
@@ -28,10 +31,14 @@ from inquest.operator.persistence.models import (
     ApplicationProfileRow,
     InquestUserRow,
     MembershipRow,
+    OperatorKeyRow,
     OperatorRecordRow,
     OperatorRow,
+    OperatorSecretRow,
     ProfileChangeRow,
+    ProfileRepoCandidateRow,
     TenantCredentialRow,
+    TenantDatasourceRow,
     TenantKeyRow,
     TenantRow,
 )
@@ -70,12 +77,58 @@ class OperatorRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    def _to_domain(self, row: OperatorRow) -> Operator:
+        """Rebuild the domain row. SSO fields ride along; secrets never do."""
+        return Operator(
+            id=row.id,
+            display_name=row.display_name,
+            contact=row.contact,
+            tenant_prefix=row.tenant_prefix,
+            sso_kind=SsoKind(row.sso_kind) if row.sso_kind else None,
+            sso_issuer=row.sso_issuer,
+            sso_client_id=row.sso_client_id,
+            sso_tenant_hint=row.sso_tenant_hint,
+            external_subject=row.external_subject or "",
+            external_issuer=row.external_issuer or "",
+        )
+
     async def get(self, operator_id: str) -> Operator | None:
         """Return the operator row, or None when absent."""
         row = await self._session.get(OperatorRow, operator_id)
         if row is None:
             return None
-        return Operator(id=row.id, display_name=row.display_name, contact=row.contact)
+        return self._to_domain(row)
+
+    async def list(self) -> list[Operator]:
+        """Every operator by id. Estates are small; the landing page needs the set."""
+        result = await self._session.execute(select(OperatorRow).order_by(OperatorRow.id))
+        return [self._to_domain(row) for row in result.scalars().all()]
+
+    async def find_by_external(self, subject: str, issuer: str) -> Operator | None:
+        """Operator bound to one IdP subject, or None. Powers SSO root signin."""
+        if not subject or not issuer:
+            return None
+        result = await self._session.execute(
+            select(OperatorRow).where(
+                OperatorRow.external_subject == subject,
+                OperatorRow.external_issuer == issuer,
+            )
+        )
+        row = result.scalars().first()
+        return self._to_domain(row) if row is not None else None
+
+    async def count(self) -> int:
+        """Operator row count. Zero means the estate is not bootstrapped."""
+        result = await self._session.execute(select(func.count()).select_from(OperatorRow))
+        return int(result.scalar() or 0)
+
+    async def sole(self) -> Operator | None:
+        """The operator when exactly one exists. None otherwise."""
+        result = await self._session.execute(select(OperatorRow).limit(2))
+        rows = result.scalars().all()
+        if len(rows) != 1:
+            return None
+        return self._to_domain(rows[0])
 
     async def put(self, operator: Operator) -> Operator:
         """Upsert the operator row by id. Same content replays recorded."""
@@ -86,14 +139,92 @@ class OperatorRepository:
                     id=operator.id,
                     display_name=operator.display_name,
                     contact=operator.contact,
+                    tenant_prefix=operator.tenant_prefix,
+                    sso_kind=operator.sso_kind.value if operator.sso_kind else None,
+                    sso_issuer=operator.sso_issuer,
+                    sso_client_id=operator.sso_client_id,
+                    sso_tenant_hint=operator.sso_tenant_hint,
+                    external_subject=operator.external_subject or None,
+                    external_issuer=operator.external_issuer or None,
                 )
             )
         else:
             row.display_name = operator.display_name
             row.contact = operator.contact
+            row.sso_kind = operator.sso_kind.value if operator.sso_kind else None
+            row.sso_issuer = operator.sso_issuer
+            row.sso_client_id = operator.sso_client_id
+            row.sso_tenant_hint = operator.sso_tenant_hint
+            row.external_subject = operator.external_subject or None
+            row.external_issuer = operator.external_issuer or None
         await self._session.flush()
         logger.debug("operator stored id=%s", operator.id)
         return operator
+
+    def _credential_of(self, row: OperatorRow | InquestUserRow) -> LocalCredential:
+        """Read credential state off any identity row. Hash stays in this layer."""
+        return LocalCredential(
+            salt_hex=row.password_salt,
+            hash_hex=row.password_hash,
+            failed_attempts=row.failed_attempts,
+            locked_until=_as_utc(row.locked_until),
+            local_disabled=row.local_disabled,
+        )
+
+    async def get_local_credential(self, operator_id: str) -> LocalCredential | None:
+        """Root credential state. None when the operator is unknown."""
+        row = await self._session.get(OperatorRow, operator_id)
+        if row is None:
+            return None
+        return self._credential_of(row)
+
+    async def set_local_credential(self, operator_id: str, salt_hex: str, hash_hex: str) -> bool:
+        """Set the root password; resets attempts and lock. False when unknown."""
+        row = await self._session.get(OperatorRow, operator_id)
+        if row is None:
+            return False
+        row.password_salt = salt_hex
+        row.password_hash = hash_hex
+        row.failed_attempts = 0
+        row.locked_until = None
+        await self._session.flush()
+        logger.debug("operator credential set id=%s", operator_id)
+        return True
+
+    async def clear_local_credential(self, operator_id: str) -> bool:
+        """Remove the root password. False when unknown or already absent."""
+        row = await self._session.get(OperatorRow, operator_id)
+        if row is None or not row.password_hash:
+            return False
+        row.password_salt = ""
+        row.password_hash = ""
+        row.failed_attempts = 0
+        row.locked_until = None
+        await self._session.flush()
+        logger.debug("operator credential cleared id=%s", operator_id)
+        return True
+
+    async def update_attempts(
+        self, operator_id: str, attempts: int, locked_until: datetime | None
+    ) -> bool:
+        """Record one attempt outcome. False when unknown."""
+        row = await self._session.get(OperatorRow, operator_id)
+        if row is None:
+            return False
+        row.failed_attempts = attempts
+        row.locked_until = locked_until
+        await self._session.flush()
+        return True
+
+    async def set_local_disabled(self, operator_id: str, disabled: bool) -> bool:
+        """Cut the root over to SSO-only or back. False when unknown."""
+        row = await self._session.get(OperatorRow, operator_id)
+        if row is None:
+            return False
+        row.local_disabled = disabled
+        await self._session.flush()
+        logger.debug("operator local_disabled=%s id=%s", disabled, operator_id)
+        return True
 
 
 class TenantRepository:
@@ -113,21 +244,51 @@ class TenantRepository:
         row = await self._row(tenant_id)
         if row is None:
             return None
-        return Tenant(tenant_id=row.tenant_id, display_name=row.display_name, status=row.status)
+        return Tenant(
+            tenant_id=row.tenant_id,
+            operator_id=row.operator_id,
+            display_name=row.display_name,
+            contact=row.contact,
+            status=row.status,
+        )
+
+    async def list_for_operator(self, operator_id: str) -> list[Tenant]:
+        """All tenants of one operator, in tenant_id order."""
+        result = await self._session.execute(
+            select(TenantRow)
+            .where(TenantRow.operator_id == operator_id)
+            .order_by(TenantRow.tenant_id)
+        )
+        return [
+            Tenant(
+                tenant_id=row.tenant_id,
+                operator_id=row.operator_id,
+                display_name=row.display_name,
+                contact=row.contact,
+                status=row.status,
+            )
+            for row in result.scalars().all()
+        ]
 
     async def put(self, tenant: Tenant) -> Tenant:
         """Create the tenant row. Existing ids replay; renames never happen."""
+        if not tenant.operator_id:
+            raise ValueError("tenant operator_id is required")
         row = await self._row(tenant.tenant_id)
         if row is None:
             self._session.add(
                 TenantRow(
                     tenant_id=tenant.tenant_id,
+                    operator_id=tenant.operator_id,
                     display_name=tenant.display_name,
+                    contact=tenant.contact,
                     status=tenant.status,
                 )
             )
             await self._session.flush()
             logger.debug("tenant created tenant_id=%s", tenant.tenant_id)
+        elif row.operator_id != tenant.operator_id:
+            raise ValueError(f"tenant owned by another operator: {tenant.tenant_id}")
         return tenant
 
     async def set_status(self, tenant_id: str, status: str) -> Tenant | None:
@@ -145,7 +306,32 @@ class TenantRepository:
         assert result is not None
         return Tenant(
             tenant_id=result.tenant_id,
+            operator_id=result.operator_id,
             display_name=result.display_name,
+            contact=result.contact,
+            status=result.status,
+        )
+
+    async def set_profile(
+        self, tenant_id: str, display_name: str | None, contact: str | None
+    ) -> Tenant | None:
+        """Update display name and contact. None when unknown; id never changes."""
+        row = await self._row(tenant_id)
+        if row is None:
+            return None
+        if display_name is not None:
+            row.display_name = display_name
+        if contact is not None:
+            row.contact = contact
+        await self._session.flush()
+        logger.debug("tenant profile updated tenant_id=%s", tenant_id)
+        result = await self._row(tenant_id)
+        assert result is not None
+        return Tenant(
+            tenant_id=result.tenant_id,
+            operator_id=result.operator_id,
+            display_name=result.display_name,
+            contact=result.contact,
             status=result.status,
         )
 
@@ -169,19 +355,162 @@ class UserRepository:
             return None
         return OperatorUser(
             user_id=row.user_id,
+            operator_id=row.operator_id,
             display_name=row.display_name,
             contact=row.contact,
             external_subject=row.external_subject,
             external_issuer=row.external_issuer,
         )
 
+    async def get_by_external(self, subject: str, issuer: str) -> OperatorUser | None:
+        """Resolve one user by IdP attestation. None when never linked."""
+        if not subject or not issuer:
+            return None
+        result = await self._session.execute(
+            select(InquestUserRow).where(
+                InquestUserRow.external_subject == subject,
+                InquestUserRow.external_issuer == issuer,
+            )
+        )
+        row = result.scalars().first()
+        if row is None:
+            return None
+        return OperatorUser(
+            user_id=row.user_id,
+            operator_id=row.operator_id,
+            display_name=row.display_name,
+            contact=row.contact,
+            external_subject=row.external_subject,
+            external_issuer=row.external_issuer,
+        )
+
+    async def set_external(self, user_id: str, subject: str, issuer: str) -> OperatorUser | None:
+        """Bind an IdP attestation. None when the user is unknown."""
+        row = await self._row(user_id)
+        if row is None:
+            return None
+        row.external_subject = subject
+        row.external_issuer = issuer
+        await self._session.flush()
+        logger.debug("user sso linked user_id=%s", user_id)
+        return await self.get(user_id)
+
+    async def clear_external(self, user_id: str) -> bool:
+        """Unlink one user's IdP attestation. False when unknown or already unlinked."""
+        row = await self._row(user_id)
+        if row is None or (not row.external_subject and not row.external_issuer):
+            return False
+        row.external_subject = ""
+        row.external_issuer = ""
+        await self._session.flush()
+        logger.debug("user sso unlinked user_id=%s", user_id)
+        return True
+
+    async def set_profile(
+        self, user_id: str, display_name: str | None, contact: str | None
+    ) -> OperatorUser | None:
+        """Update display name and contact. None when unknown; id never changes."""
+        row = await self._row(user_id)
+        if row is None:
+            return None
+        if display_name is not None:
+            row.display_name = display_name
+        if contact is not None:
+            row.contact = contact
+        await self._session.flush()
+        logger.debug("user profile updated user_id=%s", user_id)
+        return await self.get(user_id)
+
+    async def list_for_operator(self, operator_id: str) -> list[OperatorUser]:
+        """All users of one operator, in user_id order."""
+        result = await self._session.execute(
+            select(InquestUserRow)
+            .where(InquestUserRow.operator_id == operator_id)
+            .order_by(InquestUserRow.user_id)
+        )
+        return [
+            OperatorUser(
+                user_id=row.user_id,
+                operator_id=row.operator_id,
+                display_name=row.display_name,
+                contact=row.contact,
+                external_subject=row.external_subject,
+                external_issuer=row.external_issuer,
+            )
+            for row in result.scalars().all()
+        ]
+
+    async def get_local_credential(self, user_id: str) -> LocalCredential | None:
+        """Local-door state. None when the user is unknown."""
+        row = await self._row(user_id)
+        if row is None:
+            return None
+        return LocalCredential(
+            salt_hex=row.password_salt,
+            hash_hex=row.password_hash,
+            failed_attempts=row.failed_attempts,
+            locked_until=_as_utc(row.locked_until),
+            local_disabled=row.local_disabled,
+        )
+
+    async def set_local_credential(self, user_id: str, salt_hex: str, hash_hex: str) -> bool:
+        """Set a user's password; resets attempts and lock. False when unknown."""
+        row = await self._row(user_id)
+        if row is None:
+            return False
+        row.password_salt = salt_hex
+        row.password_hash = hash_hex
+        row.failed_attempts = 0
+        row.locked_until = None
+        await self._session.flush()
+        logger.debug("user credential set user_id=%s", user_id)
+        return True
+
+    async def clear_local_credential(self, user_id: str) -> bool:
+        """Remove a user's password. False when unknown or already absent."""
+        row = await self._row(user_id)
+        if row is None or not row.password_hash:
+            return False
+        row.password_salt = ""
+        row.password_hash = ""
+        row.failed_attempts = 0
+        row.locked_until = None
+        await self._session.flush()
+        logger.debug("user credential cleared user_id=%s", user_id)
+        return True
+
+    async def update_attempts(
+        self, user_id: str, attempts: int, locked_until: datetime | None
+    ) -> bool:
+        """Record one attempt outcome. False when unknown."""
+        row = await self._row(user_id)
+        if row is None:
+            return False
+        row.failed_attempts = attempts
+        row.locked_until = locked_until
+        await self._session.flush()
+        return True
+
+    async def set_local_disabled(self, user_id: str, disabled: bool) -> bool:
+        """Cut a user over to SSO-only or back. False when unknown."""
+        row = await self._row(user_id)
+        if row is None:
+            return False
+        row.local_disabled = disabled
+        await self._session.flush()
+        logger.debug("user local_disabled=%s user_id=%s", disabled, user_id)
+        return True
+
     async def ensure(self, user: OperatorUser) -> OperatorUser:
-        """Upsert by natural key. Identity rows never conflict."""
+        """Upsert by natural key. Identity rows never cross operators."""
+        if not user.operator_id:
+            raise ValueError("user operator_id is required")
         row = await self._row(user.user_id)
         if row is None:
             self._session.add(
                 InquestUserRow(
                     user_id=user.user_id,
+                    operator_id=user.operator_id,
                     display_name=user.display_name,
                     contact=user.contact,
                     external_subject=user.external_subject,
@@ -189,6 +518,8 @@ class UserRepository:
                 )
             )
         else:
+            if row.operator_id != user.operator_id:
+                raise ValueError(f"user owned by another operator: {user.user_id}")
             row.display_name = user.display_name
             row.contact = user.contact
             row.external_subject = user.external_subject
@@ -449,6 +780,69 @@ class CredentialRepository:
         return list(result.scalars().all())
 
 
+class OperatorKeyRepository:
+    """One envelope key per operator. Minted once, never changed in place."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get_or_create(self, operator_id: str) -> bytes:
+        """Return the operator key, minting on first use. Minting is logged, never the key."""
+        result = await self._session.execute(
+            select(OperatorKeyRow).where(OperatorKeyRow.operator_id == operator_id)
+        )
+        row = result.scalars().first()
+        if row is None:
+            from inquest.foundation.secrets.core.crypto import new_key
+
+            row = OperatorKeyRow(operator_id=operator_id, key_material=new_key())
+            self._session.add(row)
+            await self._session.flush()
+            logger.debug("operator key minted operator_id=%s", operator_id)
+        return bytes(row.key_material)
+
+
+class OperatorSecretRepository:
+    """Encrypted secrets keyed by (operator_id, name). Plaintext never lands here."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def put(self, operator_id: str, name: str, ciphertext: bytes) -> None:
+        """Upsert one secret body. Same name rotates in place."""
+        result = await self._session.execute(
+            select(OperatorSecretRow).where(
+                OperatorSecretRow.operator_id == operator_id,
+                OperatorSecretRow.name == name,
+            )
+        )
+        row = result.scalars().first()
+        moment = datetime.now(UTC)
+        if row is None:
+            self._session.add(
+                OperatorSecretRow(
+                    operator_id=operator_id,
+                    name=name,
+                    ciphertext=ciphertext,
+                    rotated_at=moment,
+                )
+            )
+        else:
+            row.ciphertext = ciphertext
+            row.rotated_at = moment
+        await self._session.flush()
+
+    async def get(self, operator_id: str, name: str) -> OperatorSecretRow | None:
+        """One secret row, or None when absent. Caller decrypts."""
+        result = await self._session.execute(
+            select(OperatorSecretRow).where(
+                OperatorSecretRow.operator_id == operator_id,
+                OperatorSecretRow.name == name,
+            )
+        )
+        return result.scalars().first()
+
+
 class ApplicationRepository:
     """Application profiles keyed by (tenant_id, name). Immutable names."""
 
@@ -477,6 +871,8 @@ class ApplicationRepository:
             systems=tuple(row.systems),
             owner_team=row.owner_team,
             contact=row.contact,
+            credential=row.credential,
+            orgs=tuple(row.orgs),
             revision=row.revision,
             status=row.status,
         )
@@ -493,6 +889,8 @@ class ApplicationRepository:
         row.systems = [dict(item) for item in profile.systems]
         row.owner_team = profile.owner_team
         row.contact = profile.contact
+        row.credential = profile.credential
+        row.orgs = list(profile.orgs)
         row.revision = profile.revision
         row.status = profile.status
         await self._session.flush()
@@ -502,6 +900,25 @@ class ApplicationRepository:
             profile.name,
         )
         return profile
+
+    async def delete(self, tenant_id: str, name: str) -> bool:
+        """Remove one application row. False when absent; idempotent.
+
+        Candidates cascade: selection dies with the profile while captured
+        registry evidence stays untouched.
+        """
+        row = await self._row(tenant_id, name)
+        if row is None:
+            return False
+        await CandidateRepository(self._session).delete_for_profile(tenant_id, name)
+        await self._session.delete(row)
+        await self._session.flush()
+        logger.debug(
+            "application deleted tenant_id=%s name=%s",
+            tenant_id,
+            name,
+        )
+        return True
 
     async def list_for_tenant(self, tenant_id: str) -> list[ApplicationProfile]:
         """All applications for one tenant, in name order."""
@@ -519,11 +936,386 @@ class ApplicationRepository:
                 systems=tuple(row.systems),
                 owner_team=row.owner_team,
                 contact=row.contact,
+                credential=row.credential,
+                orgs=tuple(row.orgs),
                 revision=row.revision,
                 status=row.status,
             )
             for row in result.scalars().all()
         ]
+
+
+_IN_FLIGHT_STAGES = ("queued", "cloning", "analyzing")
+"""Stages the worker owns. Selection and enumeration never touch these rows."""
+
+
+_IN_FLIGHT_STAGES = ("queued", "cloning", "analyzing")
+"""Stages the worker owns. Selection and enumeration never touch these rows."""
+
+
+class CandidateRepository:
+    """Enumerated org repos under a profile. Snapshot plus decision state.
+
+    Natural keys at the boundary (tenant, profile name); profile_id stays
+    inside. Enumeration upserts, the admin flips selected, the worker only
+    advances stage forward. Tenant predicate on every statement.
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def _profile_id(self, tenant_id: str, profile_name: str) -> uuid.UUID | None:
+        result = await self._session.execute(
+            select(ApplicationProfileRow.id).where(
+                ApplicationProfileRow.tenant_id == tenant_id,
+                ApplicationProfileRow.name == profile_name,
+            )
+        )
+        return result.scalars().first()
+
+    @staticmethod
+    def _to_domain(row: ProfileRepoCandidateRow, profile_name: str) -> RepoCandidate:
+        return RepoCandidate(
+            tenant_id=row.tenant_id,
+            profile_name=profile_name,
+            repo_root=row.repo_root,
+            display_root=row.display_root,
+            org=row.org,
+            remote_id=row.remote_id,
+            selected=row.selected,
+            stage=row.stage,  # type: ignore[arg-type]
+            outcome=row.outcome,
+            detail=row.detail,
+        )
+
+    async def upsert_known(
+        self,
+        tenant_id: str,
+        profile_name: str,
+        org: str,
+        entries: tuple[tuple[str, str, str], ...],
+    ) -> dict[str, int]:
+        """Snapshot one org enumeration. New repos enter as known, unselected.
+
+        Existing rows keep selected and stage; only known/stale/done rows
+        whose repo vanished flip to stale. In-flight rows are never touched.
+        Entries are (canonical repo_root, display_root, remote_id).
+        """
+        profile_id = await self._profile_id(tenant_id, profile_name)
+        if profile_id is None:
+            return {"known": 0, "new": 0, "stale": 0}
+        result = await self._session.execute(
+            select(ProfileRepoCandidateRow).where(
+                ProfileRepoCandidateRow.tenant_id == tenant_id,
+                ProfileRepoCandidateRow.profile_id == profile_id,
+                ProfileRepoCandidateRow.org == org,
+            )
+        )
+        stored = {row.repo_root: row for row in result.scalars().all()}
+        seen = {root for root, _, _ in entries}
+        new = 0
+        for repo_root, display_root, remote_id in entries:
+            row = stored.get(repo_root)
+            if row is None:
+                self._session.add(
+                    ProfileRepoCandidateRow(
+                        profile_id=profile_id,
+                        tenant_id=tenant_id,
+                        repo_root=repo_root,
+                        display_root=display_root,
+                        org=org,
+                        remote_id=remote_id,
+                    )
+                )
+                new += 1
+                continue
+            row.display_root = display_root
+            row.remote_id = remote_id
+            row.enumerated_at = _utcnow()
+        stale = 0
+        for repo_root, row in stored.items():
+            if repo_root not in seen and row.stage not in _IN_FLIGHT_STAGES:
+                if row.stage != "stale":
+                    row.stage = "stale"
+                    stale += 1
+        await self._session.flush()
+        logger.debug(
+            "candidates enumerated tenant_id=%s profile=%s org=%s new=%d stale=%d",
+            tenant_id,
+            profile_name,
+            org,
+            new,
+            stale,
+        )
+        return {"known": len(seen), "new": new, "stale": stale}
+
+    async def list_for_profile(self, tenant_id: str, profile_name: str) -> list[RepoCandidate]:
+        """All candidates for one profile, ordered by org then repo."""
+        profile_id = await self._profile_id(tenant_id, profile_name)
+        if profile_id is None:
+            return []
+        result = await self._session.execute(
+            select(ProfileRepoCandidateRow)
+            .where(
+                ProfileRepoCandidateRow.tenant_id == tenant_id,
+                ProfileRepoCandidateRow.profile_id == profile_id,
+            )
+            .order_by(ProfileRepoCandidateRow.org, ProfileRepoCandidateRow.repo_root)
+        )
+        return [self._to_domain(row, profile_name) for row in result.scalars().all()]
+
+    async def set_selected(
+        self,
+        tenant_id: str,
+        profile_name: str,
+        roots: tuple[str, ...] | None,
+        org: str | None,
+        value: bool,
+    ) -> int:
+        """Flip the admin's selected flag. In-flight rows are never touched.
+
+        Explicit roots set exactly those rows; otherwise the org's rows, or
+        all rows for select-all. Select-all skips captured-done rows unless
+        they are named explicitly: reprocessing stays opt-in.
+        """
+        profile_id = await self._profile_id(tenant_id, profile_name)
+        if profile_id is None:
+            return 0
+        filters = [
+            ProfileRepoCandidateRow.tenant_id == tenant_id,
+            ProfileRepoCandidateRow.profile_id == profile_id,
+            ProfileRepoCandidateRow.stage.notin_(_IN_FLIGHT_STAGES),
+        ]
+        if roots is not None:
+            filters.append(ProfileRepoCandidateRow.repo_root.in_(roots))
+        else:
+            if org is not None:
+                filters.append(ProfileRepoCandidateRow.org == org)
+            filters.append(
+                (ProfileRepoCandidateRow.stage != "done")
+                | (ProfileRepoCandidateRow.outcome != "captured")
+            )
+        result = await self._session.execute(select(ProfileRepoCandidateRow).where(*filters))
+        changed = 0
+        for row in result.scalars().all():
+            if row.selected != value:
+                row.selected = value
+                changed += 1
+        await self._session.flush()
+        logger.debug(
+            "candidates selection set tenant_id=%s profile=%s value=%s changed=%d",
+            tenant_id,
+            profile_name,
+            value,
+            changed,
+        )
+        return changed
+
+    async def claim_for_run(
+        self, tenant_id: str, profile_name: str, roots: tuple[str, ...] | None
+    ) -> list[RepoCandidate]:
+        """Move selected rows to queued for one processing run.
+
+        No roots means all selected rows; explicit roots must be selected
+        (validated upstream) and are intersected here defensively.
+        """
+        profile_id = await self._profile_id(tenant_id, profile_name)
+        if profile_id is None:
+            return []
+        filters = [
+            ProfileRepoCandidateRow.tenant_id == tenant_id,
+            ProfileRepoCandidateRow.profile_id == profile_id,
+            ProfileRepoCandidateRow.selected.is_(True),
+            ProfileRepoCandidateRow.stage.notin_(_IN_FLIGHT_STAGES),
+        ]
+        if roots is not None:
+            filters.append(ProfileRepoCandidateRow.repo_root.in_(roots))
+        result = await self._session.execute(
+            select(ProfileRepoCandidateRow)
+            .where(*filters)
+            .order_by(ProfileRepoCandidateRow.org, ProfileRepoCandidateRow.repo_root)
+        )
+        claimed = []
+        for row in result.scalars().all():
+            row.stage = "queued"
+            row.outcome = ""
+            row.detail = ""
+            claimed.append(self._to_domain(row, profile_name))
+        await self._session.flush()
+        logger.debug(
+            "candidates claimed tenant_id=%s profile=%s count=%d",
+            tenant_id,
+            profile_name,
+            len(claimed),
+        )
+        return claimed
+
+    async def advance_stage(
+        self,
+        tenant_id: str,
+        profile_name: str,
+        repo_root: str,
+        stage: str,
+        outcome: str = "",
+        detail: str = "",
+    ) -> bool:
+        """Move one row forward in its lifecycle. False when absent.
+
+        Unknown stages fail fast here: an unvalidated stage must never
+        reach the row, or reads would 500 exactly like a corrupt row.
+        """
+        if stage not in ("known", "stale", "queued", "cloning", "analyzing", "done"):
+            raise ValueError(f"unknown candidate stage: {stage}")
+        profile_id = await self._profile_id(tenant_id, profile_name)
+        if profile_id is None:
+            return False
+        result = await self._session.execute(
+            select(ProfileRepoCandidateRow).where(
+                ProfileRepoCandidateRow.tenant_id == tenant_id,
+                ProfileRepoCandidateRow.profile_id == profile_id,
+                ProfileRepoCandidateRow.repo_root == repo_root,
+            )
+        )
+        row = result.scalars().first()
+        if row is None:
+            return False
+        row.stage = stage
+        row.outcome = outcome
+        row.detail = detail
+        await self._session.flush()
+        logger.debug(
+            "candidate advanced tenant_id=%s profile=%s repo_root=%s stage=%s",
+            tenant_id,
+            profile_name,
+            repo_root,
+            stage,
+        )
+        return True
+
+    async def delete_for_profile(self, tenant_id: str, profile_name: str) -> int:
+        """Remove every candidate of one profile. Selection dies with it."""
+        profile_id = await self._profile_id(tenant_id, profile_name)
+        if profile_id is None:
+            return 0
+        result = await self._session.execute(
+            select(ProfileRepoCandidateRow).where(
+                ProfileRepoCandidateRow.tenant_id == tenant_id,
+                ProfileRepoCandidateRow.profile_id == profile_id,
+            )
+        )
+        rows = result.scalars().all()
+        for row in rows:
+            await self._session.delete(row)
+        await self._session.flush()
+        return len(rows)
+
+    async def delete_for_org(self, tenant_id: str, profile_name: str, org: str) -> int:
+        """Drop one disclaimed org's snapshots. Evidence rows stay elsewhere."""
+        profile_id = await self._profile_id(tenant_id, profile_name)
+        if profile_id is None:
+            return 0
+        result = await self._session.execute(
+            select(ProfileRepoCandidateRow).where(
+                ProfileRepoCandidateRow.tenant_id == tenant_id,
+                ProfileRepoCandidateRow.profile_id == profile_id,
+                ProfileRepoCandidateRow.org == org,
+            )
+        )
+        rows = result.scalars().all()
+        for row in rows:
+            await self._session.delete(row)
+        await self._session.flush()
+        return len(rows)
+
+
+class DatasourceCatalogRepository:
+    """Tenant datasource definitions keyed by (tenant_id, datasource_id).
+
+    Shared names repos claim; secrets live in the credential store, never
+    here. Scope edits unverify: the next probe must re-prove the source.
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def _row(self, tenant_id: str, datasource_id: str) -> TenantDatasourceRow | None:
+        result = await self._session.execute(
+            select(TenantDatasourceRow).where(
+                TenantDatasourceRow.tenant_id == tenant_id,
+                TenantDatasourceRow.datasource_id == datasource_id,
+            )
+        )
+        return result.scalars().first()
+
+    @staticmethod
+    def _to_domain(row: TenantDatasourceRow) -> TenantDatasource:
+        return TenantDatasource(
+            tenant_id=row.tenant_id,
+            datasource_id=row.datasource_id,
+            dialect=row.dialect,  # type: ignore[arg-type]
+            credential=row.credential,
+            schemas=tuple(row.schemas),
+            tables=tuple(row.tables),
+            verified=row.verified,
+        )
+
+    async def put(self, entry: TenantDatasource) -> TenantDatasource:
+        """Upsert one definition by natural key. Scope edits unverify."""
+        row = await self._row(entry.tenant_id, entry.datasource_id)
+        if row is None:
+            row = TenantDatasourceRow(tenant_id=entry.tenant_id, datasource_id=entry.datasource_id)
+            self._session.add(row)
+        row.dialect = entry.dialect
+        row.credential = entry.credential
+        row.schemas = list(entry.schemas)
+        row.tables = list(entry.tables)
+        row.verified = entry.verified
+        await self._session.flush()
+        logger.debug(
+            "datasource catalog stored tenant_id=%s datasource_id=%s",
+            entry.tenant_id,
+            entry.datasource_id,
+        )
+        return self._to_domain(row)
+
+    async def get(self, tenant_id: str, datasource_id: str) -> TenantDatasource | None:
+        """Return one definition, or None when never defined."""
+        row = await self._row(tenant_id, datasource_id)
+        return self._to_domain(row) if row is not None else None
+
+    async def list_for_tenant(self, tenant_id: str) -> list[TenantDatasource]:
+        """All definitions for one tenant, in datasource_id order."""
+        result = await self._session.execute(
+            select(TenantDatasourceRow)
+            .where(TenantDatasourceRow.tenant_id == tenant_id)
+            .order_by(TenantDatasourceRow.datasource_id)
+        )
+        return [self._to_domain(row) for row in result.scalars().all()]
+
+    async def delete(self, tenant_id: str, datasource_id: str) -> bool:
+        """Remove one definition. False when absent; idempotent."""
+        row = await self._row(tenant_id, datasource_id)
+        if row is None:
+            return False
+        await self._session.delete(row)
+        await self._session.flush()
+        logger.debug(
+            "datasource catalog deleted tenant_id=%s datasource_id=%s",
+            tenant_id,
+            datasource_id,
+        )
+        return True
+
+    async def set_verified(
+        self, tenant_id: str, datasource_id: str, verified: bool
+    ) -> TenantDatasource | None:
+        """Flip verified after a probe. None when never defined."""
+        row = await self._row(tenant_id, datasource_id)
+        if row is None:
+            return None
+        row.verified = verified
+        await self._session.flush()
+        return self._to_domain(row)
 
 
 def _record_to_domain(row: OperatorRecordRow) -> OperatorRecord:

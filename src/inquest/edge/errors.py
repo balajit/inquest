@@ -9,6 +9,8 @@ from starlette.exceptions import HTTPException
 
 from inquest.foundation.logging import get_logger
 from inquest.foundation.resiliency import AuthFailedError, FailureKind, ResiliencyError
+from inquest.operator.model import OperatorAccessError
+from inquest.registry.persistence.repositories import RegistryRowError
 from inquest.runtime.db import DatasourceError, DatasourceRefusedError
 from inquest.runtime.logs import LogSearchError
 
@@ -49,6 +51,13 @@ async def _auth_failed_handler(request: Request, exc: Exception) -> JSONResponse
     return _error(502, FailureKind.AUTH_FAILED.value, "provider credentials rejected")
 
 
+async def _operator_access_handler(request: Request, exc: Exception) -> JSONResponse:
+    _ = request
+    assert isinstance(exc, OperatorAccessError)
+    logger.warning("operator access refused reason=%s", exc.reason.value)
+    return _error(403, exc.reason.value, str(exc))
+
+
 async def _resiliency_handler(request: Request, exc: Exception) -> JSONResponse:
     _ = request
     assert isinstance(exc, ResiliencyError)
@@ -61,6 +70,13 @@ async def _bad_shape_handler(request: Request, exc: Exception) -> JSONResponse:
     _ = request
     assert isinstance(exc, (LogSearchError, DatasourceError))
     return _error(400, "invalid_request", str(exc), exc_type=type(exc).__name__)
+
+
+async def _registry_row_handler(request: Request, exc: Exception) -> JSONResponse:
+    _ = request
+    assert isinstance(exc, RegistryRowError)
+    logger.warning("registry row violates the capture contract detail=%s", str(exc)[:200])
+    return _error(422, "registry_row_invalid", str(exc))
 
 
 async def _http_handler(request: Request, exc: Exception) -> JSONResponse:
@@ -79,9 +95,11 @@ def register_exception_handlers(app: FastAPI) -> None:
     """Attach the typed mapping. Most specific first; unexpected last."""
     app.add_exception_handler(RequestValidationError, _validation_handler)
     app.add_exception_handler(DatasourceRefusedError, _refused_handler)
+    app.add_exception_handler(OperatorAccessError, _operator_access_handler)
     app.add_exception_handler(AuthFailedError, _auth_failed_handler)
     app.add_exception_handler(LogSearchError, _bad_shape_handler)
     app.add_exception_handler(DatasourceError, _bad_shape_handler)
+    app.add_exception_handler(RegistryRowError, _registry_row_handler)
     app.add_exception_handler(ResiliencyError, _resiliency_handler)
     app.add_exception_handler(HTTPException, _http_handler)
     app.add_exception_handler(Exception, _unexpected_handler)

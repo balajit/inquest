@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<persistence version="3.0">
+  <persistence-unit name="orders-unit">
+    <class>com.example.orders.model.Order</class>
+  </persistence-unit>
+</persistence>

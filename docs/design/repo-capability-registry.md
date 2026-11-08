@@ -131,6 +131,22 @@ class CoverageVerdict(BaseModel):
 
 **Alternative considered:** Framework-level verdicts from the probe (detect Django/Kafka during the walk). Rejected — that duplicates extractor logic inside the probe and reintroduces the two-sources-of-truth problem this design exists to kill. Presence first; understanding stays with extractors, whose descriptors then explain the verdict.
 
+### D5: Datasource detection from config, narrow table, hardcoded (decided)
+
+**Decision:** A datasource detector runs over merged config entries (properties + YAML, placeholder-resolved with same-document defaults): URL-scheme match first, driver-class mapping second, key-name match third. The pattern table is hardcoded in `resources.py`, starting narrow with ten kinds — `postgresql`, `oracle`, `mysql`, `mssql`, `mongodb`, `dynamodb`, `couchbase`, `redis`, `cassandra`, `elasticsearch` — and grows only by editing that table with a golden test per row. Findings carry kind plus the config key that produced them, never values (URLs are redacted at detection; credential-bearing values never enter the report). Unknown schemes land in `datasources_unrecognized` as visible-unparsed gaps that drive table expansion from real estates. The descriptor gains a `datasources` field listing the ten detectable kinds; the registry union and golden snapshot grow with it.
+
+```python
+# src/inquest/code_intel/resources.py
+class DatasourceFinding(BaseModel):
+    """One detected datasource kind. Key only, never the connection value."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: str = Field(description="postgresql, oracle, ..., elasticsearch.")
+    key: str = Field(description="Config key that produced the finding.")
+    signal: str = Field(description="url, driver, or key.")
+```
+
 ### D3: Procedural facts admit through the same gate, tagged by provenance
 
 **Decision:** Scan-derived findings (migration chains with order, K8s topology as-declared, build-declared dependencies) enter C09 as `FactProposal`s with `provenance=scan:<tree-digest>`, subject to the identical 0.9 auto-admit-or-queue rule as investigation-derived facts. Corroboration counting treats `scan:<digest>` like any other provenance: same source re-scanned is not new evidence; a second independent source is. The LEARN step does not distinguish proposers.
@@ -161,7 +177,7 @@ No new tables in this phase. The probe report and verdict are transient values (
 
 ## Data Structures
 
-`CapabilityDescriptor`, `CapabilityRegistry` (version = descriptor digest), `RepoCapabilityReport`, `CoverageVerdict` (all frozen, all in `code_intel/capabilities.py` except `FactCheck`, which lives in `knowledge/retrieval.py` when C09 lands). The `ProbeDefinition` for repo-scan reuses C11 shapes with `kind="repo-scan"`; parameters are string-only per the existing contract (root anchor, file/byte caps).
+`CapabilityDescriptor` (now with a `datasources` field listing the ten detectable kinds), `CapabilityRegistry` (version = descriptor digest), `RepoCapabilityReport` (now with `datasource_kinds` plus `datasources_unrecognized`), `DatasourceFinding` (kind plus key, never the value), `CoverageVerdict` with a `datasources` category (all frozen, all in `code_intel/` except `FactCheck`, which lives in `knowledge/retrieval.py` when C09 lands). The `ProbeDefinition` for repo-scan reuses C11 shapes with `kind="repo-scan"`; parameters are string-only per the existing contract (root anchor, file/byte caps).
 
 ## Interfaces
 
@@ -177,6 +193,15 @@ Phase order within this slice (all C05-local, no cross-component touch):
 2. `code_intel/capabilities.py`: descriptor model, `build_registry()` plus digest, `scan_repo_capabilities()` walker under checkout bounds, `check_coverage()` set-difference verdicts.
 3. Golden test pinning today's exact registry snapshot (any support change fails loudly with the diff); scan goldens over `tests/fixtures/c05-*` (presence counts, truncation behavior, digest determinism).
 4. Runtime adapter wiring later (same bounds, same quiet discipline) — explicitly out of this slice, owned by the checkout reader's component.
+
+## Onboarding persistence (decided)
+
+Onboarding artifacts live in the database, never in files. Concretely:
+
+- **Live reads and writes go through `DbRepoInventory`** (`src/inquest/routing/inventory.py`), a `RepoInventoryPort` implementation backed by the existing `DbRepositoryRegistryStore`. Inventory upserts merge curated fields onto the stored row and preserve mined state (connections, source revision, evidence) — a write through the inventory port can never clobber an extraction.
+- **The operator snapshot file is bootstrap-only.** `bootstrap_inventory_from_file` reads a snapshot once via `StaticRepoInventory`, writes every entry through `DbRepoInventory`, and only then moves the source file to an `archive/` directory (timestamped name, never overwritten, never deleted) so the operator sees what was consumed. Corrupt or partially written snapshots fail closed with the file untouched.
+- **`StaticRepoInventory` writes are offline-only from here on.** `add_or_update`/`remove` stay implemented (benchmark harnesses and air-gapped flows depend on them) but are no longer on any serving path; docstrings say so. Live serving reads the database or it does not serve.
+- **No new tables.** The `repository_registry` row already stores every field the inventory row projects (`to_repo_entry` is the pure projection, round-trip tested), so this slice adds zero migrations. `RepoInventoryPort.remove` gains its missing delete path on the registry store (additive, same feature).
 
 Module layout (new files only):
 

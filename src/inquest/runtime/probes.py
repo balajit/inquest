@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 
 from elasticsearch import AsyncElasticsearch
 from pydantic import SecretStr
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -58,7 +58,9 @@ async def _select_postgres(source: DatasourceRef, timeout_s: float) -> None:
 
 def _select_oracle_sync(source: DatasourceRef) -> None:
     """Run SELECT 1 FROM DUAL over a sync engine. Blocking; runs on the bridge."""
-    engine = create_engine(source.dsn.get_secret_value())
+    from inquest.runtime.db import create_oracle_engine
+
+    engine = create_oracle_engine(source.dsn.get_secret_value())
     try:
         with engine.connect() as conn:
             value = conn.scalar(text("SELECT 1 FROM DUAL"))

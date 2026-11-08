@@ -36,7 +36,7 @@ The router closes exactly this gap: frame in, ranked starting services out, hint
 - Capability grants and audit logging on the MCP server — not yet; calls are tenant-scoped reads only.
 - Static repo inventory — v1 reads an operator-provided snapshot (content-hash versioned); a table arrives only if the snapshot needs history.
 - Multi-service fan-out planning, ownership inference, dependency-graph routing — the agent ranks starting points; traversal stays with C05/C07.
-- Database-backed signals (catalog volumes, log shapes, grant maps) — excluded by the source-only run scope; the signal set grows when Oracle/logs land.
+- Database-backed signals (catalog volumes, log shapes, grant maps) — excluded by the source-only run scope; the signal set grows when Oracle/logs land. Landed: `docs/design/datasource-analyzer.md` specifies the analyzer-fed signals (verified owns, per-schema hot lists, freshness, grant-aware ordering) under the reorder-never-narrow law (D12); routing consumes them through the existing ranker and tool seams with no port change.
 - Chat, CLI, or edge surfaces for routing questions.
 
 **Requirements:**
@@ -293,6 +293,7 @@ This document. The agent contract, the gateway seam, and the measurement story l
 - C02 turn-loop note: planner step-zero call when that slice lands (no turn-row change).
 - C04 gateway work: `scope_hints` field, hint-ordered fan-out, and the equality suites when the gateway slice lands.
 - `docs/plans/recommendations.md`: design `PLANNED` now, `IMPLEMENTED` with gate counts at build.
+- Analyzer-fed signals: `docs/design/datasource-analyzer.md` (D12, Interfaces) specifies verified owns, hotness, freshness, and grant-aware ordering consumed through the existing ranker and tool seams; routing measurement gains the activity-hint-hit counterpart.
 
 ### `docs/architecture/component-build-map.md` changes
 
@@ -308,7 +309,7 @@ Repo-first cutover, inventory digest `4ccff59c346035f8` (descriptions included).
 - LLM judge (temperature 0, approved repo prompt): **17/100**. Accurate 5/20, fuzzy 2/70, fake 10/10. Zero `routing dropped unknown` warnings across 100 calls — the judge stayed inside the inventory vocabulary. Typical route_ms 300–1200.
 - Description signal: the only verdict change versus the no-description baseline (22/100) is one lexically ambiguous question (two repos own the two queried nouns). Before, the expected repo won a 10-point tie on `repo_root` sort luck; description reinforcement on competing repos moves it to rank 5. Recorded as ambiguity, not tuned around. No other question flips either way; the description signal adds recall (more repos fire) with no further verdict movement.
 
-### Current — R6 tool loop (operator cvg-2 set, 60 questions, 11-repo inventory)
+### Current — R6 tool loop (operator op-2 set, 60 questions, 11-repo inventory)
 
 - Deterministic ranker: **46/60**. LLM judge (gpt-4.1 via Azure, full tool set): **56/60**. Combined verdicts 102/120.
 - First multi-turn tool use observed live (owns.lookup chains, parallel repos.get calls); the Azure wire-shape fix for tool history was forced by this run.

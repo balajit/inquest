@@ -65,6 +65,14 @@ class RepositoryDetails(BaseModel):
     datasources: tuple[str, ...] = Field(
         min_length=1, description="Gateway scope keys for those services."
     )
+    datasource_schemas: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description="Datasource id to repo-touched schemas. Mined provisional, adopted curated.",
+    )
+    ignored_findings: tuple[str, ...] = Field(
+        default=(),
+        description="Finding codes the author explicitly ignored for this repo.",
+    )
     owns: tuple[str, ...] = Field(
         default=(), description="Owned nouns: tables, queues, API prefixes."
     )
@@ -118,6 +126,35 @@ class RepositoryDetails(BaseModel):
     @classmethod
     def _reject_blank_entries(cls, value: object) -> object:
         """Reject blank service, datasource, owns, and alias entries."""
+        if isinstance(value, (list, tuple)):
+            cleaned = [item.strip() if isinstance(item, str) else item for item in value]
+            if any(isinstance(item, str) and not item for item in cleaned):
+                raise ValueError("blank entry")
+            return cleaned
+        return value
+
+    @field_validator("datasource_schemas", mode="before")
+    @classmethod
+    def _normalize_datasource_schemas(cls, value: object) -> object:
+        """Strip datasource ids and schemas. Blank ids or schemas fail closed."""
+        if not isinstance(value, dict):
+            return value
+        normalized: dict[str, list[str]] = {}
+        for raw_id, raw_schemas in value.items():
+            datasource_id = raw_id.strip() if isinstance(raw_id, str) else ""
+            if not datasource_id:
+                raise ValueError("blank datasource id")
+            schemas = raw_schemas if isinstance(raw_schemas, (list, tuple)) else [raw_schemas]
+            cleaned = [str(item).strip() for item in schemas]
+            if any(not item for item in cleaned):
+                raise ValueError("blank schema entry")
+            normalized[datasource_id] = sorted(set(cleaned))
+        return normalized
+
+    @field_validator("ignored_findings", mode="before")
+    @classmethod
+    def _normalize_ignored_findings(cls, value: object) -> object:
+        """Strip ignored finding codes. Blank codes fail closed."""
         if isinstance(value, (list, tuple)):
             cleaned = [item.strip() if isinstance(item, str) else item for item in value]
             if any(isinstance(item, str) and not item for item in cleaned):

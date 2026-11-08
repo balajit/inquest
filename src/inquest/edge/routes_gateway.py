@@ -10,16 +10,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 
 from inquest.code_intel.config import CodeIntelligenceConfig
 from inquest.code_intel.model import RevisionScope
 from inquest.code_intel.search import CodeSearchDocument, CodeSearchRequest, CodeSearchResult
 from inquest.edge.deps import require_services
+from inquest.edge.enforcement import require_tenant
 from inquest.edge.models import CatalogCaptureBody, CodeSearchBody
+from inquest.edge.operator_deps import require_operator_services
 from inquest.evidence.model import EvidenceRequest, EvidenceResult
 from inquest.foundation.logging import get_logger
 from inquest.foundation.telemetry import timed, traced
+from inquest.operator.applications import DatasourceBinding, decode_binding
 from inquest.runtime.db import DatabaseCatalogRequest, DatabaseCatalogResult, DatasourceRef
 from inquest.runtime.logs import LogSearchRequest, LogSearchResult
 
@@ -66,6 +69,7 @@ async def healthz() -> dict[str, bool]:
 @timed("edge.code.search")
 async def code_search(request: Request, body: CodeSearchBody) -> CodeSearchResult:
     """Search the configured checkout. Corpus is server-side, never in the body."""
+    require_tenant(request, body.tenant_id)
     services = require_services(request)
     documents = _read_checkout(services.checkout_root, CodeIntelligenceConfig().max_file_bytes)
     logger.debug(
@@ -91,6 +95,7 @@ async def code_search(request: Request, body: CodeSearchBody) -> CodeSearchResul
 @timed("edge.logs.search")
 async def logs_search(request: Request, body: LogSearchRequest) -> LogSearchResult:
     """Search tenant logs. Tenant scoping is enforced by the adapter."""
+    require_tenant(request, body.tenant_id)
     services = require_services(request)
     logger.debug("log search requested tenant_id=%s index=%s", body.tenant_id, body.index)
     result = await services.log_search.search(body)
@@ -103,27 +108,81 @@ async def logs_search(request: Request, body: LogSearchRequest) -> LogSearchResu
     return result
 
 
+async def _verified_binding_or_none(
+    request: Request, tenant_id: str, datasource_id: str
+) -> DatasourceBinding | None:
+    """Active binding for one datasource, or None when nothing is bound."""
+    operator_services = require_operator_services(request)
+    for profile in await operator_services.applications.list_for_tenant(tenant_id):
+        for entry in profile.systems:
+            if entry.get("datasource_id", "").strip() != datasource_id:
+                continue
+            try:
+                return decode_binding(entry)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return None
+
+
 @router.post("/v1/catalog/capture", response_model=DatabaseCatalogResult)
 @traced("edge.catalog.capture")
 @timed("edge.catalog.capture")
 async def catalog_capture(request: Request, body: CatalogCaptureBody) -> DatabaseCatalogResult:
     """Capture or refresh one datasource catalog. Read-only against the tenant DB."""
+    require_tenant(request, body.tenant_id)
     services = require_services(request)
     logger.debug(
         "catalog capture requested tenant_id=%s datasource_id=%s",
         body.tenant_id,
         body.source.datasource_id,
     )
+    namespace = body.source.namespace
+    table_allowlist = body.table_allowlist
+    binding = await _verified_binding_or_none(
+        request, body.tenant_id, body.source.datasource_id.strip()
+    )
+    if binding is not None:
+        if not binding.verified:
+            raise HTTPException(
+                status_code=400,
+                detail=f"datasource bound but not verified: {binding.datasource_id}",
+            )
+        if binding.dialect != body.source.dialect:
+            raise HTTPException(
+                status_code=400,
+                detail=f"binding dialect {binding.dialect} does not match request",
+            )
+        if not binding.tables:
+            raise HTTPException(
+                status_code=400,
+                detail=f"binding has no approved tables: {binding.datasource_id}",
+            )
+        if namespace is not None and binding.schemas and namespace not in binding.schemas:
+            raise HTTPException(
+                status_code=400,
+                detail=f"namespace outside approved scope: {namespace}",
+            )
+        if namespace is None and len(binding.schemas) == 1:
+            namespace = binding.schemas[0]
+        if table_allowlist is not None:
+            outside = sorted(set(table_allowlist) - set(binding.tables))
+            if outside:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"tables outside approved scope: {','.join(outside[:5])}",
+                )
+        else:
+            table_allowlist = binding.tables
     result = await services.catalog.capture(
         DatabaseCatalogRequest(
             tenant_id=body.tenant_id,
             source=DatasourceRef(
                 datasource_id=body.source.datasource_id,
                 dialect=body.source.dialect,
-                namespace=body.source.namespace,
+                namespace=namespace,
                 dsn=body.source.dsn,
             ),
-            table_allowlist=body.table_allowlist,
+            table_allowlist=table_allowlist,
             max_tables=body.max_tables,
             max_age_s=body.max_age_s,
             force_refresh=body.force_refresh,
@@ -143,6 +202,7 @@ async def catalog_capture(request: Request, body: CatalogCaptureBody) -> Databas
 @timed("edge.evidence.retrieve")
 async def evidence_retrieve(request: Request, body: EvidenceRequest) -> EvidenceResult:
     """Pull qualified evidence rows. Grants enforced per row by the gateway."""
+    require_tenant(request, body.tenant_id)
     services = require_services(request)
     logger.debug(
         "evidence retrieve requested tenant_id=%s query_chars=%d",

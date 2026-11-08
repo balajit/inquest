@@ -51,5 +51,20 @@ class DbRepositoryRegistryStore:
         async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
             return await RepositoryRegistryRepository(session).list_for_tenant(tenant_id)
 
+    @traced("registry.store.remove")
+    @timed("registry.store.remove")
+    async def remove(self, tenant_id: str, repo_root: str) -> bool:
+        """Delete one capture by full natural key. False when absent."""
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            removed = await RepositoryRegistryRepository(session).remove(tenant_id, repo_root)
+            await session.commit()
+            if removed:
+                logger.info(
+                    "repository registry removed tenant_id=%s repo_root=%s",
+                    tenant_id,
+                    repo_root,
+                )
+            return removed
+
 
 __all__ = ["DbRepositoryRegistryStore"]

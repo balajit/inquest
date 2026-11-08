@@ -128,6 +128,19 @@ def test_log_search_boundary_is_traced_and_timed(
     assert "runtime.logs.search.elapsed_s" in _metrics
 
 
+def test_db_mapping_proposal_boundary_is_traced_and_timed(
+    _recorder: _RecordingTracer, _metrics: list[str]
+) -> None:
+    """Proposal builds open a span with success outcome and record elapsed time."""
+    from inquest.code_intel.db_mapping import build_proposal
+
+    proposal = build_proposal("billing-checkout")
+    assert proposal.is_empty()
+    assert _recorder.spans, "proposal must open at least one span"
+    assert _recorder.spans[-1].attributes["outcome"] == "success"
+    assert "code_intel.db_mapping.proposal.elapsed_s" in _metrics
+
+
 def test_traced_error_still_records_outcome(
     _recorder: _RecordingTracer, _metrics: list[str]
 ) -> None:

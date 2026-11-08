@@ -10,9 +10,12 @@ from inquest.operator.applications import (
     ApplicationProfile,
     union_services,
     validate_application,
+    validate_repo_datasources,
 )
 from inquest.operator.model import Tenant
 from inquest.operator.persistence.stores import DbApplicationStore, DbTenantStore
+from inquest.registry.assembly import onboard_repository
+from inquest.registry.model import RepositoryDetails
 
 
 class _Repos:
@@ -100,7 +103,7 @@ def test_application_round_trips() -> None:
         try:
             async with pool.engine(DatabaseName.METADATA).begin() as conn:
                 await conn.run_sync(MetadataBase.metadata.create_all)
-            await DbTenantStore(pool).create(Tenant(tenant_id="acme-shop"))
+            await DbTenantStore(pool).create(Tenant(tenant_id="acme-shop", operator_id="op-1"))
             store = DbApplicationStore(pool)
             await store.put(_profile())
             fetched = await store.get("acme-shop", "checkout")
@@ -117,3 +120,80 @@ def test_application_round_trips() -> None:
             await pool.dispose()
 
     asyncio.run(scenario())
+
+
+def _binding(
+    datasource_id: str = "billing",
+    schemas: str = "public,private",
+    verified: str = "true",
+) -> dict[str, str]:
+    return {
+        "datasource_id": datasource_id,
+        "dialect": "postgresql",
+        "credential": "db-token",
+        "schemas": schemas,
+        "tables": "",
+        "verified": verified,
+    }
+
+
+def _repo_row(
+    root: str = "shop/checkout",
+    schemas: dict[str, list[str]] | None = None,
+    ignored: tuple[str, ...] = (),
+) -> RepositoryDetails:
+    return onboard_repository(
+        "acme-shop",
+        root,
+        root.split("/")[-1],
+        ("checkout-handler",),
+        ("checkout",),
+        "",
+        datasource_schemas=schemas or {},
+        ignored_findings=ignored,
+    )
+
+
+def test_validate_repo_datasources_accepts_bound() -> None:
+    """Claims inside an approved binding scope pass clean."""
+    findings = validate_repo_datasources(
+        [_binding()], {"shop/checkout": _repo_row(schemas={"billing": ["public"]})}
+    )
+    assert findings == ()
+
+
+def test_validate_repo_datasources_rejects_unbound_and_scope() -> None:
+    """Unknown datasources and out-of-scope schemas are errors."""
+    findings = validate_repo_datasources(
+        [_binding()],
+        {
+            "shop/a": _repo_row("shop/a", {"ghost-db": ["public"]}),
+            "shop/b": _repo_row("shop/b", {"billing": ["secret"]}),
+        },
+    )
+    assert [(finding.code, finding.severity) for finding in findings] == [
+        ("unbound-datasource", "error"),
+        ("schema-not-approved", "error"),
+    ]
+
+
+def test_validate_repo_datasources_honors_ignore_and_empty_scope() -> None:
+    """Explicit ignores skip; empty approved scope restricts nothing."""
+    findings = validate_repo_datasources(
+        [_binding(schemas="")],
+        {
+            "shop/a": _repo_row(
+                "shop/a", {"ghost-db": ["public"]}, ignored=("unbound-datasource",)
+            ),
+            "shop/b": _repo_row("shop/b", {"billing": ["anything"]}),
+        },
+    )
+    assert findings == ()
+
+
+def test_validate_repo_datasources_skips_bad_bindings() -> None:
+    """Unparseable bindings fail at binding validation, never here."""
+    findings = validate_repo_datasources(
+        [{"datasource_id": ""}], {"shop/a": _repo_row("shop/a", {"db": ["public"]})}
+    )
+    assert [finding.code for finding in findings] == ["unbound-datasource"]

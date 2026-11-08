@@ -14,18 +14,26 @@ from inquest.foundation.persistence import DatabaseName, EnginePool
 from inquest.foundation.secrets.core.crypto import seal, unseal
 from inquest.foundation.secrets.core.db_store import DbSecretStore, StoredSecret
 from inquest.foundation.telemetry import timed, traced
-from inquest.operator.applications import ApplicationProfile
+from inquest.operator.applications import ApplicationProfile, RepoCandidate
+from inquest.operator.auth import LocalCredential
+from inquest.operator.credentials import CredentialSummary
+from inquest.operator.datasources import TenantDatasource
 from inquest.operator.model import Membership, Operator, OperatorUser, ProfileChange, Tenant
 from inquest.operator.onboarding import OperatorRecord, review_record
 from inquest.operator.persistence.bridge import run_await
+from inquest.operator.persistence.models import OperatorRow
 from inquest.operator.persistence.repositories import (
     ApplicationRepository,
+    CandidateRepository,
     ChangeRepository,
     CredentialRepository,
+    DatasourceCatalogRepository,
     KeyRepository,
     MembershipRepository,
+    OperatorKeyRepository,
     OperatorRecordRepository,
     OperatorRepository,
+    OperatorSecretRepository,
     TenantRepository,
     UserRepository,
 )
@@ -46,6 +54,13 @@ class DbTenantStore:
         async with self._pool.session(DatabaseName.METADATA) as session:
             return await TenantRepository(session).get(tenant_id)
 
+    @traced("operator.store.tenant.list")
+    @timed("operator.store.tenant.list")
+    async def list_for_operator(self, operator_id: str) -> list[Tenant]:
+        """All tenants of one operator. Operator predicate always on."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await TenantRepository(session).list_for_operator(operator_id)
+
     @traced("operator.store.tenant.create")
     @timed("operator.store.tenant.create")
     async def create(self, tenant: Tenant) -> Tenant:
@@ -65,6 +80,19 @@ class DbTenantStore:
             await session.commit()
         if stored is not None:
             logger.info("tenant archived tenant_id=%s", tenant_id)
+        return stored
+
+    @traced("operator.store.tenant.profile")
+    @timed("operator.store.tenant.profile")
+    async def set_profile(
+        self, tenant_id: str, display_name: str | None, contact: str | None
+    ) -> Tenant | None:
+        """Update display name and contact. None when unknown."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            stored = await TenantRepository(session).set_profile(tenant_id, display_name, contact)
+            await session.commit()
+        if stored is not None:
+            logger.info("tenant profile updated tenant_id=%s", tenant_id)
         return stored
 
 
@@ -90,6 +118,88 @@ class DbUserStore:
         """Return one user, or None when never seen."""
         async with self._pool.session(DatabaseName.METADATA) as session:
             return await UserRepository(session).get(user_id)
+
+    async def get_local_credential(self, user_id: str) -> LocalCredential | None:
+        """Local-door state. Hash never leaves the store layer."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await UserRepository(session).get_local_credential(user_id)
+
+    @traced("operator.store.user.credential")
+    @timed("operator.store.user.credential")
+    async def set_local_credential(self, user_id: str, salt_hex: str, hash_hex: str) -> bool:
+        """Set a user's password. False when unknown."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            stored = await UserRepository(session).set_local_credential(user_id, salt_hex, hash_hex)
+            await session.commit()
+        return stored
+
+    @traced("operator.store.user.credential")
+    @timed("operator.store.user.credential")
+    async def clear_local_credential(self, user_id: str) -> bool:
+        """Remove a user's password. False when unknown or absent."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            stored = await UserRepository(session).clear_local_credential(user_id)
+            await session.commit()
+        return stored
+
+    async def update_attempts(
+        self, user_id: str, attempts: int, locked_until: datetime | None
+    ) -> bool:
+        """Record one attempt outcome. False when unknown."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            stored = await UserRepository(session).update_attempts(user_id, attempts, locked_until)
+            await session.commit()
+        return stored
+
+    @traced("operator.store.user.credential")
+    @timed("operator.store.user.credential")
+    async def set_local_disabled(self, user_id: str, disabled: bool) -> bool:
+        """Cut a user over to SSO-only or back. False when unknown."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            stored = await UserRepository(session).set_local_disabled(user_id, disabled)
+            await session.commit()
+        return stored
+
+    @traced("operator.store.user.profile")
+    @timed("operator.store.user.profile")
+    async def set_profile(
+        self, user_id: str, display_name: str | None, contact: str | None
+    ) -> OperatorUser | None:
+        """Update display name and contact. None when unknown."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            stored = await UserRepository(session).set_profile(user_id, display_name, contact)
+            await session.commit()
+        if stored is not None:
+            logger.info("user profile updated user_id=%s", user_id)
+        return stored
+
+    @traced("operator.store.user.list")
+    @timed("operator.store.user.list")
+    async def list_for_operator(self, operator_id: str) -> list[OperatorUser]:
+        """All users of one operator. Operator predicate always on."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await UserRepository(session).list_for_operator(operator_id)
+
+    async def get_by_external(self, subject: str, issuer: str) -> OperatorUser | None:
+        """Resolve one user by IdP attestation. None when never linked."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await UserRepository(session).get_by_external(subject, issuer)
+
+    @traced("operator.store.user.sso")
+    @timed("operator.store.user.sso")
+    async def set_external(self, user_id: str, subject: str, issuer: str) -> OperatorUser | None:
+        """Bind an IdP attestation. None when the user is unknown."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            stored = await UserRepository(session).set_external(user_id, subject, issuer)
+            await session.commit()
+        return stored
+
+    async def clear_external(self, user_id: str) -> bool:
+        """Unlink one user's IdP attestation. False when unknown or already unlinked."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            cleared = await UserRepository(session).clear_external(user_id)
+            await session.commit()
+        return cleared
 
 
 class DbMembershipStore:
@@ -161,14 +271,83 @@ class DbOperatorStore:
         async with self._pool.session(DatabaseName.METADATA) as session:
             return await OperatorRepository(session).get(operator_id)
 
+    async def count(self) -> int:
+        """Operator row count. Zero means the estate is not bootstrapped."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await OperatorRepository(session).count()
+
+    async def sole(self) -> Operator | None:
+        """The operator when exactly one exists. None otherwise."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await OperatorRepository(session).sole()
+
+    async def list(self) -> list[Operator]:
+        """Every operator by id. Estates are small; the landing page needs the set."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await OperatorRepository(session).list()
+
+    async def find_by_external(self, subject: str, issuer: str) -> Operator | None:
+        """Operator bound to one IdP subject, or None. Powers SSO root signin."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await OperatorRepository(session).find_by_external(subject, issuer)
+
+    async def get_local_credential(self, operator_id: str) -> LocalCredential | None:
+        """Root credential state. Hash never leaves the store layer."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await OperatorRepository(session).get_local_credential(operator_id)
+
+    @traced("operator.store.operator.credential")
+    @timed("operator.store.operator.credential")
+    async def set_local_credential(self, operator_id: str, salt_hex: str, hash_hex: str) -> bool:
+        """Set the root password. False when unknown."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            stored = await OperatorRepository(session).set_local_credential(
+                operator_id, salt_hex, hash_hex
+            )
+            await session.commit()
+        return stored
+
+    @traced("operator.store.operator.credential")
+    @timed("operator.store.operator.credential")
+    async def clear_local_credential(self, operator_id: str) -> bool:
+        """Remove the root password. False when unknown or absent."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            stored = await OperatorRepository(session).clear_local_credential(operator_id)
+            await session.commit()
+        return stored
+
+    async def update_attempts(
+        self, operator_id: str, attempts: int, locked_until: datetime | None
+    ) -> bool:
+        """Record one attempt outcome. False when unknown."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            stored = await OperatorRepository(session).update_attempts(
+                operator_id, attempts, locked_until
+            )
+            await session.commit()
+        return stored
+
+    @traced("operator.store.operator.credential")
+    @timed("operator.store.operator.credential")
+    async def set_local_disabled(self, operator_id: str, disabled: bool) -> bool:
+        """Cut the root over to SSO-only or back. False when unknown."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            stored = await OperatorRepository(session).set_local_disabled(operator_id, disabled)
+            await session.commit()
+        return stored
+
 
 __all__ = [
     "DbApplicationStore",
+    "DbCandidateStore",
     "DbChangeStore",
     "DbCredentialStore",
+    "DbDatasourceCatalogStore",
     "DbMembershipStore",
     "DbOperatorRecordStore",
+    "DbOperatorSecretStore",
     "DbOperatorStore",
+    "DbSignupStore",
     "DbTenantStore",
     "DbUserStore",
     "build_db_secret_store",
@@ -253,6 +432,226 @@ class DbApplicationStore:
         async with self._pool.session(DatabaseName.METADATA) as session:
             return await ApplicationRepository(session).list_for_tenant(tenant_id)
 
+    @traced("operator.store.application.delete")
+    @timed("operator.store.application.delete")
+    async def delete(self, tenant_id: str, name: str) -> bool:
+        """Remove one application row. False when absent; idempotent."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            removed = await ApplicationRepository(session).delete(tenant_id, name)
+            await session.commit()
+        logger.info("application deleted tenant_id=%s name=%s", tenant_id, name)
+        return removed
+
+
+class DbCandidateStore:
+    """Enumerated org repos under a profile. Snapshot plus decision state."""
+
+    def __init__(self, pool: EnginePool) -> None:
+        self._pool = pool
+
+    @traced("operator.store.candidate.upsert")
+    @timed("operator.store.candidate.upsert")
+    async def upsert_known(
+        self,
+        tenant_id: str,
+        profile_name: str,
+        org: str,
+        entries: tuple[tuple[str, str, str], ...],
+    ) -> dict[str, int]:
+        """Snapshot one org enumeration. Entries are (root, display, remote_id)."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            counts = await CandidateRepository(session).upsert_known(
+                tenant_id, profile_name, org, entries
+            )
+            await session.commit()
+        logger.info(
+            "candidates enumerated tenant_id=%s profile=%s org=%s new=%d stale=%d",
+            tenant_id,
+            profile_name,
+            org,
+            counts["new"],
+            counts["stale"],
+        )
+        return counts
+
+    @traced("operator.store.candidate.list")
+    @timed("operator.store.candidate.list")
+    async def list_for_profile(self, tenant_id: str, profile_name: str) -> list[RepoCandidate]:
+        """All candidates for one profile, ordered by org then repo."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await CandidateRepository(session).list_for_profile(tenant_id, profile_name)
+
+    @traced("operator.store.candidate.select")
+    @timed("operator.store.candidate.select")
+    async def set_selected(
+        self,
+        tenant_id: str,
+        profile_name: str,
+        roots: tuple[str, ...] | None,
+        org: str | None,
+        value: bool,
+    ) -> int:
+        """Flip the admin's selected flag. Returns the changed count."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            changed = await CandidateRepository(session).set_selected(
+                tenant_id, profile_name, roots, org, value
+            )
+            await session.commit()
+        logger.info(
+            "candidates selection set tenant_id=%s profile=%s value=%s changed=%d",
+            tenant_id,
+            profile_name,
+            value,
+            changed,
+        )
+        return changed
+
+    @traced("operator.store.candidate.claim")
+    @timed("operator.store.candidate.claim")
+    async def claim_for_run(
+        self, tenant_id: str, profile_name: str, roots: tuple[str, ...] | None
+    ) -> list[RepoCandidate]:
+        """Move selected rows to queued for one processing run."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            claimed = await CandidateRepository(session).claim_for_run(
+                tenant_id, profile_name, roots
+            )
+            await session.commit()
+        logger.info(
+            "candidates claimed tenant_id=%s profile=%s count=%d",
+            tenant_id,
+            profile_name,
+            len(claimed),
+        )
+        return claimed
+
+    @traced("operator.store.candidate.advance")
+    @timed("operator.store.candidate.advance")
+    async def advance_stage(
+        self,
+        tenant_id: str,
+        profile_name: str,
+        repo_root: str,
+        stage: str,
+        outcome: str = "",
+        detail: str = "",
+    ) -> bool:
+        """Move one row forward in its lifecycle. False when absent."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            moved = await CandidateRepository(session).advance_stage(
+                tenant_id, profile_name, repo_root, stage, outcome, detail
+            )
+            await session.commit()
+        logger.debug(
+            "candidate advanced tenant_id=%s profile=%s repo_root=%s stage=%s",
+            tenant_id,
+            profile_name,
+            repo_root,
+            stage,
+        )
+        return moved
+
+    @traced("operator.store.candidate.delete_profile")
+    @timed("operator.store.candidate.delete_profile")
+    async def delete_for_profile(self, tenant_id: str, profile_name: str) -> int:
+        """Remove every candidate of one profile. Selection dies with it."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            removed = await CandidateRepository(session).delete_for_profile(tenant_id, profile_name)
+            await session.commit()
+        logger.info(
+            "candidates deleted tenant_id=%s profile=%s removed=%d",
+            tenant_id,
+            profile_name,
+            removed,
+        )
+        return removed
+
+    @traced("operator.store.candidate.delete_org")
+    @timed("operator.store.candidate.delete_org")
+    async def delete_for_org(self, tenant_id: str, profile_name: str, org: str) -> int:
+        """Drop one disclaimed org's snapshots."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            removed = await CandidateRepository(session).delete_for_org(
+                tenant_id, profile_name, org
+            )
+            await session.commit()
+        logger.info(
+            "candidates org deleted tenant_id=%s profile=%s org=%s removed=%d",
+            tenant_id,
+            profile_name,
+            org,
+            removed,
+        )
+        return removed
+
+
+class DbDatasourceCatalogStore:
+    """Tenant datasource definitions over the metadata database. Names only."""
+
+    def __init__(self, pool: EnginePool) -> None:
+        self._pool = pool
+
+    @traced("operator.store.datasource.put")
+    @timed("operator.store.datasource.put")
+    async def put(self, entry: TenantDatasource) -> TenantDatasource:
+        """Upsert one definition by natural key. Scope edits unverify."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            stored = await DatasourceCatalogRepository(session).put(entry)
+            await session.commit()
+        logger.info(
+            "datasource catalog stored tenant_id=%s datasource_id=%s",
+            entry.tenant_id,
+            entry.datasource_id,
+        )
+        return stored
+
+    @traced("operator.store.datasource.get")
+    @timed("operator.store.datasource.get")
+    async def get(self, tenant_id: str, datasource_id: str) -> TenantDatasource | None:
+        """Return one definition, or None when never defined."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await DatasourceCatalogRepository(session).get(tenant_id, datasource_id)
+
+    @traced("operator.store.datasource.list")
+    @timed("operator.store.datasource.list")
+    async def list_for_tenant(self, tenant_id: str) -> list[TenantDatasource]:
+        """All definitions for one tenant, in datasource_id order."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await DatasourceCatalogRepository(session).list_for_tenant(tenant_id)
+
+    @traced("operator.store.datasource.delete")
+    @timed("operator.store.datasource.delete")
+    async def delete(self, tenant_id: str, datasource_id: str) -> bool:
+        """Remove one definition. False when absent; idempotent."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            removed = await DatasourceCatalogRepository(session).delete(tenant_id, datasource_id)
+            await session.commit()
+        logger.info(
+            "datasource catalog deleted tenant_id=%s datasource_id=%s",
+            tenant_id,
+            datasource_id,
+        )
+        return removed
+
+    @traced("operator.store.datasource.verify")
+    @timed("operator.store.datasource.verify")
+    async def set_verified(
+        self, tenant_id: str, datasource_id: str, verified: bool
+    ) -> TenantDatasource | None:
+        """Flip verified after a probe. None when never defined."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            stored = await DatasourceCatalogRepository(session).set_verified(
+                tenant_id, datasource_id, verified
+            )
+            await session.commit()
+        logger.info(
+            "datasource catalog verified tenant_id=%s datasource_id=%s verified=%s",
+            tenant_id,
+            datasource_id,
+            verified,
+        )
+        return stored
+
 
 class DbCredentialStore:
     """Encrypted credentials over the metadata database. Bytes stay inside."""
@@ -265,7 +664,12 @@ class DbCredentialStore:
     async def put(
         self, tenant_id: str, name: str, provider: str, plaintext: bytes, scopes: tuple[str, ...]
     ) -> None:
-        """Encrypt under the tenant key and upsert. Replays rotate in place."""
+        """Encrypt under the tenant key and upsert. Replays rotate in place.
+
+        Db provider rows are sealed KV path pointers written by the Bao
+        router after the DSN lands in Bao; the fail-closed signal for direct
+        db submits is supports_provider, enforced before any put.
+        """
         if not plaintext:
             raise ValueError("refusing to store empty credential")
         async with self._pool.session(DatabaseName.METADATA) as session:
@@ -276,6 +680,10 @@ class DbCredentialStore:
             await session.commit()
         logger.info("credential stored tenant_id=%s name=%s", tenant_id, name)
 
+    def supports_provider(self, provider: str) -> bool:
+        """Envelope takes github tokens; db secrets fail closed to the Bao router."""
+        return provider != "db"
+
     async def fetch_material(self, tenant_id: str, name: str) -> StoredSecret | None:
         """Ciphertext plus key for one credential. None on absence."""
         async with self._pool.session(DatabaseName.METADATA) as session:
@@ -285,12 +693,36 @@ class DbCredentialStore:
             key = await KeyRepository(session).get_or_create(tenant_id)
             return StoredSecret(ciphertext=bytes(row.ciphertext), key=key)
 
+    @traced("operator.store.credential.provider")
+    @timed("operator.store.credential.provider")
+    async def provider_of(self, tenant_id: str, name: str) -> str | None:
+        """Provider tag for one active credential. None on absence or revocation."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            row = await CredentialRepository(session).get(tenant_id, name)
+            if row is None:
+                return None
+            logger.debug("credential provider read tenant_id=%s name=%s", tenant_id, name)
+            return row.provider
+
     async def fetch_plaintext(self, tenant_id: str, name: str) -> bytes | None:
         """Decrypt one credential for in-memory use. None on absence."""
         material = await self.fetch_material(tenant_id, name)
         if material is None:
             return None
         return unseal(material.ciphertext, material.key)
+
+    @traced("operator.store.credential.summaries")
+    @timed("operator.store.credential.summaries")
+    async def list_summaries(self, tenant_id: str) -> list[CredentialSummary]:
+        """Active credential descriptors. Values never leave the store."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            rows = await CredentialRepository(session).list_for_tenant(tenant_id)
+        return [
+            CredentialSummary(
+                name=row.name, provider=row.provider, scopes=tuple(row.scopes_observed)
+            )
+            for row in rows
+        ]
 
     @traced("operator.store.credential.revoke")
     @timed("operator.store.credential.revoke")
@@ -310,6 +742,34 @@ class DbCredentialStore:
         async with self._pool.session(DatabaseName.METADATA) as session:
             rows = await CredentialRepository(session).list_for_tenant(tenant_id)
         return [row.name for row in rows]
+
+
+class DbOperatorSecretStore:
+    """Operator-scoped secrets (OIDC client secret). Bytes stay inside."""
+
+    def __init__(self, pool: EnginePool) -> None:
+        self._pool = pool
+
+    @traced("operator.store.operator_secret.put")
+    @timed("operator.store.operator_secret.put")
+    async def put(self, operator_id: str, name: str, plaintext: bytes) -> None:
+        """Encrypt under the operator key and upsert. Replays rotate in place."""
+        if not plaintext:
+            raise ValueError("refusing to store empty secret")
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            key = await OperatorKeyRepository(session).get_or_create(operator_id)
+            await OperatorSecretRepository(session).put(operator_id, name, seal(plaintext, key))
+            await session.commit()
+        logger.info("operator secret stored operator_id=%s name=%s", operator_id, name)
+
+    async def fetch_plaintext(self, operator_id: str, name: str) -> bytes | None:
+        """Decrypt one secret for in-memory use. None on absence."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            row = await OperatorSecretRepository(session).get(operator_id, name)
+            if row is None:
+                return None
+            key = await OperatorKeyRepository(session).get_or_create(operator_id)
+            return unseal(bytes(row.ciphertext), key)
 
 
 class DbChangeStore:
@@ -373,6 +833,31 @@ class DbChangeStore:
         """Open records older than the cutoff. Feeds the janitor, never advances."""
         async with self._pool.session(DatabaseName.METADATA) as session:
             return await ChangeRepository(session).stuck_records(tenant_id, older_than)
+
+
+class DbSignupStore:
+    """Empty-state bootstrap. Operator plus root credential, nothing else."""
+
+    def __init__(self, pool: EnginePool) -> None:
+        self._pool = pool
+
+    @traced("operator.store.signup")
+    @timed("operator.store.signup")
+    async def signup(
+        self,
+        operator: Operator,
+        root_salt_hex: str,
+        root_hash_hex: str,
+    ) -> None:
+        """Create the operator row and its root credential together."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            await OperatorRepository(session).put(operator)
+            operator_row = await session.get(OperatorRow, operator.id)
+            assert operator_row is not None
+            operator_row.password_salt = root_salt_hex
+            operator_row.password_hash = root_hash_hex
+            await session.commit()
+        logger.info("estate bootstrapped operator_id=%s", operator.id)
 
 
 def build_db_secret_store(pool: EnginePool) -> DbSecretStore:

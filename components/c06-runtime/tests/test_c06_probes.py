@@ -236,3 +236,82 @@ def test_builders_return_ports() -> None:
     search_runner = build_search_probe_runner(_OkSearch())  # type: ignore[arg-type]
     assert isinstance(db_runner, ProbePort)
     assert isinstance(search_runner, ProbePort)
+
+
+def test_oracle_tcps_args_builds_descriptor() -> None:
+    """TCPS DSNs translate to a real descriptor with coerced driver flags."""
+    from inquest.runtime.db import oracle_tcps_connect_args
+
+    args = oracle_tcps_connect_args(
+        "oracle+oracledb://u:p%40ss@db.internal:1575/svc?protocol=tcps&ssl_server_dn_match=false"
+    )
+    assert args is not None
+    assert args["dsn"] == "tcps://db.internal:1575/svc"
+    assert args["user"] == "u"
+    assert args["password"] == "p@ss"
+    assert args["ssl_server_dn_match"] is False
+
+
+def test_oracle_tcps_args_defaults() -> None:
+    """Port, service fallback, and DN-match default behave; plain DSNs pass."""
+    from inquest.runtime.db import oracle_tcps_connect_args
+
+    assert oracle_tcps_connect_args("oracle+oracledb://u:p@db.internal:1521/svc") is None
+    args = oracle_tcps_connect_args(
+        "oracle+oracledb://u:p@db.internal/?service_name=svc&protocol=TCPS"
+    )
+    assert args is not None
+    assert args["dsn"] == "tcps://db.internal:1521/svc"
+    assert "ssl_server_dn_match" not in args
+    truthy = oracle_tcps_connect_args(
+        "oracle+oracledb://u:p@db.internal/svc?protocol=tcps&ssl_server_dn_match=yes"
+    )
+    assert truthy is not None
+    assert truthy["ssl_server_dn_match"] is True
+
+
+def test_create_oracle_engine_plain_passthrough() -> None:
+    """Non-TCPS DSNs reach create_engine byte-identical."""
+    from inquest.runtime.db import create_oracle_engine
+
+    engine = create_oracle_engine("oracle+oracledb://u:p@db.internal:1521/svc")
+    assert str(engine.url) == "oracle+oracledb://u:***@db.internal:1521/svc"
+
+
+def test_create_oracle_engine_tcps_rebuilds_url() -> None:
+    """TCPS DSNs become a bare URL with the descriptor in connect args."""
+    from inquest.runtime.db import create_oracle_engine
+
+    engine = create_oracle_engine("oracle+oracledb://u:p@db.internal:1575/svc?protocol=tcps")
+    assert str(engine.url) == "oracle+oracledb://"
+
+
+def test_dsn_connection_metadata_returns_host_port_database() -> None:
+    """Stored DSNs reduce to non-secret metadata; userinfo never surfaces."""
+    from inquest.runtime.db import dsn_connection_metadata
+
+    assert dsn_connection_metadata(
+        "oracle+oracledb://u:p%40ss@db.internal:1575/svc?protocol=tcps"
+    ) == ("db.internal", "1575", "svc", True)
+    assert dsn_connection_metadata("postgresql+asyncpg://u:p@db.internal:5432/billing") == (
+        "db.internal",
+        "5432",
+        "billing",
+        False,
+    )
+    assert dsn_connection_metadata("oracle+oracledb://u:p@db.internal/svc") == (
+        "db.internal",
+        "1521",
+        "svc",
+        False,
+    )
+
+
+def test_dsn_connection_metadata_rejects_unusable_shapes() -> None:
+    """Missing host, database, or known scheme refuses instead of guessing."""
+    from inquest.runtime.db import dsn_connection_metadata
+
+    assert dsn_connection_metadata("oracle+oracledb://u:p@/svc") is None
+    assert dsn_connection_metadata("oracle+oracledb://u:p@db.internal:1521/") is None
+    assert dsn_connection_metadata("mysql://u:p@db.internal:3306/shop") is None
+    assert dsn_connection_metadata("not a dsn") is None

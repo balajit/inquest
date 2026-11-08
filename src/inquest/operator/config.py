@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import SettingsConfigDict
 
 from inquest.foundation.config import InquestBaseSettings
@@ -27,6 +27,19 @@ class OperatorConfig(InquestBaseSettings):
     )
     fact_auto_admit: float = Field(
         default=0.9, ge=0.0, le=1.0, description="Auto-admit band for learned facts."
+    )
+    session_secret: SecretStr | None = Field(
+        default=None,
+        description="HMAC key for session/pre-auth tickets. Ephemeral per boot when unset.",
+    )
+    session_ttl_s: int = Field(
+        default=28800, ge=60, description="Session cookie lifetime in seconds."
+    )
+    ticket_ttl_s: int = Field(
+        default=300, ge=60, description="Pre-auth and signup-claim ticket lifetime in seconds."
+    )
+    signin_rate_per_minute: int = Field(
+        default=30, ge=1, description="Signin/signup attempts allowed per minute."
     )
 
 

@@ -67,6 +67,24 @@ def test_fixture_project_counts() -> None:
     assert result.db_operations == []
 
 
+_SQL_CLASS = """package com.example.shop.store;
+
+public class Queries {
+    public static final String LATEST = "update latest status";
+    public static final String BEST = "select the best option";
+    public String real(String id) {
+        return "update shop set status = ? where id = " + id;
+    }
+}
+"""
+
+
+def test_prose_starting_with_sql_keywords_is_not_sql() -> None:
+    """Log-like strings never become table edges, however they begin."""
+    _, _, operations = _resolve([("Queries.java", _SQL_CLASS)])
+    assert [operation.table_ref.table_name for operation in operations] == ["shop"]
+
+
 def test_interface_receiver_resolves_partial_to_interface() -> None:
     """Dynamic dispatch through ProductRepository stays PARTIAL on the interface."""
     calls, _, _ = _resolve([(doc.path, doc.text) for doc in _project_documents()])

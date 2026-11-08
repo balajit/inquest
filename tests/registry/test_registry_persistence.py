@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+from pydantic import ValidationError
+
 from inquest.foundation.persistence import DatabaseName, EnginePool, InvestigationsBase
 from inquest.registry.assembly import onboard_repository
+from inquest.registry.persistence.models import RepositoryRegistryRow
+from inquest.registry.persistence.repositories import RegistryRowError
 from inquest.registry.persistence.stores import DbRepositoryRegistryStore
 
 
@@ -95,6 +100,96 @@ def test_list_orders_by_repo_and_scopes_tenant() -> None:
             )
             rows = await store.list_for_tenant("t")
             assert [row.repo_root for row in rows] == ["shop/a", "shop/b"]
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_legacy_empty_scope_row_fails_closed_naming_the_row() -> None:
+    """A row predating the scope contract is skipped by lists, named by gets."""
+
+    async def scenario() -> None:
+        pool = _pool()
+        try:
+            await _setup(pool)
+            async with pool.session(DatabaseName.INVESTIGATIONS) as session:
+                session.add(
+                    RepositoryRegistryRow(
+                        tenant_id="t",
+                        repo_root="shop/legacy",
+                        name="legacy",
+                        services=["legacy-service"],
+                        external_services=[],
+                        datasources=[],
+                        owns=[],
+                        aliases=[],
+                        exposed_paths=[],
+                    )
+                )
+                await session.commit()
+            store = DbRepositoryRegistryStore(pool)
+            rows = await store.list_for_tenant("t")
+            assert rows == []
+            with pytest.raises(RegistryRowError, match="tenant_id=t"):
+                await store.get("t", "shop/legacy")
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_record_round_trips_datasource_schemas_and_ignores() -> None:
+    """Datasource mappings and explicit ignores persist per repo."""
+
+    async def scenario() -> None:
+        pool = _pool()
+        try:
+            await _setup(pool)
+            store = DbRepositoryRegistryStore(pool)
+            entry = onboard_repository(
+                "t",
+                "shop/checkout",
+                "checkout",
+                ("checkout-handler",),
+                ("checkout",),
+                "Takes payment for orders.",
+                (),
+                datasource_schemas={"billing": ["public", "private"]},
+                ignored_findings=("unbound-datasource",),
+            )
+            await store.record(entry)
+            fetched = await store.get("t", "shop/checkout")
+            assert fetched is not None
+            assert fetched.datasource_schemas == {"billing": ["private", "public"]}
+            assert fetched.ignored_findings == ("unbound-datasource",)
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_record_rejects_blank_datasource_mapping() -> None:
+    """Blank datasource ids or schemas fail closed at write time."""
+
+    async def scenario() -> None:
+        pool = _pool()
+        try:
+            await _setup(pool)
+            store = DbRepositoryRegistryStore(pool)
+            with pytest.raises(ValidationError):
+                await store.record(
+                    onboard_repository(
+                        "t",
+                        "shop/bad",
+                        "bad",
+                        ("svc",),
+                        ("db",),
+                        "",
+                        (),
+                        datasource_schemas={"": ["public"]},
+                    )
+                )
         finally:
             await pool.dispose()
 

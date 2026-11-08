@@ -23,6 +23,12 @@ logger = get_logger(__name__)
 _MAX_SCAN_FILES = 2000
 """Probe walk bound. Counts beyond this truncate with an explicit flag."""
 
+_MAX_SCAN_CONFIGS = 32
+"""Config files parsed for datasource detection. Counted, never all of them."""
+
+_MAX_CONFIG_BYTES = 65536
+"""Per-config-file read cap. Larger files are skipped, never truncated mid-parse."""
+
 _CATEGORY_SUFFIXES: dict[str, str] = {
     ".properties": "config:properties",
     ".yaml": "config:yaml",
@@ -90,6 +96,7 @@ class CapabilityDescriptor(BaseModel):
     servers: tuple[str, ...] = Field(default=(), description="spring-mvc, fastapi, ...")
     clients: tuple[str, ...] = Field(default=(), description="feign, httpx, ...")
     config_formats: tuple[str, ...] = Field(default=(), description="properties, yaml, ...")
+    datasources: tuple[str, ...] = Field(default=(), description="postgresql, oracle, ..., redis.")
     ddl_dialects: tuple[str, ...] = Field(default=(), description="generic-create-table, ...")
     doc_annotations: tuple[str, ...] = Field(default=(), description="springfox, ...")
     messaging: tuple[str, ...] = Field(default=(), description="empty today by honesty.")
@@ -107,6 +114,7 @@ class CapabilityRegistry(BaseModel):
     servers: tuple[str, ...] = Field(default=(), description="Union, sorted.")
     clients: tuple[str, ...] = Field(default=(), description="Union, sorted.")
     config_formats: tuple[str, ...] = Field(default=(), description="Union, sorted.")
+    datasources: tuple[str, ...] = Field(default=(), description="Union, sorted.")
     ddl_dialects: tuple[str, ...] = Field(default=(), description="Union, sorted.")
     doc_annotations: tuple[str, ...] = Field(default=(), description="Union, sorted.")
     messaging: tuple[str, ...] = Field(default=(), description="Union, sorted.")
@@ -125,6 +133,13 @@ class RepoCapabilityReport(BaseModel):
     truncated: bool = Field(default=False, description="Walk stopped at the cap.")
     languages: tuple[str, ...] = Field(default=(), description="Suffix-mapped, sorted unique.")
     config_formats: tuple[str, ...] = Field(default=(), description="Detected config kinds.")
+    datasource_kinds: tuple[str, ...] = Field(default=(), description="Detected database kinds.")
+    jndi_datasources: tuple[str, ...] = Field(
+        default=(), description="JNDI datasource names from Spring XML and config."
+    )
+    datasources_unrecognized: tuple[str, ...] = Field(
+        default=(), description="Unmapped scheme tokens from datasource-shaped keys."
+    )
     build_files: int = Field(default=0, ge=0, description="pom/gradle/package.json/go.mod/....")
     container_files: int = Field(
         default=0, ge=0, description="Dockerfile/compose/k8s/helm/terraform."
@@ -139,7 +154,9 @@ class CoverageVerdict(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    category: str = Field(description="languages, config, build, container, ci, ddl, migrations.")
+    category: str = Field(
+        description="languages, config, build, container, ci, ddl, migrations, datasources."
+    )
     status: str = Field(description="supported, visible-unparsed, or absent.")
     detail: str = Field(default="", description="Counts and which side is missing.")
 
@@ -172,6 +189,7 @@ def _merge(
         servers=union("servers"),
         clients=union("clients"),
         config_formats=union("config_formats"),
+        datasources=union("datasources"),
         ddl_dialects=union("ddl_dialects"),
         doc_annotations=union("doc_annotations"),
         messaging=union("messaging"),
@@ -183,12 +201,16 @@ def build_registry() -> CapabilityRegistry:
     """Aggregate every extractor's SUPPORTS. Adding support means adding the extractor."""
     from inquest.code_intel import resources, tables
     from inquest.code_intel.java import boundary as java_boundary
+    from inquest.code_intel.java import db_mapping as java_db_mapping
     from inquest.code_intel.python import boundary as python_boundary
+    from inquest.code_intel.python import db_mapping as python_db_mapping
 
     return _merge(
         (
             ("inquest.code_intel.java.boundary", java_boundary.SUPPORTS),
+            ("inquest.code_intel.java.db_mapping", java_db_mapping.SUPPORTS),
             ("inquest.code_intel.python.boundary", python_boundary.SUPPORTS),
+            ("inquest.code_intel.python.db_mapping", python_db_mapping.SUPPORTS),
             ("inquest.code_intel.resources", resources.SUPPORTS),
             ("inquest.code_intel.tables", tables.SUPPORTS),
         )
@@ -233,6 +255,8 @@ def scan_repo_capabilities(root: Path, max_files: int = _MAX_SCAN_FILES) -> Repo
     build_files = container_files = ci_files = ddl_files = migration_dirs = 0
     seen = skipped = 0
     seen_migration_dirs: set[str] = set()
+    config_candidates: list[str] = []
+    xml_candidates: list[str] = []
     truncated = False
     walked: list[str] = []
     for path in sorted(root.rglob("*")):
@@ -252,6 +276,10 @@ def scan_repo_capabilities(root: Path, max_files: int = _MAX_SCAN_FILES) -> Repo
             languages.add(kind.split(":", 1)[1])
         elif kind.startswith("config:"):
             configs.add(kind.split(":", 1)[1])
+            if kind in ("config:properties", "config:yaml"):
+                config_candidates.append(rel)
+            elif kind == "config:xml":
+                xml_candidates.append(rel)
         elif kind == "build":
             build_files += 1
         elif kind == "container":
@@ -265,13 +293,16 @@ def scan_repo_capabilities(root: Path, max_files: int = _MAX_SCAN_FILES) -> Repo
             if head not in seen_migration_dirs:
                 seen_migration_dirs.add(head)
                 migration_dirs += 1
+    datasource_kinds, datasources_unknown = _detect_config_datasources(root, config_candidates)
+    jndi_names = _detect_jndi_names(root, xml_candidates, config_candidates)
     digest = hashlib.sha256(_canonical(sorted(walked)).encode("utf-8")).hexdigest()[:16]
     logger.debug(
-        "repo scan root=%s seen=%d skipped=%d truncated=%s",
+        "repo scan root=%s seen=%d skipped=%d truncated=%s datasources=%d",
         root.name,
         seen,
         skipped,
         truncated,
+        len(datasource_kinds),
     )
     return RepoCapabilityReport(
         repo_root=root.name,
@@ -281,12 +312,103 @@ def scan_repo_capabilities(root: Path, max_files: int = _MAX_SCAN_FILES) -> Repo
         truncated=truncated,
         languages=tuple(sorted(languages)),
         config_formats=tuple(sorted(configs)),
+        datasource_kinds=datasource_kinds,
+        datasources_unrecognized=datasources_unknown,
+        jndi_datasources=jndi_names,
         build_files=build_files,
         container_files=container_files,
         ci_files=ci_files,
         ddl_files=ddl_files,
         migration_dirs=migration_dirs,
     )
+
+
+def _detect_config_datasources(
+    root: Path, candidates: list[str]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Parse bounded config files for datasource kinds. Values never leave here.
+
+    Only kinds and key names flow out; connection strings, hosts, and secrets
+    stay in the file they were read from. Unreadable or oversized files count
+    as skipped, never as errors.
+    """
+    from inquest.code_intel.resources import (
+        detect_datasources,
+        parse_properties,
+        parse_yaml,
+    )
+
+    pairs: list[tuple[str, str]] = []
+    parsed = 0
+    for rel in sorted(candidates):
+        if parsed >= _MAX_SCAN_CONFIGS:
+            break
+        path = root / rel
+        try:
+            if path.stat().st_size > _MAX_CONFIG_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="strict")
+        except (OSError, ValueError):
+            continue
+        parsed += 1
+        if rel.endswith(".properties"):
+            pairs.extend((key, value) for key, value, _ in parse_properties(text))
+        else:
+            pairs.extend(
+                (key, "" if value is None else str(value)) for key, value in parse_yaml(text)
+            )
+    findings, unknown = detect_datasources(pairs)
+    kinds = tuple(sorted({finding.kind for finding in findings if finding.kind != "jndi"}))
+    return kinds, unknown
+
+
+def _detect_jndi_names(root: Path, xml: list[str], configs: list[str]) -> tuple[str, ...]:
+    """JNDI datasource names from Spring XML and config keys. Names only."""
+    import re
+
+    from inquest.code_intel.resources import find_jndi_lookups, parse_properties, parse_yaml
+
+    pattern = re.compile(r"(?:jndi[-_]?name|jndiName)\s*[:=]\s*(\S+)")
+    names: set[str] = set()
+    parsed = 0
+    for rel in sorted(xml):
+        if parsed >= _MAX_SCAN_CONFIGS:
+            break
+        path = root / rel
+        try:
+            if path.stat().st_size > _MAX_CONFIG_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="strict")
+        except (OSError, ValueError):
+            continue
+        parsed += 1
+        names.update(find_jndi_lookups(text))
+    for rel in sorted(configs):
+        if parsed >= _MAX_SCAN_CONFIGS * 2:
+            break
+        path = root / rel
+        try:
+            if path.stat().st_size > _MAX_CONFIG_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="strict")
+        except (OSError, ValueError):
+            continue
+        parsed += 1
+        if rel.endswith(".properties"):
+            pairs = [(key, value) for key, value, _ in parse_properties(text)]
+        else:
+            pairs = [
+                (str(key), "" if value is None else str(value)) for key, value in parse_yaml(text)
+            ]
+        for key, value in pairs:
+            if "jndi" not in key.lower():
+                continue
+            match = pattern.search(f"{key}={value}")
+            if match:
+                cleaned = match.group(1).strip().strip("\"'")
+                if cleaned:
+                    names.add(cleaned)
+    return tuple(sorted(names))
 
 
 def check_coverage(
@@ -311,8 +433,29 @@ def check_coverage(
         _count_verdict("ci", report.ci_files, False),
         _count_verdict("ddl", report.ddl_files, bool(registry.ddl_dialects)),
         _count_verdict("migrations", report.migration_dirs, False),
+        _datasource_verdict(report, registry),
     ]
     return tuple(verdicts)
+
+
+def _datasource_verdict(
+    report: RepoCapabilityReport, registry: CapabilityRegistry
+) -> CoverageVerdict:
+    """Recognized kinds are supported; unknown schemes are visible-unparsed gaps."""
+    if report.datasources_unrecognized:
+        return CoverageVerdict(
+            category="datasources",
+            status="visible-unparsed",
+            detail=f"unmapped: {','.join(report.datasources_unrecognized)}",
+        )
+    if report.datasource_kinds:
+        supported = [kind for kind in report.datasource_kinds if kind in set(registry.datasources)]
+        return CoverageVerdict(
+            category="datasources",
+            status="supported",
+            detail=f"kinds: {','.join(supported)}",
+        )
+    return CoverageVerdict(category="datasources", status="absent", detail="no indicators")
 
 
 def _category_verdict(category: str, covered: list[str], uncovered: list[str]) -> CoverageVerdict:

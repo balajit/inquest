@@ -34,9 +34,13 @@ def test_tenant_create_replays_and_archives() -> None:
         try:
             await _setup(pool)
             store = DbTenantStore(pool)
-            first = await store.create(Tenant(tenant_id="acme-billing"))
+            first = await store.create(Tenant(tenant_id="acme-billing", operator_id="op-1"))
             assert (await store.get("acme-billing")) == first
-            assert (await store.create(Tenant(tenant_id="acme-billing"))) == first
+            assert (
+                await store.create(Tenant(tenant_id="acme-billing", operator_id="op-1"))
+            ) == first
+            assert (await store.list_for_operator("op-1")) == [first]
+            assert (await store.list_for_operator("op-2")) == []
             assert (await store.get("acme-missing")) is None
             archived = await store.archive("acme-billing")
             assert archived is not None and archived.status == "archived"
@@ -56,9 +60,10 @@ def test_membership_grant_moves_default_and_revokes() -> None:
             await _setup(pool)
             users = DbUserStore(pool)
             memberships = DbMembershipStore(pool)
-            await users.ensure(OperatorUser(user_id="u-1"))
+            await users.ensure(OperatorUser(user_id="u-1", operator_id="op-1"))
             assert (await users.get("u-1")) is not None
             assert (await users.get("u-9")) is None
+            assert [row.user_id for row in await users.list_for_operator("op-1")] == ["u-1"]
             await memberships.grant(
                 Membership(
                     tenant_id="acme-a",
@@ -88,6 +93,43 @@ def test_membership_grant_moves_default_and_revokes() -> None:
             assert derive_standing("u-1", tuple(remaining)).memberships == 0
             scoped = await memberships.list_for_tenant("acme-b")
             assert all(row.tenant_id == "acme-b" for row in scoped)
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_datasource_catalog_round_trips() -> None:
+    """Shared datasource definitions upsert, verify, and delete by name."""
+
+    async def scenario() -> None:
+        from inquest.operator.datasources import TenantDatasource
+        from inquest.operator.persistence.stores import DbDatasourceCatalogStore
+
+        pool = _pool()
+        try:
+            await _setup(pool)
+            await DbTenantStore(pool).create(Tenant(tenant_id="acme-shop", operator_id="op-1"))
+            store = DbDatasourceCatalogStore(pool)
+            await store.put(
+                TenantDatasource(
+                    tenant_id="acme-shop",
+                    datasource_id="billing",
+                    credential="db-token",
+                    schemas=("public",),
+                )
+            )
+            fetched = await store.get("acme-shop", "billing")
+            assert fetched is not None and fetched.verified is False
+            assert [row.datasource_id for row in await store.list_for_tenant("acme-shop")] == [
+                "billing"
+            ]
+            assert await store.get("acme-shop", "ghost") is None
+            verified = await store.set_verified("acme-shop", "billing", True)
+            assert verified is not None and verified.verified is True
+            assert await store.delete("acme-shop", "billing") is True
+            assert await store.delete("acme-shop", "billing") is False
+            assert await store.list_for_tenant("acme-shop") == []
         finally:
             await pool.dispose()
 

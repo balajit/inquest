@@ -559,6 +559,76 @@ def link_tables(request: CodeTableLinkRequest) -> CodeTableLinkResult:
     return CodeTableLinkResult(tables=tables, linked=linked, unlinked_tables=sorted(unlinked))
 
 
+class KeyTableRank(BaseModel):
+    """One ranked key table for the agent. Advisory only, never admissibility."""
+
+    model_config = ConfigDict(frozen=True)
+
+    table: TableRef = Field(description="Ranked table identity.")
+    score: float = Field(description="Hub plus calls plus owns seed, row-dampened.")
+    reasons: tuple[str, ...] = Field(default=(), description="Firing signals, e.g. hub:call.")
+
+
+def rank_key_tables(
+    tables: list[TableSchema],
+    operations: list[DbOperationRef],
+    owns: tuple[str, ...] = (),
+    row_counts: dict[str, int] | None = None,
+) -> list[KeyTableRank]:
+    """Rank key tables for the agent from hub shape plus profile owns.
+
+    Score is code fan-in plus inbound foreign keys plus an owns seed, with
+    outbound keys at half weight; link tables halve again. Tables the live
+    database reports as empty drop to half score but stay in the list: a
+    zero-row table still counts as a reference. Ties break by table name.
+    """
+    logger.debug(
+        "key-table ranking requested table_count=%d operation_count=%d owns=%d",
+        len(tables),
+        len(operations),
+        len(owns),
+    )
+    inbound: dict[str, int] = {}
+    for schema in tables:
+        for foreign in schema.foreign_keys:
+            parent = _match_table(tables, foreign.ref_table)
+            if parent is not None:
+                inbound[parent.table_ref.table_name] = (
+                    inbound.get(parent.table_ref.table_name, 0) + 1
+                )
+    code_hits: dict[str, int] = {}
+    for operation in operations:
+        matched = _match_table(tables, operation.table_ref.table_name)
+        if matched is not None:
+            name = matched.table_ref.table_name
+            code_hits[name] = code_hits.get(name, 0) + 1
+    owned = {name.lower() for name in owns}
+    counts = row_counts or {}
+    ranked: list[KeyTableRank] = []
+    for schema in tables:
+        name = schema.table_ref.table_name
+        reasons: list[str] = []
+        fan_in = code_hits.get(name, 0) + inbound.get(name, 0)
+        if code_hits.get(name, 0):
+            reasons.append(f"call:{code_hits[name]}")
+        if inbound.get(name, 0):
+            reasons.append(f"hub:{inbound[name]}")
+        seed = 2.0 if name.lower() in owned else 0.0
+        if seed:
+            reasons.append("owns")
+        score = fan_in + 0.5 * len(schema.foreign_keys) + seed
+        link = is_link_table(schema)
+        if link:
+            score *= 0.5
+            reasons.append("link-table")
+        if name in counts and counts[name] == 0:
+            score *= 0.5
+            reasons.append("zero-rows")
+        ranked.append(KeyTableRank(table=schema.table_ref, score=score, reasons=tuple(reasons)))
+    ranked.sort(key=lambda entry: (-entry.score, entry.table.table_name))
+    return ranked
+
+
 class CodeTableLinkService:
     """Table-link port implementation. Parsing and linking are in-memory."""
 
@@ -590,11 +660,13 @@ __all__ = [
     "CodeTableLinkRequest",
     "CodeTableLinkResult",
     "CodeTableLinkService",
+    "KeyTableRank",
     "SUPPORTS",
     "is_link_table",
     "link_tables",
     "parse_ddl",
     "rank_hubs",
+    "rank_key_tables",
 ]
 
 

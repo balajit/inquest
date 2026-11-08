@@ -7,9 +7,13 @@ tables; this package holds shapes, ports, and builders.
 from inquest.operator.applications import (
     ApplicationProfile,
     ApplicationRepoResolver,
+    DatasourceBinding,
     Finding,
+    decode_binding,
+    encode_binding,
     union_services,
     validate_application,
+    validate_bindings,
 )
 from inquest.operator.changes import record_change
 from inquest.operator.config import OperatorConfig
@@ -51,6 +55,7 @@ __all__ = [
     "AccessReason",
     "ApplicationProfile",
     "ApplicationRepoResolver",
+    "DatasourceBinding",
     "Finding",
     "GitHubClient",
     "GitHubError",
@@ -73,7 +78,9 @@ __all__ = [
     "build_operator_services",
     "canonical_shape",
     "check_row_tenant",
+    "decode_binding",
     "derive_standing",
+    "encode_binding",
     "mint_revision",
     "receive_token",
     "record_change",
@@ -82,5 +89,6 @@ __all__ = [
     "transition_record",
     "union_services",
     "validate_application",
+    "validate_bindings",
     "verify_stored",
 ]

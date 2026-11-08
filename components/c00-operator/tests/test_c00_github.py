@@ -75,9 +75,13 @@ def test_org_and_repo_enumeration() -> None:
                 ],
             }
         )
-        (org,) = await client.list_orgs(_TOKEN)
+        (orgs, orgs_truncated) = await client.list_orgs(_TOKEN)
+        assert orgs_truncated is False
+        (org,) = orgs
         assert org.login == "acme"
-        (repo,) = await client.list_repos(_TOKEN, "acme")
+        (repos, repos_truncated) = await client.list_repos(_TOKEN, "acme")
+        assert repos_truncated is False
+        (repo,) = repos
         assert repo.full_name == "acme/checkout"
         assert repo.default_branch == "main"
         assert repo.private is True
@@ -96,8 +100,9 @@ def test_pagination_caps_and_stops() -> None:
             return httpx.Response(200, json=[{"login": "acme"}])
 
         client = GitHubClient(client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-        orgs = await client.list_orgs(_TOKEN)
+        (orgs, truncated) = await client.list_orgs(_TOKEN)
         assert len(orgs) == 1
+        assert truncated is False
         assert seen[0].endswith("per_page=100")
 
     asyncio.run(scenario())

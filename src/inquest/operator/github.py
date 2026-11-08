@@ -47,6 +47,7 @@ class GitHubRepo(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     full_name: str = Field(description="org/repo.")
+    remote_id: str = Field(default="", description="Provider repo id, transfer-stable.")
     default_branch: str = Field(default="", description="Default branch name.")
     private: bool = Field(default=False, description="Visibility flag.")
 
@@ -69,12 +70,18 @@ class GitHubClient:
         self._timeout_s = timeout_s
 
     def _headers(self, token: SecretStr) -> dict[str, str]:
-        """Authorization header built per call, never persisted."""
-        return {
-            "authorization": f"Bearer {token.get_secret_value()}",
+        """Authorization header built per call, never persisted.
+
+        An empty token sends no Authorization header, so public resources
+        stay reachable without a credential. Anything else authenticates.
+        """
+        headers = {
             "accept": "application/vnd.github+json",
             "x-github-api-version": "2022-11-28",
         }
+        if token.get_secret_value():
+            headers["authorization"] = f"Bearer {token.get_secret_value()}"
+        return headers
 
     @traced("operator.github.verify")
     @timed("operator.github.verify")
@@ -156,23 +163,24 @@ class GitHubClient:
 
     @traced("operator.github.orgs")
     @timed("operator.github.orgs")
-    async def list_orgs(self, token: SecretStr) -> tuple[GitHubOrg, ...]:
+    async def list_orgs(self, token: SecretStr) -> tuple[tuple[GitHubOrg, ...], bool]:
         """Orgs the token can see. Names only, capped and counted."""
         rows, truncated = await self._paged(token, "/user/orgs")
         orgs = tuple(
             GitHubOrg(login=str(item.get("login", ""))) for item in rows if item.get("login")
         )
         logger.debug("github orgs listed count=%d truncated=%s", len(orgs), truncated)
-        return orgs
+        return orgs, truncated
 
     @traced("operator.github.repos")
     @timed("operator.github.repos")
-    async def list_repos(self, token: SecretStr, org: str) -> tuple[GitHubRepo, ...]:
+    async def list_repos(self, token: SecretStr, org: str) -> tuple[tuple[GitHubRepo, ...], bool]:
         """Repos under one org. Identity plus branch, never contents."""
         rows, truncated = await self._paged(token, f"/orgs/{org}/repos")
         repos = tuple(
             GitHubRepo(
                 full_name=str(item.get("full_name", "")),
+                remote_id=str(item.get("id", "")),
                 default_branch=str(item.get("default_branch", "")),
                 private=bool(item.get("private", False)),
             )
@@ -185,7 +193,7 @@ class GitHubClient:
             len(repos),
             truncated,
         )
-        return repos
+        return repos, truncated
 
 
 __all__ = ["GitHubClient", "GitHubError", "GitHubIdentity", "GitHubOrg", "GitHubRepo"]

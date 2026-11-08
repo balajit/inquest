@@ -8,6 +8,12 @@ modules import shared scaffolding from generic modules.
 """
 
 from inquest.code_intel.config import CodeIntelligenceConfig
+from inquest.code_intel.db_mapping import (
+    DbMappingFinding,
+    DbMappingKind,
+    DbTouchpointProposal,
+    build_proposal,
+)
 from inquest.code_intel.facts import (
     CallEdge,
     CodeFactsDocument,
@@ -32,6 +38,12 @@ from inquest.code_intel.graph import (
     GraphEdgeKind,
     assemble_graph,
 )
+from inquest.code_intel.java.db_mapping import (
+    JavaDbMappingDocument,
+    JavaDbMappingRequest,
+    JavaDbMappingResult,
+    extract_java_mappings,
+)
 from inquest.code_intel.lines import count_lines, split_lines
 from inquest.code_intel.model import (
     CodeHit,
@@ -49,6 +61,12 @@ from inquest.code_intel.model import (
     content_key_for,
 )
 from inquest.code_intel.parse import OversizedSource, ParseOutcome, parse_source
+from inquest.code_intel.python.db_mapping import (
+    PythonDbMappingDocument,
+    PythonDbMappingRequest,
+    PythonDbMappingResult,
+    extract_python_mappings,
+)
 from inquest.code_intel.search import (
     CodeSearchDocument,
     CodeSearchPort,
@@ -65,10 +83,12 @@ from inquest.code_intel.tables import (
     CodeTableLinkRequest,
     CodeTableLinkResult,
     CodeTableLinkService,
+    KeyTableRank,
     is_link_table,
     link_tables,
     parse_ddl,
     rank_hubs,
+    rank_key_tables,
 )
 from inquest.code_intel.tokenizer import query_terms, split_identifiers
 from inquest.code_intel.traversal import (
@@ -115,15 +135,25 @@ __all__ = [
     "CodeTraversalResult",
     "CodeTraversalService",
     "ColumnSchema",
+    "DbMappingFinding",
+    "DbMappingKind",
     "DbOperation",
     "DbOperationRef",
+    "DbTouchpointProposal",
     "FieldAccess",
     "ForeignKeyRef",
     "GraphEdgeKind",
+    "JavaDbMappingDocument",
+    "JavaDbMappingRequest",
+    "JavaDbMappingResult",
+    "KeyTableRank",
     "LanguageName",
     "OutcomeStatus",
     "OversizedSource",
     "ParseOutcome",
+    "PythonDbMappingDocument",
+    "PythonDbMappingRequest",
+    "PythonDbMappingResult",
     "RevisionScope",
     "SymbolKind",
     "SymbolRef",
@@ -132,8 +162,11 @@ __all__ = [
     "TraversalDirection",
     "UnsupportedLanguageError",
     "build_code_intelligence_services",
+    "build_proposal",
     "content_key_for",
     "count_lines",
+    "extract_java_mappings",
+    "extract_python_mappings",
     "is_link_table",
     "link_tables",
     "parse_ddl",
@@ -141,6 +174,7 @@ __all__ = [
     "assemble_graph",
     "query_terms",
     "rank_hubs",
+    "rank_key_tables",
     "resolve_facts",
     "search_documents",
     "split_identifiers",

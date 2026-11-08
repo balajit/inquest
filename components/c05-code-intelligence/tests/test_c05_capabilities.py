@@ -21,7 +21,9 @@ def test_registry_snapshot_pins_today_support() -> None:
     registry = build_registry()
     assert registry.modules == (
         "inquest.code_intel.java.boundary",
+        "inquest.code_intel.java.db_mapping",
         "inquest.code_intel.python.boundary",
+        "inquest.code_intel.python.db_mapping",
         "inquest.code_intel.resources",
         "inquest.code_intel.tables",
     )
@@ -37,6 +39,18 @@ def test_registry_snapshot_pins_today_support() -> None:
         "soap",
     )
     assert registry.config_formats == ("properties", "yaml")
+    assert registry.datasources == (
+        "cassandra",
+        "couchbase",
+        "dynamodb",
+        "elasticsearch",
+        "mongodb",
+        "mssql",
+        "mysql",
+        "oracle",
+        "postgresql",
+        "redis",
+    )
     assert registry.ddl_dialects == ("generic-create-table",)
     assert registry.doc_annotations == (
         "microprofile-openapi",
@@ -49,10 +63,25 @@ def test_registry_snapshot_pins_today_support() -> None:
         "column",
         "config-binding",
         "config-key",
+        "datasource",
+        "engine-url",
+        "entity-column",
+        "entity-table",
         "foreign-key",
+        "join-column",
+        "manager-query",
+        "mapper-statement",
+        "migration-table",
+        "model-column",
+        "model-table",
+        "persistence-unit",
+        "raw-sql",
+        "repository-table",
         "route",
         "server",
+        "settings-database",
         "table",
+        "template-sql",
     )
     assert len(registry.version) == 16
     assert build_registry().version == registry.version
@@ -88,6 +117,28 @@ def test_scan_reports_presence_not_understanding(tmp_path: Path) -> None:
     assert report.files_skipped == 1
     assert not report.truncated
     assert len(report.tree_digest) == 16
+
+
+def test_scan_finds_spring_jndi_lookups(tmp_path: Path) -> None:
+    """jee:jndi-lookup names and spring jndi keys surface as JNDI names."""
+    root = tmp_path / "shop"
+    (root / "META-INF").mkdir(parents=True)
+    (root / "META-INF" / "resources.xml").write_text(
+        "<beans>"
+        '<jee:jndi-lookup id="shop.DataSource" jndi-name="acme.corp.jdbc.ShoppingDataSource"/>\n'
+        '<jee:jndi-lookup id="shop.Cache" jndi-name="acme.corp.jdbc.CacheDataSource"/>'
+        "</beans>\n"
+    )
+    (root / "application.properties").write_text(
+        "spring.datasource.jndi-name=acme.corp.jdbc.LegacyDataSource\n"
+    )
+    report = scan_repo_capabilities(root)
+    assert report.jndi_datasources == (
+        "acme.corp.jdbc.CacheDataSource",
+        "acme.corp.jdbc.LegacyDataSource",
+        "acme.corp.jdbc.ShoppingDataSource",
+    )
+    assert report.datasource_kinds == ()
 
 
 def test_scan_is_deterministic_and_bounded(tmp_path: Path) -> None:
@@ -129,3 +180,120 @@ def test_coverage_verdicts_name_gaps_not_frameworks() -> None:
     assert verdicts["ci"].status == "absent"
     assert verdicts["ddl"].status == "supported"
     assert verdicts["migrations"].status == "visible-unparsed"
+    assert verdicts["datasources"].status == "absent"
+
+
+def _pairs(text: str) -> list[tuple[str, str]]:
+    from inquest.code_intel.resources import parse_properties
+
+    return [(key, value) for key, value, _ in parse_properties(text)]
+
+
+def test_detect_datasources_covers_ten_kinds() -> None:
+    """Every table row fires on its canonical signal; signals stay minimal."""
+    from inquest.code_intel.resources import detect_datasources
+
+    found, unknown = detect_datasources(
+        _pairs(
+            "spring.datasource.url=jdbc:postgresql://db:5432/shop\n"
+            "legacy.url=jdbc:oracle:thin:@db:1521/xe\n"
+            "warehouse.url=jdbc:mysql://db:3306/w\n"
+            "mssql.url=jdbc:sqlserver://db:1433;database=m\n"
+            "mongo.uri=mongodb://db:27017/app\n"
+            "couch.uri=couchbase://db/bucket\n"
+            "cache.url=redis://db:6379/0\n"
+        )
+        + [
+            ("app.dynamodb.table", "orders"),
+            ("app.cassandra.contact-points", "db1"),
+            ("app.elasticsearch.hosts", "db:9200"),
+            ("spring.datasource.driver-class-name", "org.postgresql.Driver"),
+            ("django.engine", "django.db.backends.mysql"),
+        ]
+    )
+    kinds = {finding.kind for finding in found}
+    assert kinds == {
+        "cassandra",
+        "couchbase",
+        "dynamodb",
+        "elasticsearch",
+        "mongodb",
+        "mssql",
+        "mysql",
+        "oracle",
+        "postgresql",
+        "redis",
+    }
+    assert unknown == ()
+    by_kind = {finding.kind: finding for finding in found}
+    assert by_kind["postgresql"].signal == "url"
+    assert by_kind["oracle"].signal == "url"
+    assert by_kind["cassandra"].signal == "key"
+    assert by_kind["dynamodb"].signal == "key"
+
+
+def test_detect_datasources_resolves_placeholders_and_ignores_noise() -> None:
+    """${..:default} defaults are honored; random URLs stay out of the report."""
+    from inquest.code_intel.resources import detect_datasources
+
+    found, unknown = detect_datasources(
+        [
+            ("spring.datasource.url", "${DB_URL:jdbc:postgresql://db:5432/shop}"),
+            ("spring.datasource.url", "${DB_URL}"),
+            ("homepage", "https://example.com/docs"),
+            ("plain", "just words"),
+        ]
+    )
+    assert [(finding.kind, finding.signal) for finding in found] == [("postgresql", "url")]
+    assert unknown == ()
+
+
+def test_detect_datasources_unknown_schemes_need_datasource_keys() -> None:
+    """Novel schemes surface only on datasource-shaped keys, never anywhere."""
+    from inquest.code_intel.resources import detect_datasources
+
+    _, unknown = detect_datasources([("acme.datasource.url", "jdbc:cache://db/ns")])
+    assert unknown == ("jdbc:cache:",)
+    _, quiet = detect_datasources([("homepage", "https://example.com/docs")])
+    assert quiet == ()
+
+
+def test_detect_datasources_never_emits_values() -> None:
+    """Findings carry kinds and keys; connection text never leaves detection."""
+    from inquest.code_intel.resources import detect_datasources
+
+    found, _ = detect_datasources(
+        [("spring.datasource.url", "jdbc:postgresql://admin:s3cret@db:5432/shop")]
+    )
+    assert len(found) == 1
+    assert "s3cret" not in repr(found) and "admin" not in repr(found)
+    redacted, _ = detect_datasources([("spring.datasource.url", "***")])
+    assert redacted == ()
+
+
+def test_scan_detects_datasources_from_config(tmp_path: Path) -> None:
+    """End to end: config files in the tree become kinds on the report."""
+    root = tmp_path / "shop"
+    (root / "svc").mkdir(parents=True)
+    (root / "svc" / "Main.java").write_text("class Main {}")
+    (root / "svc" / "application.properties").write_text(
+        "spring.datasource.url=jdbc:postgresql://db:5432/shop\n"
+    )
+    (root / "svc" / "application-cache.yaml").write_text("cache:\n  url: redis://db:6379/0\n")
+    report = scan_repo_capabilities(root)
+    assert report.datasource_kinds == ("postgresql", "redis")
+    assert report.datasources_unrecognized == ()
+    verdicts = {item.category: item for item in check_coverage(report, build_registry())}
+    assert verdicts["datasources"].status == "supported"
+
+
+def test_scan_marks_unknown_schemes(tmp_path: Path) -> None:
+    """Novel schemes surface as visible-unparsed gaps, not silent misses."""
+    root = tmp_path / "shop"
+    (root / "svc").mkdir(parents=True)
+    (root / "svc" / "application.properties").write_text("acme.datasource.url=jdbc:cache://x\n")
+    report = scan_repo_capabilities(root)
+    assert report.datasource_kinds == ()
+    assert report.datasources_unrecognized == ("jdbc:cache:",)
+    verdicts = {item.category: item for item in check_coverage(report, build_registry())}
+    assert verdicts["datasources"].status == "visible-unparsed"

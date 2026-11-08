@@ -30,6 +30,10 @@ class RepositoryRegistryRow(InvestigationsBase):
         JSON, nullable=False, default=list
     )
     datasources: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    datasource_schemas: Mapped[dict[str, list[str]]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
+    ignored_findings: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     owns: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     aliases: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     exposed_paths: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)

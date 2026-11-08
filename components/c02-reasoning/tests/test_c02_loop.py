@@ -567,11 +567,11 @@ def test_route_hint_persists_engine_and_control_rows() -> None:
         pool = await _pool()
         try:
             record = ScriptedRepoGuidingAgent(
-                RepoHint(repo_root="xcp-buy", rank=1, reason="judge reads trace"),
+                RepoHint(repo_root="acme-shop", rank=1, reason="judge reads trace"),
                 strategy="llm",
                 inventory=(
                     RepoEntry(
-                        repo_root="xcp-buy",
+                        repo_root="acme-shop",
                         service_names=("checkout-handler",),
                         datasource_ids=("shop",),
                     ),
@@ -606,7 +606,7 @@ def test_route_hint_persists_engine_and_control_rows() -> None:
                 (0, "llm"),
             ]
             by_strategy = {row.strategy: row for row in rows}
-            assert [hint.repo_root for hint in by_strategy["llm"].hints] == ["xcp-buy"]
+            assert [hint.repo_root for hint in by_strategy["llm"].hints] == ["acme-shop"]
             assert [hint.repo_root for hint in by_strategy["deterministic"].hints] == ["xcp-price"]
             assert (
                 by_strategy["llm"].inventory_digest == by_strategy["deterministic"].inventory_digest
@@ -628,11 +628,11 @@ def test_route_hint_continues_when_decision_store_fails() -> None:
         pool = await _pool()
         try:
             record = ScriptedRepoGuidingAgent(
-                RepoHint(repo_root="xcp-buy", rank=1, reason="judge reads trace"),
+                RepoHint(repo_root="acme-shop", rank=1, reason="judge reads trace"),
                 strategy="llm",
                 inventory=(
                     RepoEntry(
-                        repo_root="xcp-buy",
+                        repo_root="acme-shop",
                         service_names=("checkout-handler",),
                         datasource_ids=("shop",),
                     ),

@@ -65,6 +65,18 @@ class PresetSnapshots:
     def touch(self, tenant_id: str, datasource_id: str, at: datetime) -> None:
         """Mark a rescan. Timestamps are irrelevant to the fake."""
 
+    async def aget(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
+        """Async twin of get; the map needs no bridge."""
+        return self.get(tenant_id, datasource_id)
+
+    async def aput(self, snapshot: StoredCatalog) -> StoredCatalog:
+        """Async twin of put; the map needs no bridge."""
+        return self.put(snapshot)
+
+    async def atouch(self, tenant_id: str, datasource_id: str, at: datetime) -> None:
+        """Async twin of touch; the map needs no bridge."""
+        self.touch(tenant_id, datasource_id, at)
+
 
 def assert_snapshot_port_contract(make: Callable[[], CatalogSnapshotPort]) -> None:
     """Shared snapshot seam shape: stored snapshots round-trip per tenant."""
@@ -93,6 +105,14 @@ def assert_snapshot_port_contract(make: Callable[[], CatalogSnapshotPort]) -> No
     assert port.get("t", "shop") == snapshot
     assert port.get("other", "shop") is None
     port.touch("t", "shop", now)
+
+    async def _async_round_trip() -> None:
+        assert await port.aget("t", "shop") == snapshot
+        assert await port.aget("other", "shop") is None
+        assert await port.aput(snapshot) == snapshot
+        await port.atouch("t", "shop", now)
+
+    asyncio.run(_async_round_trip())
 
 
 def assert_catalog_port_contract(make: Callable[[], DatabaseCatalogPort]) -> None:

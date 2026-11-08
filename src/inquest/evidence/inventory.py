@@ -1,4 +1,11 @@
-"""Static repo inventory. Reads the operator snapshot; onboarding writes through here."""
+"""Static repo inventory. Reads the operator snapshot; bootstrap and offline use only.
+
+Live serving reads and writes go through DbRepoInventory (routing/inventory.py),
+backed by the repository_registry table. This file-backed store remains for
+bootstrapping a tenant from an operator snapshot (see bootstrap_inventory_from_file,
+which archives the file after loading) and for offline harnesses such as the
+benchmark runner. It is not on any serving path.
+"""
 
 from __future__ import annotations
 
@@ -43,43 +50,58 @@ def _write_entries(path: Path, entries: list[RepoEntry]) -> None:
 
 
 class StaticRepoInventory:
-    """File-backed inventory for the operator snapshot. Sync disk via the bridge."""
+    """File-backed inventory for operator snapshots and offline harnesses.
 
-    def __init__(self, path: str | Path) -> None:
+    Not a serving store: onboarding and routing use DbRepoInventory.
+    The file is bound to one tenant at construction; per-call tenants
+    must match or the call fails closed. Sync disk via the bridge.
+    """
+
+    def __init__(self, path: str | Path, tenant_id: str) -> None:
         self._path = Path(path)
+        self._tenant_id = tenant_id
+
+    def _check_tenant(self, tenant_id: str) -> None:
+        """The file holds one tenant's snapshot. Cross-tenant calls fail closed."""
+        if tenant_id != self._tenant_id:
+            raise RepoInventoryError(f"inventory tenant mismatch: {tenant_id}")
 
     @traced("routing.inventory.list")
     @timed("routing.inventory.list")
     async def list_repos(self, tenant_id: str) -> tuple[RepoEntry, ...]:
         """Return the snapshot in stored order. File is the tenant's inventory."""
+        self._check_tenant(tenant_id)
         entries = await run_blocking(_read_entries, self._path)
         logger.debug("repo inventory listed tenant_id=%s entries=%d", tenant_id, len(entries))
         return tuple(entries)
 
     @traced("routing.inventory.write")
     @timed("routing.inventory.write")
-    async def add_or_update(self, entry: RepoEntry) -> None:
-        """Upsert one entry keyed by repo_root. Onboarding writes through here."""
+    async def add_or_update(self, tenant_id: str, entry: RepoEntry) -> None:
+        """Upsert one entry keyed by (tenant_id, repo_root). Offline and bootstrap use only."""
+        self._check_tenant(tenant_id)
         entries = await run_blocking(_read_entries, self._path)
         kept = [item for item in entries if item.repo_root != entry.repo_root]
         kept.append(entry)
         await run_blocking(_write_entries, self._path, kept)
         logger.info(
-            "repo inventory stored repo_root=%s services=%d",
+            "repo inventory stored tenant_id=%s repo_root=%s services=%d",
+            tenant_id,
             entry.repo_root,
             len(entry.service_names),
         )
 
     @traced("routing.inventory.write")
     @timed("routing.inventory.write")
-    async def remove(self, repo_root: str) -> None:
-        """Delete one entry by repo_root. Unknown roots fail closed."""
+    async def remove(self, tenant_id: str, repo_root: str) -> None:
+        """Delete one entry by (tenant_id, repo_root). Offline use only; unknown rows fail."""
+        self._check_tenant(tenant_id)
         entries = await run_blocking(_read_entries, self._path)
         kept = [item for item in entries if item.repo_root != repo_root]
         if len(kept) == len(entries):
             raise RepoInventoryError(f"unknown repo root: {repo_root}")
         await run_blocking(_write_entries, self._path, kept)
-        logger.info("repo inventory removed repo_root=%s", repo_root)
+        logger.info("repo inventory removed tenant_id=%s repo_root=%s", tenant_id, repo_root)
 
 
 __all__ = ["StaticRepoInventory"]

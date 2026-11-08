@@ -31,17 +31,23 @@ class DbCatalogStore:
     @traced("runtime.store.catalog.get")
     @timed("runtime.store.catalog.get")
     def get(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
-        """Return the stored snapshot, or None when absent."""
+        """Return the stored snapshot, or None when absent. Sync callers only."""
         return run_await(self._get(tenant_id, datasource_id))
 
     async def _get(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
         async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
             return await CatalogSnapshotRepository(session).get(tenant_id, datasource_id)
 
+    @traced("runtime.store.catalog.aget")
+    @timed("runtime.store.catalog.aget")
+    async def aget(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
+        """Async twin of get: same session on the caller's own loop, no bridge."""
+        return await self._get(tenant_id, datasource_id)
+
     @traced("runtime.store.catalog.put")
     @timed("runtime.store.catalog.put")
     def put(self, snapshot: StoredCatalog) -> StoredCatalog:
-        """Upsert one snapshot. Returns it as stored."""
+        """Upsert one snapshot. Returns it as stored. Sync callers only."""
         stored = run_await(self._put(snapshot))
         logger.info(
             "catalog snapshot stored tenant_id=%s datasource_id=%s tables=%d",
@@ -57,16 +63,35 @@ class DbCatalogStore:
             await session.commit()
             return stored
 
+    @traced("runtime.store.catalog.aput")
+    @timed("runtime.store.catalog.aput")
+    async def aput(self, snapshot: StoredCatalog) -> StoredCatalog:
+        """Async twin of put: same write on the caller's own loop, no bridge."""
+        stored = await self._put(snapshot)
+        logger.info(
+            "catalog snapshot stored tenant_id=%s datasource_id=%s tables=%d",
+            stored.tenant_id,
+            stored.datasource_id,
+            len(stored.tables),
+        )
+        return stored
+
     @traced("runtime.store.catalog.touch")
     @timed("runtime.store.catalog.touch")
     def touch(self, tenant_id: str, datasource_id: str, at: datetime) -> None:
-        """Mark a rescan that left the snapshot unchanged."""
+        """Mark a rescan that left the snapshot unchanged. Sync callers only."""
         run_await(self._touch(tenant_id, datasource_id, at))
 
     async def _touch(self, tenant_id: str, datasource_id: str, at: datetime) -> None:
         async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
             await CatalogSnapshotRepository(session).touch(tenant_id, datasource_id, at)
             await session.commit()
+
+    @traced("runtime.store.catalog.atouch")
+    @timed("runtime.store.catalog.atouch")
+    async def atouch(self, tenant_id: str, datasource_id: str, at: datetime) -> None:
+        """Async twin of touch: same write on the caller's own loop, no bridge."""
+        await self._touch(tenant_id, datasource_id, at)
 
 
 class DbQueryBankStore:

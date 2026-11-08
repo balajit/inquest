@@ -19,11 +19,13 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Protocol, runtime_checkable
+from urllib.parse import parse_qsl, unquote, urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy import create_engine, inspect
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.engine.reflection import Inspector
+from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -45,6 +47,7 @@ logger = get_logger(__name__)
 
 _ORACLE_SYSTEM_OWNERS = frozenset(
     {
+        "AUDSYS",
         "SYS",
         "SYSTEM",
         "OUTLN",
@@ -68,6 +71,80 @@ _PG_SYSTEM_SCHEMAS = frozenset({"pg_catalog", "information_schema"})
 _AUTH_SQLSTATES = ("28",)
 _AUTH_ORACLE_CODES = frozenset({1017, 1005})
 _MISSING_CATALOG_SQLSTATES = frozenset({"3D000"})
+
+_FALSE_STRINGS = frozenset({"0", "false", "no", "off"})
+"""Closed falsy vocabulary for boolean DSN query flags. Anything else is true."""
+
+
+def oracle_tcps_connect_args(dsn: str) -> dict[str, object] | None:
+    """TCPS connect args for an Oracle DSN, or None for plain TCP.
+
+    The SQLAlchemy oracle dialect builds a DESCRIPTION with PROTOCOL=TCP and
+    ignores ?protocol=tcps beside it, so a TCPS listener resets the
+    handshake. When the DSN query carries protocol=tcps, translate it into a
+    real Easy Connect Plus TCPS descriptor plus driver kwargs: ssl_server_dn
+    follows ssl_server_dn_match (default on; explicit falsy strings opt out
+    for grid names whose certs never match the resolved address).
+    Pure string work; never connects, never logs the password.
+    """
+    parts = urlparse(dsn)
+    query = dict(parse_qsl(parts.query))
+    if query.get("protocol", "tcp").lower() != "tcps":
+        return None
+    host = parts.hostname or ""
+    port = parts.port or 1521
+    service = parts.path.lstrip("/") or query.get("service_name", "")
+    descriptor = f"tcps://{host}:{port}/{service}"
+    args: dict[str, object] = {
+        "dsn": descriptor,
+        "user": unquote(parts.username or ""),
+        "password": unquote(parts.password or ""),
+    }
+    if "ssl_server_dn_match" in query:
+        args["ssl_server_dn_match"] = query["ssl_server_dn_match"].lower() not in _FALSE_STRINGS
+    return args
+
+
+def dsn_connection_metadata(dsn: str) -> tuple[str, str, str, bool] | None:
+    """Non-secret connection metadata from a stored DSN: host, port, database, tcps.
+
+    Returns None when the DSN has no usable host or database. Userinfo is
+    never read here; callers must not log or return it from this helper's
+    output, which carries none of it by construction.
+    """
+    parts = urlparse(dsn)
+    query = dict(parse_qsl(parts.query))
+    host = parts.hostname or ""
+    scheme = (parts.scheme or "").lower()
+    if scheme.startswith("oracle"):
+        default_port = 1521
+    elif scheme.startswith("postgres"):
+        default_port = 5432
+    else:
+        return None
+    port = str(parts.port or default_port)
+    database = parts.path.lstrip("/") or query.get("service_name", "")
+    tcps = query.get("protocol", "tcp").lower() == "tcps"
+    if not host or not database:
+        return None
+    return host, port, database, tcps
+
+
+def create_oracle_engine(dsn: str, **kwargs: object) -> Engine:
+    """Create an Oracle sync engine, honoring ?protocol=tcps when present.
+
+    Plain DSNs pass through to create_engine untouched. TCPS DSNs are
+    rebuilt as oracle+oracledb:// with the descriptor and credentials as
+    connect args, since the dialect cannot express TCPS from the URL alone.
+    """
+    tcps = oracle_tcps_connect_args(dsn)
+    if tcps is None:
+        return create_engine(dsn, **kwargs)
+    existing = kwargs.get("connect_args")
+    connect_args: dict[str, object] = dict(existing) if isinstance(existing, dict) else {}
+    connect_args.update(tcps)
+    kwargs["connect_args"] = connect_args
+    return create_engine("oracle+oracledb://", **kwargs)
 
 
 class DatabaseDialect(StrEnum):
@@ -176,7 +253,13 @@ class DatasourceRefusedError(ValueError):
 
 @runtime_checkable
 class CatalogSnapshotPort(Protocol):
-    """Snapshot storage seam. One current row per (tenant, datasource)."""
+    """Snapshot storage seam. One current row per (tenant, datasource).
+
+    Sync methods serve sync callers; async twins serve async callers on
+    their own loop. Async callers must never bridge through the sync
+    methods: pooled connections are loop-bound, and a bridge hop onto a
+    foreign loop fails closed at the driver.
+    """
 
     def get(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
         """Return the stored snapshot, or None when absent."""
@@ -188,6 +271,18 @@ class CatalogSnapshotPort(Protocol):
 
     def touch(self, tenant_id: str, datasource_id: str, at: datetime) -> None:
         """Mark a rescan that left the snapshot unchanged."""
+        ...
+
+    async def aget(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
+        """Async twin of get, for callers already on a loop."""
+        ...
+
+    async def aput(self, snapshot: StoredCatalog) -> StoredCatalog:
+        """Async twin of put, for callers already on a loop."""
+        ...
+
+    async def atouch(self, tenant_id: str, datasource_id: str, at: datetime) -> None:
+        """Async twin of touch, for callers already on a loop."""
         ...
 
 
@@ -351,7 +446,7 @@ def _reflect_oracle_sync(
     source: DatasourceRef, table_allowlist: tuple[str, ...] | None = None
 ) -> list[ReflectedTable]:
     """Reflect an Oracle catalog. Sync driver; always runs on the blocking bridge."""
-    engine = create_engine(source.dsn.get_secret_value())
+    engine = create_oracle_engine(source.dsn.get_secret_value())
     try:
         with engine.connect() as conn:
             inspector = _inspector(conn)
@@ -371,27 +466,34 @@ def _reflect_oracle_sync(
                 if wanted is not None:
                     names = [name for name in names if name in wanted]
                 for name in names:
-                    columns = tuple(
-                        ReflectedColumn(
-                            name=str(column["name"]),
-                            data_type=str(column["type"]),
-                            nullable=bool(column.get("nullable", True)),
+                    try:
+                        columns = tuple(
+                            ReflectedColumn(
+                                name=str(column["name"]),
+                                data_type=str(column["type"]),
+                                nullable=bool(column.get("nullable", True)),
+                            )
+                            for column in inspector.get_columns(name, schema=owner)
                         )
-                        for column in inspector.get_columns(name, schema=owner)
-                    )
-                    pk = tuple(
-                        inspector.get_pk_constraint(name, schema=owner).get(
-                            "constrained_columns", ()
+                        pk = tuple(
+                            inspector.get_pk_constraint(name, schema=owner).get(
+                                "constrained_columns", ()
+                            )
                         )
-                    )
-                    fks = tuple(
-                        ForeignKeyRef(
-                            columns=tuple(fk.get("constrained_columns", ())),
-                            ref_table=str(fk.get("referred_table", "")),
-                            ref_columns=tuple(fk.get("referred_columns", ())),
+                        fks = tuple(
+                            ForeignKeyRef(
+                                columns=tuple(fk.get("constrained_columns", ())),
+                                ref_table=str(fk.get("referred_table", "")),
+                                ref_columns=tuple(fk.get("referred_columns", ())),
+                            )
+                            for fk in inspector.get_foreign_keys(name, schema=owner)
                         )
-                        for fk in inspector.get_foreign_keys(name, schema=owner)
-                    )
+                    except NoSuchTableError:
+                        logger.warning(
+                            "oracle table vanished mid-scan table=%s",
+                            bounded(f"{owner}.{name}"),
+                        )
+                        continue
                     tables.append(
                         ReflectedTable(name=name, columns=columns, primary_key=pk, foreign_keys=fks)
                     )
@@ -425,6 +527,18 @@ class InMemoryCatalogStore:
                 update={"checked_at": at}
             )
 
+    async def aget(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
+        """Async twin of get; map reads need no bridge."""
+        return self.get(tenant_id, datasource_id)
+
+    async def aput(self, snapshot: StoredCatalog) -> StoredCatalog:
+        """Async twin of put; map writes need no bridge."""
+        return self.put(snapshot)
+
+    async def atouch(self, tenant_id: str, datasource_id: str, at: datetime) -> None:
+        """Async twin of touch; map writes need no bridge."""
+        self.touch(tenant_id, datasource_id, at)
+
 
 class DatabaseCatalogService:
     """Catalog port over live catalogs. Grants gate every table; snapshots persist."""
@@ -454,7 +568,7 @@ class DatabaseCatalogService:
         max_age = (
             request.max_age_s if request.max_age_s is not None else self._config.catalog_max_age_s
         )
-        stored = self._snapshots.get(request.tenant_id, request.source.datasource_id)
+        stored = await self._snapshots.aget(request.tenant_id, request.source.datasource_id)
         if stored is not None and not request.force_refresh:
             age_s = (now - stored.checked_at).total_seconds()
             if age_s <= max_age:
@@ -550,7 +664,7 @@ class DatabaseCatalogService:
             )
         fingerprint = fingerprint_tables(kept)
         if stored is not None and fingerprint == stored.fingerprint:
-            self._snapshots.touch(request.tenant_id, request.source.datasource_id, now)
+            await self._snapshots.atouch(request.tenant_id, request.source.datasource_id, now)
             logger.info(
                 "catalog verified unchanged tenant_id=%s datasource_id=%s tables=%d",
                 request.tenant_id,
@@ -572,7 +686,7 @@ class DatabaseCatalogService:
             reflected_at=now,
             checked_at=now,
         )
-        self._snapshots.put(snapshot)
+        await self._snapshots.aput(snapshot)
         verb = "rebuilt" if stored is not None else "captured"
         logger.info(
             "catalog %s tenant_id=%s datasource_id=%s tables=%d truncated=%s",

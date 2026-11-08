@@ -1928,7 +1928,7 @@ def run_component_case(case: ComponentCase, dsn: str, code_factory: CodeIndexFac
         meta = PostgresMetadataStore(conn)
         inputs = UnderstandingInput(
             problem=case.problem, tenant=case.tenant, app_name=case.app_name,
-            known_tenants=["bt", "cvg-1"], known_apps=["iap"],
+            known_tenants=["bt", "op-7"], known_apps=["iap"],
         )
         plan = run_understanding(
             inputs, case.vocabulary, DatasourceRevision(revision="test"),
@@ -1997,7 +1997,7 @@ def seed_component_cases() -> list[ComponentCase]:
         ComponentCase(
             name="denied_run_reports_not_silent",
             problem=meta_problem,
-            runs={referenced: {**run_row, "tenant": "cvg-1"}},
+            runs={referenced: {**run_row, "tenant": "op-7"}},
             expect_kind="meta_investigation",
             expect_lookups=1,
             expect_banked=0,

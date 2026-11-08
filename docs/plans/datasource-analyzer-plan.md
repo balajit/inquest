@@ -1,0 +1,55 @@
+# Plan: Datasource Analyzer Implementation
+
+Status: planned, no approval to start. Work begins only on explicit go.
+
+## Source of truth
+
+- Requirements: `docs/requirements/REQ-db-003.md` (draft).
+- Contract: `docs/design/datasource-analyzer.md` (D1–D14).
+- Decision record: `docs/architecture/ADR-006-datasource-analyzer-graph.md` (proposed).
+- Phase-0 gate: `docs/plans/oracle-live-verification.md` — `/tmp`-only live proof precedes any Oracle behavior claim.
+
+## Worklist
+
+### Phase 1 — Sweep runner and handles
+
+- Sweep run records, per-datasource single-flight, verify-handle plus `GET datasource` state plus `GET .../sweeps/{run_id}` status endpoint, UI poll rendering.
+- Rules pinned by tests: second trigger returns the same `run_id`; failed sweep leaves `verified` true; blocking reflection on bridge/pool, never the event loop.
+- Gates: `ruff`, `mypy` strict on touched files, new c12 route tests green, existing suites green.
+
+### Phase 2 — Analyzer shapes and index
+
+- `TableSchema.schema`, `AnalyzedTable`, `SchemaNode`, `DatasourceCatalog`, pure `build_catalog_index` — fixture-only unit tests.
+- Case-insensitive `(schema, name)` matching updates with pins; qualified-first grant precedence with attribution.
+- Gates: fixture goldens, `PresetSnapshots` still parse.
+
+### Phase 3 — Oracle sweep behind the Phase-0 gate
+
+- Owners, views/mviews/synonyms, per-call PK/FK guards, `LONG` handling, synonym-as-node, cross-schema edge missing list, bounded counts, event-time probes, partition-slice counting.
+- Phase-0 `/tmp`-only proof (synonym resolution, `MIN/MAX` probe, `ALL_TAB_PARTITIONS` read, bounded count) must pass first — no repo row runs against Oracle before it.
+- Gates: c06 sweep tests, live-proof notes recorded, no live touches from units.
+
+### Phase 4 — Stats table and poller
+
+- Migration (investigations chain, after 0012): `datasource_table_stats` with RLS, indexes, 90d TTL plus janitor.
+- Poller loop: 1h tick, auto-enroll on first sweep, disable flag, running-sweep skip, per-table timeout plus global budget, single-transaction dual-write (sample row plus folded windows), never flips `verified`.
+- Gates: dual-write atomicity tests, skip-rule tests, janitor test, migration upgrade/downgrade test.
+
+### Phase 5 — Capture and consumer integration
+
+- Capture: graph build always, qualified matching, rewrite-vs-touch, D8 inline net retained.
+- `revalidate` resolve-based admission; diagnostics gate drops hash half, logs drift.
+- Propose display (qualified names plus refused), validate matching, `_key_tables` snapshot branch, ranking velocity/freshness term with reasons.
+- Routing: verified owns, hotness tiebreak, grant-aware ordering, activity-hint-hit benchmark counterpart.
+- Gates: contract goldens (refused plus hotness reasons), timestamped-reason pins, hinted==unhinted suites still green, full `pytest` plus integration pass per the house rule.
+
+### Phase 6 — Docs and ledger close
+
+- Operator-management subsection (propose-refused surface, dual-credential roles), agentic-vs-deterministic discussion resolved before the ranking term ships, ledger items moved to `IMPLEMENTED` with gate evidence or explicitly carried.
+
+## Explicitly out of this plan
+
+- Temporal migration of the poller (named split trigger, not work).
+- Phase-2 dictionary depth (`DBA_TAB_MODIFICATIONS`, segment stats) — shaped, gated, unbuilt.
+- Automatic scheduling beyond the 1h poller tick; refresh cadence stays caller-driven via `counts_max_age`.
+- Any production Oracle run before an app-read login exists (still blocked on the credential, which gates only the live proof — never the design).

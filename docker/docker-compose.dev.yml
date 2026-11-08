@@ -36,6 +36,29 @@ services:
       timeout: 5s
       retries: 30
 
+  # Dev-only secret backend (OpenBao, single-node raft on a named volume).
+  # Tenant db secrets route here via BaoCredentialStore (PG rows keep sealed
+  # KV path pointers only). First boot initializes, every boot seals:
+  # bin/dev-up runs bin/dev-bao-ensure to unseal and mount kv-v2.
+  # Keys live in the operator env file (0600), never in this repo.
+  bao:
+    image: openbao/openbao:latest
+    cap_add:
+      - IPC_LOCK
+    command: ["server", "-config=/bao/config/bao.hcl"]
+    ports:
+      - "127.0.0.1:5772:8200"
+    volumes:
+      - baodata:/bao/data
+      - ./bao/bao.hcl:/bao/config/bao.hcl:ro
+    healthcheck:
+      # Reachable counts as healthy; sealed (exit 2) is expected until
+      # dev-bao-ensure unseals. Unreachable or errored stays unhealthy.
+      test: ["CMD-SHELL", "bao status -address=http://127.0.0.1:8200 >/dev/null 2>&1 || [ $$? -eq 2 ]"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
   # Optional: Crystal MCP sidecar for diagnostic-row evidence. Off by default;
   # start with `bin/dev-up --with-mcp`.
   crystal:
@@ -53,3 +76,4 @@ services:
 volumes:
   pgdata:
   esdata:
+  baodata:

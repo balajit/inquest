@@ -1,0 +1,131 @@
+#!/bin/bash
+# Ensure dev OpenBao is initialized, unsealed, and serving kv-v2 at secret/.
+# Called by bin/dev-up after `up -d`; safe to re-run. Idempotent by design:
+# init runs only on a fresh volume, unseal only when sealed, mount only when
+# absent. Dev-only: single unseal share, no TLS, keys in the operator env file.
+#
+# Reads: INQUEST_DEV_BAO_UNSEAL_KEY (required once initialized),
+#        INQUEST_BAO_TOKEN (required for the kv mount check, unless this run
+#        just initialized and hands its fresh root token to the mount step).
+# Prints: on first init only, the unseal key plus root token for the operator
+# env file (0600). Nothing secret is written anywhere by this script.
+# Usage: bin/dev-bao-ensure [--compose-file PATH]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+COMPOSE="$ROOT/docker/docker-compose.dev.yml"
+ENV_FILE="${INV_ENV_FILE:-}"
+BAO_URL="http://127.0.0.1:5772"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --compose-file) COMPOSE="$2"; shift 2 ;;
+    --env-file) ENV_FILE="$2"; shift 2 ;;
+    -h|--help)
+      echo "Usage: bin/dev-bao-ensure [--compose-file PATH] [--env-file PATH]"
+      exit 0 ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -n "$ENV_FILE" ]]; then
+  if [[ ! -f "$ENV_FILE" ]]; then echo "env file not found: $ENV_FILE" >&2; exit 2; fi
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+
+exec_bao() {
+  # The server listens plain HTTP (dev-only); the CLI defaults to HTTPS.
+  docker compose -f "$COMPOSE" exec -T -e BAO_ADDR=http://127.0.0.1:8200 bao bao "$@"
+}
+
+# Named volumes arrive owned by root; the server runs as uid 100 and cannot
+# write its raft files. Fix ownership once via a root sidecar of the same
+# image (dev-only volume quirk, not a server problem), then restart.
+VOLUME="$(docker volume ls --format '{{.Name}}' | grep '_baodata$' | head -n 1 || true)"
+if [[ -n "$VOLUME" ]]; then
+  owner="$(docker run --rm -v "$VOLUME:/bao/data" --entrypoint stat openbao/openbao:latest -c %u /bao/data)"
+  if [[ "$owner" != "100" ]]; then
+    echo "bao volume owned by uid $owner; chowning to the server user..."
+    docker run --rm -u 0 -v "$VOLUME:/bao/data" --entrypoint chown openbao/openbao:latest -R 100:1000 /bao/data
+    docker compose -f "$COMPOSE" restart bao >/dev/null
+  fi
+fi
+
+# Wait for the HTTP API to answer (any status counts as up; 000 means down).
+deadline=$((SECONDS + 90))
+while true; do
+  code="$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "$BAO_URL/v1/sys/health" || true)"
+  if [[ "$code" != "000" ]]; then break; fi
+  if [[ $SECONDS -gt $deadline ]]; then
+    echo "bao api never answered at $BAO_URL" >&2
+    exit 1
+  fi
+  sleep 2
+done
+
+sealed_status() {
+  curl -s --max-time 5 "$BAO_URL/v1/sys/seal-status"
+}
+
+initialized="$(sealed_status | python3 -c 'import json,sys; print(json.load(sys.stdin)["initialized"])')"
+JUST_ROOT=""
+
+if [[ "$initialized" != "True" ]]; then
+  echo "bao volume is fresh; initializing (single unseal share, dev-only)..."
+  INIT_JSON="$(exec_bao operator init -key-shares=1 -key-threshold=1 -format=json)"
+  UNSEAL_KEY="$(printf '%s' "$INIT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["unseal_keys_b64"][0])')"
+  JUST_ROOT="$(printf '%s' "$INIT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["root_token"])')"
+  cat <<EOF
+================================================================
+Bao initialized. Add these to your operator env file (0600) now —
+without them the next restart cannot unseal and the data is locked:
+
+  INQUEST_DEV_BAO_UNSEAL_KEY=$UNSEAL_KEY
+  INQUEST_BAO_TOKEN=$JUST_ROOT
+
+Then restart dev-serve with the env file sourced. This block is
+printed once; this script never writes it anywhere itself.
+================================================================
+EOF
+else
+  UNSEAL_KEY="${INQUEST_DEV_BAO_UNSEAL_KEY:-}"
+  if [[ -z "$UNSEAL_KEY" ]]; then
+    echo "bao is initialized but INQUEST_DEV_BAO_UNSEAL_KEY is unset." >&2
+    echo "Set it to the key printed at first init, or start over with:" >&2
+    echo "  docker compose -f $COMPOSE rm -sf bao && docker volume rm inquest-dev_baodata" >&2
+    exit 1
+  fi
+fi
+
+sealed="$(sealed_status | python3 -c 'import json,sys; print(json.load(sys.stdin)["sealed"])')"
+if [[ "$sealed" == "True" ]]; then
+  exec_bao operator unseal "$UNSEAL_KEY" >/dev/null
+  sealed="$(sealed_status | python3 -c 'import json,sys; print(json.load(sys.stdin)["sealed"])')"
+  if [[ "$sealed" == "True" ]]; then
+    echo "bao stayed sealed after unseal; wrong key?" >&2
+    exit 1
+  fi
+  echo "bao unsealed."
+else
+  echo "bao already unsealed."
+fi
+
+TOKEN="${INQUEST_BAO_TOKEN:-$JUST_ROOT}"
+if [[ -z "$TOKEN" ]]; then
+  echo "warning: INQUEST_BAO_TOKEN unset and no fresh root token; skipping kv mount check." >&2
+  echo "Set INQUEST_BAO_TOKEN to the root token and re-run this script." >&2
+  exit 0
+fi
+mounts="$(curl -s --max-time 5 -H "X-Vault-Token: $TOKEN" "$BAO_URL/v1/sys/mounts")"
+has_secret="$(printf '%s' "$mounts" | python3 -c 'import json,sys; print("secret/" in json.load(sys.stdin)["data"])')"
+if [[ "$has_secret" != "True" ]]; then
+  docker compose -f "$COMPOSE" exec -T -e BAO_ADDR=http://127.0.0.1:8200 -e BAO_TOKEN="$TOKEN" bao bao secrets enable -path=secret kv-v2 >/dev/null
+  echo "kv-v2 mounted at secret/."
+else
+  echo "kv-v2 already mounted at secret/."
+fi
+
+echo "bao ready: unsealed at 127.0.0.1:5772, kv-v2 at secret/."

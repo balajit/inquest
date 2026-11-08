@@ -141,18 +141,22 @@ class RepoInventoryError(ValueError):
 
 @runtime_checkable
 class RepoInventoryPort(Protocol):
-    """Serve the repo inventory. Reads power routing; writes power onboarding."""
+    """Serve the repo inventory. Reads power routing; writes power onboarding.
+
+    Every method carries the tenant: no ambient scope, no bound tenant, no
+    cross-tenant reads or writes through any implementation.
+    """
 
     async def list_repos(self, tenant_id: str) -> tuple[RepoEntry, ...]:
         """Return the snapshot in stored order. Empty store routes blind."""
         ...
 
-    async def add_or_update(self, entry: RepoEntry) -> None:
-        """Upsert one entry keyed by repo_root. Onboarding writes through here."""
+    async def add_or_update(self, tenant_id: str, entry: RepoEntry) -> None:
+        """Upsert one entry keyed by (tenant_id, repo_root). Onboarding writes through here."""
         ...
 
-    async def remove(self, repo_root: str) -> None:
-        """Delete one entry by repo_root. Unknown roots raise RepoInventoryError."""
+    async def remove(self, tenant_id: str, repo_root: str) -> None:
+        """Delete one entry by (tenant_id, repo_root). Unknown rows raise RepoInventoryError."""
         ...
 
 

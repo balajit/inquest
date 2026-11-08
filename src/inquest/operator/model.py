@@ -39,6 +39,7 @@ class AccessReason(StrEnum):
     NOT_A_MEMBER = "not-a-member"
     SUSPENDED = "suspended"
     TENANT_MISMATCH = "tenant-mismatch"
+    OPERATOR_MISMATCH = "operator-mismatch"
 
 
 class OperatorAccessError(ValueError):
@@ -49,6 +50,14 @@ class OperatorAccessError(ValueError):
         self.reason = reason
 
 
+class SsoKind(StrEnum):
+    """Closed SSO vocabulary. The kind selects issuer rules, never protocol."""
+
+    ENTRA = "entra"
+    GOOGLE = "google"
+    GENERIC = "generic"
+
+
 class Operator(BaseModel):
     """The representative entity. Owns tenants; acts through recorded sessions."""
 
@@ -57,6 +66,22 @@ class Operator(BaseModel):
     id: str = Field(min_length=1, description="Stable operator identity.")
     display_name: str = Field(default="", description="Human-readable name.")
     contact: str = Field(default="", description="Operator contact channel.")
+    tenant_prefix: str = Field(
+        default="",
+        description="Prefix stamped onto every tenant id this operator creates.",
+    )
+    sso_kind: SsoKind | None = Field(
+        default=None, description="SSO provider kind; null means unconfigured."
+    )
+    sso_issuer: str = Field(default="", description="Provider issuer URL.")
+    sso_client_id: str = Field(default="", description="Provider application id.")
+    sso_tenant_hint: str = Field(default="", description="Entra tenant id or 'common'.")
+    external_subject: str = Field(
+        default="", description="Bound root subject; empty means no SSO root."
+    )
+    external_issuer: str = Field(
+        default="", description="Which provider attested the root binding."
+    )
 
 
 class Tenant(BaseModel):
@@ -65,7 +90,9 @@ class Tenant(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     tenant_id: str = Field(min_length=1, description="Natural key, immutable.")
+    operator_id: str = Field(min_length=1, description="Owning operator identity.")
     display_name: str = Field(default="", description="Human-readable name.")
+    contact: str = Field(default="", description="Tenant channel; HITL fallback link.")
     status: str = Field(default="active", description="active or archived.")
 
 
@@ -75,6 +102,7 @@ class OperatorUser(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     user_id: str = Field(min_length=1, description="Stable user identity.")
+    operator_id: str = Field(min_length=1, description="Owning operator identity.")
     display_name: str = Field(default="", description="Human-readable name.")
     contact: str = Field(default="", description="Human channel; HITL fallback link.")
     external_subject: str = Field(
@@ -185,6 +213,40 @@ def check_row_tenant(session: SessionContext, row_tenant_id: str) -> None:
         raise OperatorAccessError(AccessReason.TENANT_MISMATCH)
 
 
+@traced("operator.grant.authorize")
+@timed("operator.grant.authorize")
+def authorize_grant(
+    granter_id: str,
+    target_tenant_id: str,
+    granter_memberships: tuple[Membership, ...],
+    operator_id: str,
+) -> None:
+    """Allow a membership grant or fail closed with the reason.
+
+    The operator root (granter id equals the operator id) may grant in any
+    tenant; every root act is recorded with target tenant and reason by the
+    caller. Anyone else needs a live admin membership in the target tenant:
+    admin power never crosses tenants. Suspended granters fail as suspended.
+    """
+    if not granter_id:
+        raise OperatorAccessError(AccessReason.NO_SESSION)
+    if granter_id == operator_id:
+        return
+    live_admin = [
+        item
+        for item in granter_memberships
+        if item.tenant_id == target_tenant_id
+        and item.revoked_at is None
+        and item.is_admin is MembershipRole.ADMIN
+    ]
+    if live_admin:
+        return
+    standing = derive_standing(granter_id, granter_memberships)
+    if standing.status is StandingStatus.SUSPENDED:
+        raise OperatorAccessError(AccessReason.SUSPENDED)
+    raise OperatorAccessError(AccessReason.NOT_A_MEMBER)
+
+
 __all__ = [
     "AccessReason",
     "Membership",
@@ -197,6 +259,7 @@ __all__ = [
     "StandingStatus",
     "Tenant",
     "UserStanding",
+    "authorize_grant",
     "check_row_tenant",
     "derive_standing",
     "resolve_session",

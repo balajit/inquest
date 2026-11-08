@@ -229,6 +229,10 @@ class DbSecretStore:
 
 **Alternative considered:** Vault-only from day one. Rejected — operator-managed secrets with complete local audit cover air-gapped estates and review-everything tenants, and the GitHub flow needs storage before any vault integration exists.
 
+### D8a: Database passwords ride OpenBao; the envelope refuses them
+
+**Decision:** Database credentials (DSNs) never enter the PG envelope. Intake (`POST …/credentials` with `provider: "db"`) carries the DSN in `token`, the edge parses a closed scheme vocabulary (`postgresql+asyncpg`, `oracle+oracledb`), and a bounded `SELECT 1` probe (`run_database_probe`, 10s) must PASS before anything is stored — a refused probe leaves no row, and a failed re-submit keeps the previous secret (verify-before-overwrite is the rotation rule). On PASS, `BaoCredentialStore` writes the DSN to OpenBao KV v2 at `tenant/{tenant_id}/datasource/{name}` and stores only the sealed KV path in the `tenant_credential` row (`provider: "db"`); reads resolve pointer-then-secret, revocation deletes the PG row first (reads stop) then best-effort destroys the Bao version. `DbCredentialStore.put` raises `DatabaseBackendMissingError` for `provider == "db"` and `supports_provider("db")` is false without the router, so a missing/unconfigured Bao fails closed with 503 before any probe attempt. GitHub tokens keep the envelope path unchanged; `propose` needs no changes (already router-aware). `verify` is a deliberate test connection: it runs the shared SELECT 1 probe over a direct, throwaway engine — no pooled checkout, no snapshot read or write — and only a PASS flips the flag. TCPS listeners are expressed in the DSN (`?protocol=tcps`); the server translates them into a real Easy Connect Plus descriptor because the SQLAlchemy oracle dialect hard-codes PROTOCOL=TCP. Definitions share one write shape (`TenantDatasourceBody`, all-optional: POST requires the id, PATCH takes it from the URL and ignores any body id). The Edit form reads non-secret connection metadata from `GET …/datasources/{id}/connection`, which parses the stored DSN into host/port/database-or-service plus the TCPS flag only — username and password have no fields in that shape, so no response can leak them; saving with user+password typed rotates the secret under the same credential name, saving without them keeps it.
+
 ---
 
 ### D9: Operator-record lifecycle gates profile activation
@@ -301,23 +305,17 @@ def check_session_access(session_tenant: str, row_tenant: str, membership_live: 
 
 **Alternative considered:** A privileged read path for the operator across tenants in one session. Rejected — it creates exactly the confused-deputy channel the four layers exist to close, and per-tenant sessions plus outside merge cover every legitimate review need.
 
-### D12: Local users and single sign-on — both, with Microsoft out of the box
+### D12: Local and single sign-on — both, configured per operator
 
-**Decision:** The system supports both local users and external single sign-on, with Microsoft Entra ID supported out of the box for SSO. Either path mints the identical session shape, and every existing gate (membership, tenant scoping, audit) applies unchanged downstream regardless of how the user authenticated.
+**Decision:** The system supports both local auth and external single sign-on. SSO is configured **per operator, on the operator row** — kind (`entra | google | generic`), issuer, client id, tenant hint — never as global environment. There is no global fallback: an operator without SSO configuration has no SSO, and every SSO endpoint fails closed for it. Either door mints the identical session shape, and every existing gate (membership, tenant scoping, audit) applies unchanged downstream regardless of how the identity authenticated. The OIDC protocol mechanics (authorization URL, code exchange, JWKS validation) stay in code, parameterized by the stored config; operators supply *where and as whom*, the platform owns *how*.
 
 ```python
-# src/inquest/operator/sso.py
-class SsoConfig(BaseModel):
-    """Out-of-the-box Microsoft Entra ID; any OIDC issuer by configuration."""
-
-    model_config = ConfigDict(frozen=True)
-
-    issuer: str = Field(
-        default="https://login.microsoftonline.com/common/v2.0",
-        description="OIDC issuer; override per estate.",
-    )
-    client_id: str = Field(min_length=1, description="Entra application (client) id.")
-    tenant_hint: str = Field(default="", description="Entra tenant id or 'common'.")
+# operator row SSO columns (migration 0010); client secret lives apart (below)
+sso_kind: str | None       # entra | google | generic; null = SSO unconfigured
+sso_issuer: str             # per-kind validated (google fixed, generic https-required)
+sso_client_id: str
+sso_tenant_hint: str        # entra only; defaults to "common"
+```
 ```
 
 **Local users:** operator-created (admin or root, same membership flow as every other user — creation implies first membership). Local credentials are stored as salted hashes only — never plaintext, never reversible, never logged — with rotation and lockout handled as account operations on the user row, not as a separate subsystem. A local login with no membership fails closed as `not-a-member`, identical to SSO.
@@ -328,12 +326,77 @@ Client secret (when the confidential-client flow is used) lives in the secrets c
 
 **Alternative considered:** SSO-only with no local users. Rejected by owner decision — estates without an identity provider (air-gapped, early onboarding before Entra is wired) must still operate; local auth is owned explicitly with the guardrails above rather than left as an undocumented back door. Scripted/test sessions remain for tests only and never reach production paths.
 
+---
+
+### D13: Dual doors per identity, cutover control on the row
+
+**Decision:** Every identity — each user *and the operator root* — may hold a local password hash, an SSO attestation, or both, each toggled independently. A local login and an SSO login offer the same choice every time; failures stay generic (`invalid_credentials` regardless of which half is wrong or missing), and there is deliberately no "which doors does this id have" endpoint — that would be a user-enumeration oracle. The cutover control (`local_disabled`, default false) lives on the identity row, never on the tenant: login precedes tenant selection, so a tenant-scoped flag would be unenforceable at login time and incoherent for users holding memberships in several tenants. Setting the flag is an admin/root act; clearing a hash (hard-off to SSO-only) is a separate explicit act; self-linking SSO while holding a valid session is allowed, self re-enabling local is not. The operator root follows the same matrix: password seeded at signup and rotatable, SSO bound later via profile update, either door cut independently — with one extra guard (D14): the root may never disable its last active door, since a locked-out root has no superior to appeal to.
+
+Credential columns live on `inquest_user` (`password_salt`, `password_hash`, `failed_attempts`, `locked_until`, `local_disabled`): repositories map everything *except* the hash into the domain, and hash access goes through a dedicated credential port so user reads can never leak it. Scrypt from the standard library (no new dependency); constant-time compare; unknown-user, wrong-password, and missing-credential failures share one error; lockout and tenant-cutover states keep distinct reasons.
+
+**Alternative considered:** A tenant-level `local_auth_allowed` flag. Rejected — login resolves *who* before *where*, so per-tenant policy dangles between login and use for multi-tenant users. Cutover is a bulk act over user rows instead (one recorded act, per-user rows), which keeps a single source of truth.
+
+---
+
+### D14: Signup, signin, scopes, and tenant selection flows
+
+**Decision:** Bootstrap is root-only and tenantless. `POST /bff/signup` (valid only while the operator table is empty; 409s afterwards) takes `{operator{id, display_name, contact, tenant_prefix}, password}` and creates exactly two things: the operator row and its root credential — then signs the root straight into an **operator-scoped session**. No tenant, no admin, no partial-estate risk because there is nothing partial to create. An operator with zero tenants is fully active: tenant and user management are control-plane acts on operator scope.
+
+Sessions come in two scopes. **Operator scope** (control plane: `/v1/operator/*`) carries the operator id and no tenant; only root sessions exist at this scope. **Tenant scope** (data plane: everything carrying a `tenant_id`, plus the gateway) carries exactly one tenant, as before. `require_operator` accepts both scopes; `require_tenant` rejects operator scope fail-closed. `GET /bff/session` reports `scope` plus a nullable `tenant_id`.
+
+Signin (`POST /bff/signin` local, OIDC code flow for SSO) branches on live memberships: zero → `not-a-member`; exactly one → tenant session cookie immediately; several → a short-lived pre-auth ticket cookie plus `200 {select_tenant: true, tenants: [...]}` (display name, role, and `is_default` per tenant), exchanged at the unified `POST /bff/session/tenant` (accepts a valid session for switching, a valid ticket for first login, *or an operator-scoped root session scoping down into one of its tenants* — one endpoint, one error table). Root signin with zero tenants mints an operator-scoped session instead of failing. Throttle signin/signup with the existing limiter; log who/door/tenant on every attempt, never secrets.
+
+SSO follows the same decoupled shape. The IdP subject binds to the **operator row** for root (nullable pair, unique) or to the user row for members. Callback order: exchange/validate → operator binding match → operator-scoped root session; else user lookup/JIT → membership branching as today; empty estate → signup-claims ticket → operator-only SSO signup submit (IdP details for a pure-SSO bootstrap ride the signed OAuth state and are persisted at callback — configuration travels with the flow, never from globals). SSO is purely additive and late: a local-only bootstrap works with zero SSO fields anywhere; the operator adds kind/issuer/client/secret plus the binding later via profile update, and until the mechanism is configured every SSO endpoint fails closed (`sso_not_configured`). Disabling the root's last active door — local off/cleared while SSO unbound/unconfigured — is refused with 409. Secrets rotate through their own write-only endpoints (profile bodies are debug-logged; secrets must never hit logs), and a stored secret survives kind/issuer changes (rotation stays an explicit act — availability over tidiness, see session log).
+
+**Alternative considered:** Separate ticket-exchange and session-switch endpoints. Rejected — one path segment apart with different credentials, the UI would call the wrong one. Unification costs a credential-OR check and removes the class.
+
+**Alternative considered:** Atomic three-part signup (operator + first tenant + admin in one call). Rejected — it forces tenant/admin existence at bootstrap, which recreates the tenantless lockout (no tenants → no session → no way to create the first tenant) and contradicts the decoupled lifecycle. One bootstrap path, no dual semantics.
+
+---
+
+### D15: Enforcement and the validation contract
+
+**Decision:** Every `/v1/*` route except `/healthz` requires a session cookie; the control plane (`/v1/operator/*`, except signup) additionally requires operator scope or a same-operator tenant session, while bodies carrying `tenant_id` are cross-checked against the session tenant (`check_row_tenant`) and operator-nested routes against the session user's operator (`check_row_operator`). The BFF lives in the backend repo (`/bff/*` next to edge) so secrets, sessions, and gates stay in Python under one contract. `GET /bff/status → {operator_exists, sso_enabled, local_enabled, operators: [{id, display_name}]}` drives the landing page (signup vs signin, SSO button visibility from *any-operator* mechanism completeness, IdP routing from the directory). `POST /bff/session/tenant` stays reachable without a session cookie — it accepts a valid session for switching, a valid pre-auth ticket for first login, or an operator-scoped root session scoping down, and 401s otherwise, so the middleware must let chooser traffic reach its own checks. Field validation rules are published once (see table) and enforced server-side with field-named errors; the UI mirrors them client-side.
+
+| Field | Rule | Server error |
+| ----- | ---- | ------------ |
+| `user_id`, operator `id` | 1–128 chars, letters/digits/`-`/`_`/`.` | field-named 400 |
+| password | min 12 chars | field-named 400 |
+| tenant `entered` | 1–128 chars, non-blank after strip | field-named 400 |
+| `tenant_prefix` | 1–64 chars, non-blank, immutable after ensure | field-named 400 |
+| `reason`, `granted_by` | non-empty | field-named 400 (`reason`) / authz 403 || `is_admin` | `member` or `admin` only | field-named 400 |
+| `user_id` vs operator `id` | user must not equal its own operator id (would inherit root grants) | field-named 400 |
+| SSO pair (`subject` + `issuer`) | both or neither; on users, pair must not be taken or shadow the operator binding | half-pair 400 / taken 409 |
+| SSO `kind` | `entra \| google \| generic`; per-kind issuer rules; half-config rejected | field-named 400 |
+| PATCH operator | root only; differing `tenant_prefix` rejected; unbinding/disabling the last root door refused | 403 / 400 / 409 |
+| PATCH tenant / PATCH user | that operator's root only; id and owner immutable; foreign rows read as unknown | 403 / 404 |
+| root signin | always mints operator scope; tenants entered explicitly from the console | 200 |
+| `POST /bff/session/operator` | root steps out of a tenant back to console scope; members refused | 403 |
+| `POST …/tenants/{id}/applications` | tenant admins and root onboard apps (names non-blank); members read-only | 403 / 404 |
+| registry validation | deferred: no resolver wired in prod, so profiles store as `draft` without repo cross-check | — |
+| `POST …/tenants/{id}/credentials` | tenant admins and root store provider tokens (verify-before-store, secret never echoes) | 400 / 403 |
+| `POST …/tenants/{id}/inventory` | live org → repo enumeration off a stored token; stateless, truncation flagged | 404 / 502 |
+| `PATCH …/applications/{name}` | content edits (repos, services, token link, status in vocabulary); name/tenant immutable; links fail fast | 400 / 403 / 404 |
+| `POST …/repos/capture` | shallow clone for evidence, then curated registry row with pinned revision | 400 / 403 / 404 / 502 / 504 |
+| `POST …/repos/scan` | read-only checkout scan: languages, datasource kinds, calls, tables; proposes datasources and owns | 403 / 404 |
+| `GET …/repos` + `PATCH …/repos/{root}` | captured list for admins; apply curated services, datasources, owns, summary | 403 / 404 |
+| `POST …/applications/{name}/validate` | org entries expand live via the profile credential; captured members verify, rest warn, invented roots fail | 403 / 404 |
+| repo entry shapes | full URLs, scp remotes, and bare org/repo all compare canonical; display keeps the typed form | — |
+| service-name mining | manifests and spring config propose names with evidence; checkout slug is the labeled fallback; Adopt writes them to the row | — |
+| profile ↔ token link | profiles name their provider credential; rotation = re-store same name (profile untouched) or point at a new name | — |
+| `GET /bff/signin/sso` | `operator_id` required; operator SSO must be mechanism-complete | 400 |
+| `GET /bff/session/choices` | valid pre-auth ticket only; lists its tenants for the chooser page | 401 |
+
+**Alternative considered:** An auth bypass flag for dev/tests. Rejected — the repo forbids env-switched behavior; dev and tests use the same signup→cookie flow as production (the `TestClient` jar carries cookies automatically).
+
 ## Data Storage
 
 New metadata-chain tables (RLS tenant isolation, `tenant_id` asserted in every repository predicate, outbox-compatible idempotency keys on mutations):
 
-- `operator` — singleton-ish registry of the representative entity: id, display name, contact. (One row per deployment today; table not singleton-constrained, future multi-operator needs no remodel.)
-- `inquest_user` — id, display name, contact channel, `external_subject` (stable provider subject, e.g. Entra `oid`; unique, nullable for pre-SSO rows), `external_issuer` (which provider attested it), timestamps. Status derived from membership count at read; never stored as intent (D4). First SSO login creates the row (JIT provisioning); authentication never implies authorization.
+- `operator` — id, display name, contact, `tenant_prefix` (immutable, stamped into every tenant id). SSO columns: `sso_kind` (null = unconfigured), `sso_issuer`, `sso_client_id`, `sso_tenant_hint`, bound root `external_subject`/`external_issuer` (unique pair). Local credential columns as on users. (Multi-operator rows allowed by the schema; SSO callback resolves by explicit operator id, never by assumption.)
+- `operator_secret` — unique `(operator_id, name)`; OIDC client secret and future operator-scoped secrets. Write-only via dedicated endpoints; plaintext never persisted, never logged, never returned.
+- `inquest_user` — id, `operator_id`, display name, contact channel, `external_subject` (stable provider subject, e.g. Entra `oid`; unique, nullable for pre-SSO rows), `external_issuer` (which provider attested it), `password_salt` / `password_hash` (absent means no local door; never mapped into the domain user), `failed_attempts`, `locked_until`, `local_disabled` (soft SSO-only cutover, reversible), timestamps. Status derived from membership count at read; never stored as intent (D4). First SSO login creates the row (JIT provisioning); authentication never implies authorization.
+- `tenant` — `tenant_id` natural key unique, `operator_id`, display name, `contact` (HITL fallback link), status (`active`/`archived`), timestamps.
 - `tenant` — `tenant_id` natural key unique, display name, status (`active`/`archived`), timestamps.
 - `tenant_membership` — unique `(tenant_id, user_id)`; `is_admin` closed role; `is_default` flag (exactly-one-per-user enforced by per-user serialized grants, same outbox-key discipline as intake — no dialect-split partial indexes); `granted_by`, `reason` (non-empty enforced), `revoked_at` nullable (present means not a member; history readable), timestamps. Operator automatic membership is structural and intentionally has no row.
 - `tenant_profile` — gains the revision-minting discipline (content hash on every write) plus the optional `application` subject field per the D6 resolution; existing rows read with it empty and behave exactly as today.

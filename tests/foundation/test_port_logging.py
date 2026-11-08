@@ -24,6 +24,7 @@ class _ListHandler(_stdlib_logging.Handler):
 
 
 _LOGGERS = [
+    "inquest.code_intel.db_mapping",
     "inquest.code_intel.search",
     "inquest.code_intel.facts",
     "inquest.code_intel.graph",
@@ -59,6 +60,11 @@ _LOGGERS = [
     "inquest.routing.persistence.stores",
     "inquest.registry.persistence.repositories",
     "inquest.registry.persistence.stores",
+    "inquest.edge.routes_operator",
+    "inquest.operator.org_capture",
+    "inquest.operator.bao_credentials",
+    "inquest.operator.credentials",
+    "inquest.runtime.clone_lock",
     "inquest.foundation.resiliency.core.breaker",
     "inquest.foundation.resiliency.core.retry",
     "inquest.foundation.llm.core.factory",
@@ -115,6 +121,32 @@ def test_search_logs_debug_request_and_info_outcome(
     assert sum("search completed" in line for line in infos) == 1
     assert any("hits=1" in line for line in infos)
     assert all("def checkout" not in line for line in debugs + infos)
+
+
+def test_db_mapping_proposal_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Proposal build logs one DEBUG plus one terminal INFO with identifiers."""
+    from inquest.code_intel.db_mapping import DbMappingFinding, DbMappingKind, build_proposal
+
+    proposal = build_proposal(
+        "billing-checkout",
+        findings=(
+            DbMappingFinding(
+                kind=DbMappingKind.ENTITY_TABLE,
+                table="orders",
+                symbol="Order",
+                path="model/Order.java",
+                line=12,
+            ),
+        ),
+    )
+    assert proposal.owned_tables == ("orders",)
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any("proposal build requested" in line and "billing-checkout" in line for line in debugs)
+    assert sum("proposal built" in line for line in infos) == 1
+    assert any("owned=" in line for line in infos)
 
 
 def test_facts_logs_parse_summary_at_trace(
@@ -995,7 +1027,7 @@ def test_routing_decision_logs_record_replay_and_unwritten(
             strategy="llm",
             model="judge",
             inventory_digest="digest-1",
-            hints=(RepoHint(repo_root="xcp-buy", rank=1, reason="judge reads trace"),),
+            hints=(RepoHint(repo_root="acme-shop", rank=1, reason="judge reads trace"),),
         )
 
     async def scenario() -> None:
@@ -1034,11 +1066,11 @@ def test_routing_decision_logs_record_replay_and_unwritten(
                 claims=DbClaimStore(pool),
                 config=ReasoningConfig(),
                 router=ScriptedRepoGuidingAgent(
-                    RepoHint(repo_root="xcp-buy", rank=1, reason="judge reads trace"),
+                    RepoHint(repo_root="acme-shop", rank=1, reason="judge reads trace"),
                     strategy="llm",
                     inventory=(
                         RepoEntry(
-                            repo_root="xcp-buy",
+                            repo_root="acme-shop",
                             service_names=("checkout-handler",),
                             datasource_ids=("shop",),
                         ),
@@ -1130,3 +1162,240 @@ def test_registry_logs_debug_and_landmark(
         "repository registry stored" in line and "tenant_id=t" in line and "digest=" in line
         for line in infos
     )
+
+
+def test_registry_corrupt_row_warns_with_identity(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """A legacy row warns once naming tenant and repo, then raises typed."""
+    from types import SimpleNamespace
+
+    import pytest
+
+    from inquest.registry.persistence.repositories import RegistryRowError, _row_to_domain
+
+    legacy = SimpleNamespace(
+        tenant_id="t",
+        repo_root="shop/legacy",
+        name="legacy",
+        services=["legacy-service"],
+        external_services=[],
+        datasources=[],
+        owns=[],
+        aliases=[],
+        exposed_paths=[],
+        summary="",
+        responsibilities="",
+        workflows="",
+        inventory_digest="",
+        registry_digest="",
+        source_revision="",
+        evidence={},
+    )
+    with pytest.raises(RegistryRowError, match="shop/legacy"):
+        _row_to_domain(legacy)  # type: ignore[arg-type]
+    warnings = _messages(_logs, _stdlib_logging.WARNING)
+    assert any(
+        "registry row violates the capture contract" in line
+        and "tenant_id=t" in line
+        and "repo_root=shop/legacy" in line
+        for line in warnings
+    )
+
+
+def test_org_capture_refused_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """A dead token logs the run request at DEBUG and the refusal once."""
+    import asyncio
+
+    from pydantic import SecretStr
+
+    from inquest.operator.github import GitHubError
+    from inquest.operator.org_capture import run_org_capture, start_run_record
+
+    class _DeadGithub:
+        async def verify_token(self, token: object) -> object:
+            raise GitHubError("github rejected the token")
+
+        async def list_repos(self, token: object, org: str) -> object:
+            raise AssertionError("enumeration must not run after refusal")
+
+    run = start_run_record("t", "shop", "acme", "github")
+    finished = asyncio.run(
+        run_org_capture(
+            run=run,
+            org="acme",
+            token=SecretStr("dead"),
+            github=_DeadGithub(),  # type: ignore[arg-type]
+            clone=None,  # type: ignore[arg-type]
+            registry=None,  # type: ignore[arg-type]
+        )
+    )
+    assert finished.state == "refused"
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    warnings = _messages(_logs, _stdlib_logging.WARNING)
+    assert any("org capture run started" in line and "tenant_id=t" in line for line in debugs)
+    assert any("org capture refused" in line and "tenant_id=t" in line for line in warnings)
+
+
+def test_clone_lock_logs_hold_and_busy(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """One hold logs at INFO; the refused second writer warns once."""
+    import tempfile
+    from pathlib import Path
+
+    from inquest.runtime.clone_lock import CloneBusy, hold_clone_lock
+
+    dest = Path(tempfile.mkdtemp()) / "shop"
+    try:
+        with hold_clone_lock(dest):
+            try:
+                with hold_clone_lock(dest):
+                    raise AssertionError("second hold must not succeed")
+            except CloneBusy:
+                pass
+    finally:
+        marker = dest.parent / "shop.lock"
+        if marker.exists():
+            marker.unlink()
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    warnings = _messages(_logs, _stdlib_logging.WARNING)
+    assert any("clone lock held" in line for line in infos)
+    assert any("clone lock busy" in line for line in warnings)
+
+
+def test_key_tables_ranking_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+    tmp_path,
+) -> None:
+    """Key-table ranking logs one DEBUG plus one terminal INFO with identifiers."""
+    import subprocess
+    from pathlib import Path
+
+    from inquest.edge.routes_operator import _key_tables
+    from inquest.registry.assembly import onboard_repository
+
+    fixture = Path("tests/fixtures/c05/sample-java-db").resolve()
+    dest = tmp_path / "t" / "acme" / "shop"
+    dest.parent.mkdir(parents=True)
+    import shutil
+
+    shutil.copytree(fixture, dest)
+    subprocess.run(["git", "init"], cwd=dest, check=True, capture_output=True)
+    subprocess.run(["git", "add", "-A"], cwd=dest, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "seed"],
+        cwd=dest,
+        check=True,
+        capture_output=True,
+    )
+    entry = onboard_repository(
+        "t", "acme/shop", "shop", ("shop-service",), ("postgresql",), "Shop.", ()
+    )
+    report = _key_tables("acme/shop", dest, entry, "default", 20)
+    assert report.repo_root == "acme/shop"
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any("key tables requested" in line and "repo_root=acme/shop" in line for line in debugs)
+    assert any("key tables ranked" in line and "repo_root=acme/shop" in line for line in infos)
+
+
+def test_bao_credential_store_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Bao-routed puts log one DEBUG plus one INFO with ids, never the secret."""
+    import asyncio
+
+    from inquest.operator.bao_credentials import BaoCredentialStore
+
+    class _Inner:
+        def __init__(self) -> None:
+            self.rows: dict[tuple[str, str], tuple[str, bytes]] = {}
+
+        async def put(
+            self,
+            tenant_id: str,
+            name: str,
+            provider: str,
+            plaintext: bytes,
+            scopes: tuple[str, ...],
+        ) -> None:
+            self.rows[(tenant_id, name)] = (provider, plaintext)
+
+        async def fetch_plaintext(self, tenant_id: str, name: str) -> bytes | None:
+            stored = self.rows.get((tenant_id, name))
+            return stored[1] if stored is not None else None
+
+        async def provider_of(self, tenant_id: str, name: str) -> str | None:
+            stored = self.rows.get((tenant_id, name))
+            return stored[0] if stored is not None else None
+
+        def supports_provider(self, provider: str) -> bool:
+            return True
+
+        async def revoke(self, tenant_id: str, name: str) -> bool:
+            return self.rows.pop((tenant_id, name), None) is not None
+
+        async def list_summaries(self, tenant_id: str) -> list:
+            return []
+
+    class _Bao:
+        def __init__(self) -> None:
+            self.secrets: dict[str, dict[str, str]] = {}
+
+        async def put_secret(self, path: str, data: dict[str, str]) -> None:
+            self.secrets[path] = dict(data)
+
+        async def get_secret(self, path: str) -> dict[str, str] | None:
+            return self.secrets.get(path)
+
+        async def delete_secret(self, path: str) -> None:
+            self.secrets.pop(path, None)
+
+    store = BaoCredentialStore(_Inner(), _Bao())  # type: ignore[arg-type]
+    dsn = "postgresql+asyncpg://billing_ro:s3cret@db.internal:5432/billing"
+    asyncio.run(store.put("t", "billing", "db", dsn.encode(), ()))
+    assert asyncio.run(store.fetch_plaintext("t", "billing")) == dsn.encode()
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any(
+        "bao credential store requested" in line and "tenant_id=t" in line for line in debugs
+    )
+    assert any("bao credential stored" in line and "name=billing" in line for line in infos)
+    assert any(
+        "bao credential fetch requested" in line and "tenant_id=t" in line for line in debugs
+    )
+    assert any("bao credential fetched" in line and "name=billing" in line for line in infos)
+    assert all("s3cret" not in line for line in debugs + infos)
+
+
+def test_database_intake_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Database intake logs one DEBUG plus one INFO with ids, never the DSN."""
+    import asyncio
+
+    from pydantic import SecretStr
+
+    from inquest.operator.credentials import receive_database_credential
+    from tests.doubles.operator_ports import FakeCredentials
+
+    async def _pass(dsn: SecretStr, dialect: str) -> None:
+        pass
+
+    stores = FakeCredentials()
+    dsn = "postgresql+asyncpg://billing_ro:s3cret@db.internal:5432/billing"
+    scopes = asyncio.run(
+        receive_database_credential("t", "billing", SecretStr(dsn), "postgresql", stores, _pass)
+    )
+    assert scopes == ()
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any(
+        "database credential intake requested" in line and "tenant_id=t" in line for line in debugs
+    )
+    assert sum("database credential accepted" in line for line in infos) == 1
+    assert any("name=billing" in line for line in infos)
+    assert all("s3cret" not in line for line in debugs + infos)

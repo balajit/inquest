@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "mapper.dtd">
+<mapper namespace="com.example.orders.OrderMapper">
+  <select id="findLines" resultType="com.example.orders.model.OrderLine">
+    SELECT order_id, sku, quantity FROM order_line WHERE order_id = #{orderId}
+  </select>
+  <update id="markShipped">
+    UPDATE orders SET status = 'shipped' WHERE order_id = #{orderId}
+  </update>
+</mapper>

@@ -89,30 +89,37 @@ def assert_repo_guiding_port_contract(make: Callable[[], RepoGuidingAgentPort]) 
 
 
 class ScriptedRepoInventory:
-    """Inventory port fake over canned entries. Reads and writes stay in memory."""
+    """Inventory port fake keyed by tenant. Reads and writes stay in memory."""
 
-    def __init__(self, *entries: RepoEntry) -> None:
-        self._entries: list[RepoEntry] = list(entries)
+    def __init__(self, *entries: RepoEntry, tenant_id: str = "t") -> None:
+        self._entries: dict[str, list[RepoEntry]] = {tenant_id: list(entries)}
+
+    def _rows(self, tenant_id: str) -> list[RepoEntry]:
+        """One tenant's rows, created on first write. No cross-tenant leaks."""
+        return self._entries.setdefault(tenant_id, [])
 
     async def list_repos(self, tenant_id: str) -> tuple[RepoEntry, ...]:
         """Return canned entries in stored order."""
-        return tuple(self._entries)
+        return tuple(self._rows(tenant_id))
 
-    async def add_or_update(self, entry: RepoEntry) -> None:
-        """Upsert one entry keyed by repo_root."""
-        self._entries = [item for item in self._entries if item.repo_root != entry.repo_root]
-        self._entries.append(entry)
+    async def add_or_update(self, tenant_id: str, entry: RepoEntry) -> None:
+        """Upsert one entry keyed by (tenant_id, repo_root)."""
+        rows = self._rows(tenant_id)
+        kept = [item for item in rows if item.repo_root != entry.repo_root]
+        kept.append(entry)
+        self._entries[tenant_id] = kept
 
-    async def remove(self, repo_root: str) -> None:
-        """Delete one entry by repo_root. Unknown roots fail closed."""
-        kept = [item for item in self._entries if item.repo_root != repo_root]
-        if len(kept) == len(self._entries):
+    async def remove(self, tenant_id: str, repo_root: str) -> None:
+        """Delete one entry by (tenant_id, repo_root). Unknown rows fail closed."""
+        rows = self._rows(tenant_id)
+        kept = [item for item in rows if item.repo_root != repo_root]
+        if len(kept) == len(rows):
             raise RepoInventoryError(f"unknown repo root: {repo_root}")
-        self._entries = kept
+        self._entries[tenant_id] = kept
 
 
 def assert_repo_inventory_port_contract(make: Callable[[], RepoInventoryPort]) -> None:
-    """Shared inventory shape: list, upsert, remove; unknown removal refuses."""
+    """Shared inventory shape: per-tenant list, upsert, remove; unknown removal refuses."""
 
     async def _check() -> None:
         port = make()
@@ -122,14 +129,15 @@ def assert_repo_inventory_port_contract(make: Callable[[], RepoInventoryPort]) -
             service_names=("checkout-handler",),
             datasource_ids=("checkout",),
         )
-        await port.add_or_update(entry)
+        await port.add_or_update("t", entry)
         assert await port.list_repos("t") == (entry,)
-        await port.add_or_update(entry)
+        await port.add_or_update("t", entry)
         assert await port.list_repos("t") == (entry,)
-        await port.remove("shop/checkout")
+        assert await port.list_repos("other") == ()
+        await port.remove("t", "shop/checkout")
         assert await port.list_repos("t") == ()
         try:
-            await port.remove("shop/missing")
+            await port.remove("t", "shop/missing")
             raise AssertionError("expected unknown-root refusal")
         except RepoInventoryError:
             pass
