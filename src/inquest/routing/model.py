@@ -6,6 +6,7 @@ imports intake, which would close a reasoning→routing→intake→reasoning cyc
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -70,6 +71,22 @@ class ScopeHint(BaseModel):
     reason: str = Field(min_length=1, description="Which signals fired, in one line.")
 
 
+class DatasourceRouteSignals(BaseModel):
+    """Live per-datasource signals for consult ordering. Advisory only.
+
+    Verified datasources order first — a proven connection owns the consult
+    order — and hot datasources break ties within equal standing. Unverified
+    or cold datasources are ordered around, never dropped: grants stay
+    enforced per operation at the gateway, and a cold table is consulted
+    later, never excluded.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    verified: bool = Field(default=False, description="Probe-proven connection.")
+    hot: bool = Field(default=False, description="Folded activity says write-hot.")
+
+
 RoutingStrategy = Literal["llm", "deterministic"]
 """Which engine produced a routing answer. One table holds both; this tells them apart."""
 
@@ -129,9 +146,16 @@ class RepoGuidingAgentPort(Protocol):
         ...
 
     async def resolve_scope(
-        self, tenant_id: str, hints: tuple[RepoHint, ...]
+        self,
+        tenant_id: str,
+        hints: tuple[RepoHint, ...],
+        signals: Mapping[str, DatasourceRouteSignals] | None = None,
     ) -> tuple[ScopeHint, ...]:
-        """Resolve repo hints to gateway datasource hints, in repo rank order."""
+        """Resolve repo hints to gateway datasource hints, in repo rank order.
+
+        Live signals reorder consult priority without narrowing: verified
+        first, hot breaks ties. Reasons carry the firing signals.
+        """
         ...
 
 

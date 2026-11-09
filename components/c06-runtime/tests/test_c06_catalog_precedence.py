@@ -56,7 +56,7 @@ def test_qualified_grant_does_not_leak_to_other_tables() -> None:
             "shop",
             [_table("customers", "billing")],
         )
-    assert exc_info.value.table == "customers"
+    assert exc_info.value.table == "billing.customers"
 
 
 def test_bare_grant_admits_schema_table_as_fallback() -> None:
@@ -72,7 +72,7 @@ def test_no_grant_refuses_closed() -> None:
     """No matching grant fails the capture naming the table."""
     with pytest.raises(DatasourceRefusedError) as exc_info:
         admit_tables(_grants(), "acme-billing", "shop", [_table("orders", "billing")])
-    assert exc_info.value.table == "orders"
+    assert exc_info.value.table == "billing.orders"
 
 
 def test_refusal_names_tried_forms() -> None:

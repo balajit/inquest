@@ -295,3 +295,40 @@ def test_tenant_datasource_stats_polling_opt_out_round_trip() -> None:
     assert rescoped.status_code == 200, rescoped.text
     assert rescoped.json()["stats_polling_disabled"] is True
     assert rescoped.json()["schemas"] == ["audit", "billing"]
+
+
+def test_propose_lists_qualified_tables() -> None:
+    """Proposal display carries owner-qualified names, sorted."""
+    from inquest.code_intel.model import ColumnSchema, TableRef, TableSchema
+    from inquest.edge.deps import EdgeServices
+    from tests.doubles import ScriptedCatalog
+
+    client, _ = _bound_client()
+
+    def table(schema: str, name: str) -> TableSchema:
+        return TableSchema(
+            table_ref=TableRef(datasource_id="billing-db", schema_name=schema, table_name=name),
+            columns=(ColumnSchema(name="id", data_type="INTEGER", nullable=False),),
+            primary_key=("id",),
+            foreign_keys=(),
+        )
+
+    services = client.app.state.services
+    client.app.state.services = EdgeServices(
+        code_search=services.code_search,
+        log_search=services.log_search,
+        catalog=ScriptedCatalog(
+            table("billing", "orders"),
+            table("audit", "orders"),
+            tenant_id="Apple-billing",
+            datasource_id="billing-db",
+        ),
+        evidence=services.evidence,
+        checkout_root=services.checkout_root,
+    )
+    proposed = client.post(
+        "/v1/operator/op-1/tenants/Apple-billing/applications/shop/datasources/propose",
+        json={"datasource_id": "billing-db", "dialect": "postgresql", "credential": "billing-ro"},
+    )
+    assert proposed.status_code == 200, proposed.text
+    assert proposed.json()["tables"] == ["audit.orders", "billing.orders"]

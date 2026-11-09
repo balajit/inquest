@@ -27,6 +27,7 @@ def write_report(report: dict[str, object], out_dir: str | Path) -> Path:
         "failed": summary.get("failed", 0),
         "skipped": summary.get("skipped", 0),
         "hint_hit_rate": summary.get("hint_hit_rate"),
+        "activity_hint_hit_rate": summary.get("activity_hint_hit_rate"),
         "total_ms": summary.get("total_ms", 0),
     }
     with (directory / "trend.jsonl").open("a", encoding="utf-8") as handle:

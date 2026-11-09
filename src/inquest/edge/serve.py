@@ -259,7 +259,6 @@ def create_dev_app() -> FastAPI:
             poller_task = asyncio.create_task(
                 poller_loop(
                     PollerDeps(
-                        pool=pool,
                         tenants=tenant_store,
                         datasources=_datasource_store,
                         credentials=_credential_store,

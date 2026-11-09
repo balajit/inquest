@@ -33,7 +33,6 @@ from inquest.runtime.diagnostics import (
     DiagnosticRunner,
     PlannedQueryError,
     PlanReason,
-    _match_table,
     _tables_in_sql,
     build_final,
     build_template,
@@ -42,9 +41,9 @@ from inquest.runtime.diagnostics import (
     template_hash,
     validate_select_only,
 )
+from tests.doubles import ScriptedCatalog, ScriptedQueryBank
 from tests.doubles.grant_ports import AllowAllGrants
 from tests.doubles.mcp_ports import ScriptedMcpQuery
-from tests.doubles.querybank_ports import ScriptedQueryBank
 
 
 def _scope() -> RevisionScope:
@@ -162,14 +161,6 @@ def test_catalog_fingerprint_changes_with_shape() -> None:
         update={"columns": (ColumnSchema(name="id", data_type="INTEGER"),)}
     )
     assert catalog_fingerprint([renamed, altered[1]]) != left
-
-
-def test_match_table_case_tolerant() -> None:
-    """Live names match exactly first, then case-insensitively."""
-    catalog = {t.table_ref.table_name: t for t in _catalog()}
-    assert _match_table(catalog, "orders") is not None
-    assert _match_table(catalog, "ORDERS") is not None
-    assert _match_table(catalog, "orderss") is None
 
 
 def test_validate_select_only_matrix() -> None:
@@ -383,3 +374,255 @@ def test_touchpoints_resolve_per_source_namespace() -> None:
     assert seen == ["a", "b"]
     assert any(ref.startswith("alpha") for ref in refs)
     assert any(ref.startswith("beta") for ref in refs)
+
+
+def test_match_qualified_table_pins_schema_and_splits_dotted() -> None:
+    """Bare names resolve on a schema-less catalog; any schema qualifier misses."""
+    from inquest.runtime.diagnostics import _match_qualified_table, _qualified_table_index
+
+    catalog = _catalog()
+    index = _qualified_table_index(catalog)
+    assert _match_qualified_table(index, None, "orders") is not None
+    assert _match_qualified_table(index, None, "ORDERS") is not None
+    assert _match_qualified_table(index, None, "missing") is None
+    # No schema owns these tables, so every qualifier misses — never another
+    # schema's table by fallback.
+    assert _match_qualified_table(index, "shop", "orders") is None
+    assert _match_qualified_table(index, None, "shop.orders") is None
+
+
+def test_match_qualified_table_rejects_ambiguous_bare_names() -> None:
+    """Same bare name in two schemas resolves to nothing without a qualifier."""
+    from inquest.code_intel.model import TableRef
+    from inquest.runtime.diagnostics import _match_qualified_table, _qualified_table_index
+
+    left = TableSchema(
+        table_ref=TableRef(datasource_id="shop", schema_name="billing", table_name="orders"),
+        columns=(),
+        primary_key=(),
+        foreign_keys=(),
+    )
+    right = left.model_copy(
+        update={
+            "table_ref": TableRef(datasource_id="shop", schema_name="audit", table_name="orders")
+        }
+    )
+    index = _qualified_table_index([left, right])
+    assert _match_qualified_table(index, None, "orders") is None
+    assert _match_qualified_table(index, "billing", "orders") is left
+    assert _match_qualified_table(index, None, "billing.orders") is left
+    assert _match_qualified_table(index, "BILLING", "ORDERS") is left
+
+
+def test_touchpoint_with_schema_resolves_pinned_table() -> None:
+    """A schema-carrying touchpoint resolves first despite an ambiguous bare name."""
+    from inquest.code_intel.model import TableRef
+    from inquest.runtime.diagnostics import _candidate_tables
+
+    left = TableSchema(
+        table_ref=TableRef(datasource_id="shop", schema_name="billing", table_name="orders"),
+        columns=(),
+        primary_key=(),
+        foreign_keys=(),
+    )
+    right = left.model_copy(
+        update={
+            "table_ref": TableRef(datasource_id="shop", schema_name="audit", table_name="orders")
+        }
+    )
+    op = _namespaced_op("shop", "orders").model_copy(
+        update={
+            "table_ref": TableRef(datasource_id="shop", schema_name="billing", table_name="orders")
+        }
+    )
+    found = _candidate_tables(("orders",), (op,), [left, right])
+    assert found[0].table_ref.schema_name == "billing"
+
+
+def test_inline_gate_names_missing_tables_on_stale_template() -> None:
+    """A changed hash with an unresolvable table refuses naming the table."""
+    from inquest.runtime.diagnostics import build_template, plan_queries, template_hash
+    from inquest.runtime.querybank import SavedQuery
+
+    catalog = _catalog()
+    touchpoints = (_namespaced_op("shop", "orders"),)
+    plans = plan_queries(("orders",), touchpoints, catalog)
+    assert plans, "expected the orders plan to exist"
+    plan = plans[0]
+    index = {t.table_ref.table_name: t for t in catalog}
+    query_id = template_hash(build_template(plan, index), plan.tables, "postgresql")
+    bank = ScriptedQueryBank(
+        SavedQuery(
+            id=query_id,
+            tenant_id="t",
+            template="SELECT 1",
+            tables=(TableRef(datasource_id="shop", table_name="ghost"),),
+            dialect=DatabaseDialect.POSTGRESQL,
+            reason=PlanReason.PK_LOOKUP,
+            created=datetime.now(UTC),
+            catalog_hash="0" * 64,
+        )
+    )
+    runner = DiagnosticRunner(
+        AllowAllGrants(),
+        ScriptedCatalog(*catalog),
+        CodeFactsService(),
+        {"shop": ScriptedMcpQuery({"a": 1})},
+        {"shop": "fake"},
+        bank,
+        DiagnosticQueryConfig(timeout_s=10.0, max_attempts=1),
+    )
+    with pytest.raises(PlannedQueryError, match="ghost"):
+        asyncio.run(
+            runner.ask(
+                _question(query_terms=("orders",), touchpoints=touchpoints),
+                corpus=CheckoutCorpus(),
+                scope=_scope(),
+                sources=[_source()],
+                row_limit=10,
+            )
+        )
+
+
+def test_inline_gate_proceeds_when_changed_hash_resolves() -> None:
+    """A changed hash with all tables resolvable runs and rewrites the hash."""
+    from inquest.runtime.diagnostics import build_template, plan_queries, template_hash
+    from inquest.runtime.querybank import SavedQuery
+
+    catalog = _catalog()
+    touchpoints = (_namespaced_op("shop", "orders"),)
+    plans = plan_queries(("orders",), touchpoints, catalog)
+    assert plans, "expected the orders plan to exist"
+    plan = plans[0]
+    index = {t.table_ref.table_name: t for t in catalog}
+    query_id = template_hash(build_template(plan, index), plan.tables, "postgresql")
+    bank = ScriptedQueryBank(
+        SavedQuery(
+            id=query_id,
+            tenant_id="t",
+            template="SELECT 1",
+            tables=(TableRef(datasource_id="shop", table_name="orders"),),
+            dialect=DatabaseDialect.POSTGRESQL,
+            reason=PlanReason.PK_LOOKUP,
+            created=datetime.now(UTC),
+            catalog_hash="0" * 64,
+        )
+    )
+    runner = DiagnosticRunner(
+        AllowAllGrants(),
+        ScriptedCatalog(*catalog),
+        CodeFactsService(),
+        {"shop": ScriptedMcpQuery({"a": 1})},
+        {"shop": "fake"},
+        bank,
+        DiagnosticQueryConfig(timeout_s=10.0, max_attempts=1),
+    )
+    asyncio.run(
+        runner.ask(
+            _question(query_terms=("orders",), touchpoints=touchpoints),
+            corpus=CheckoutCorpus(),
+            scope=_scope(),
+            sources=[_source()],
+            row_limit=10,
+        )
+    )
+    stored = bank.get("t", query_id)
+    assert stored is not None
+    assert stored.catalog_hash != "0" * 64
+
+
+def _schema_catalog() -> list[TableSchema]:
+    def table(schema: str, name: str) -> TableSchema:
+        return TableSchema(
+            table_ref=TableRef(datasource_id="shop", schema_name=schema, table_name=name),
+            columns=(ColumnSchema(name="id", data_type="INTEGER"),),
+            primary_key=("id",),
+            foreign_keys=(),
+        )
+
+    # Single schema on purpose: the grant gate is under test here, and a
+    # same-named second schema would make every bare plan ambiguous by design.
+    return [table("billing", "orders")]
+
+
+def _schema_op(schema: str, name: str) -> DbOperationRef:
+    return DbOperationRef(
+        symbol_ref=_ref(f"shop.Controller#{name}"),
+        table_ref=TableRef(datasource_id="shop", schema_name=schema, table_name=name),
+        operation=DbOperation.SELECT,
+        confidence=OutcomeStatus.RESOLVED,
+    )
+
+
+class _QualifiedOnlyGrants:
+    """GrantPort fake admitting exactly the resources it is given."""
+
+    def __init__(self, *allowed: str) -> None:
+        self._allowed = set(allowed)
+
+    def check(self, tenant_id: str, capability: str, datasource_id: str, resource: str) -> object:
+        from inquest.profiles.grants import GrantReason, GrantVerdict
+
+        _ = (tenant_id, capability, datasource_id)
+        if resource in self._allowed:
+            return GrantVerdict(allow=True, reason=GrantReason.ALLOWED)
+        return GrantVerdict(allow=False, reason=GrantReason.NO_MATCH)
+
+
+def _schema_runner(grants: object, catalog: list[TableSchema]) -> DiagnosticRunner:
+    return DiagnosticRunner(
+        grants,  # type: ignore[arg-type]
+        ScriptedCatalog(*catalog),
+        CodeFactsService(),
+        {"shop": ScriptedMcpQuery({"id": 1})},
+        {"shop": "fake"},
+        ScriptedQueryBank(),
+        DiagnosticQueryConfig(timeout_s=10.0, max_attempts=1),
+    )
+
+
+def test_gate_admits_qualified_grant_for_resolved_schema() -> None:
+    """A schema-scoped grant admits its table through the qualified gate."""
+    runner = _schema_runner(_QualifiedOnlyGrants("billing.orders"), _schema_catalog())
+    result = asyncio.run(
+        runner.ask(
+            _question(query_terms=("orders",), touchpoints=(_schema_op("billing", "orders"),)),
+            corpus=CheckoutCorpus(),
+            scope=_scope(),
+            sources=[_source()],
+            row_limit=10,
+        )
+    )
+    assert len(result.rows) > 0
+
+
+def test_gate_falls_back_to_bare_grant() -> None:
+    """Legacy bare grants still admit schema-qualified tables in diagnostics."""
+    runner = _schema_runner(_QualifiedOnlyGrants("orders"), _schema_catalog())
+    result = asyncio.run(
+        runner.ask(
+            _question(query_terms=("orders",), touchpoints=(_schema_op("billing", "orders"),)),
+            corpus=CheckoutCorpus(),
+            scope=_scope(),
+            sources=[_source()],
+            row_limit=10,
+        )
+    )
+    assert len(result.rows) > 0
+
+
+def test_gate_refuses_ungranted_schema() -> None:
+    """No matching grant form refuses closed with the bare plan name."""
+    from inquest.runtime.db import DatasourceRefusedError
+
+    runner = _schema_runner(_QualifiedOnlyGrants("audit.orders"), _schema_catalog())
+    with pytest.raises(DatasourceRefusedError, match="orders"):
+        asyncio.run(
+            runner.ask(
+                _question(query_terms=("orders",), touchpoints=(_schema_op("billing", "orders"),)),
+                corpus=CheckoutCorpus(),
+                scope=_scope(),
+                sources=[_source()],
+                row_limit=10,
+            )
+        )

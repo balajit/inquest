@@ -62,6 +62,29 @@ def analyze_trace(trace: dict[str, object], question: BenchQuestion | None = Non
     checks["evidence_served"] = total > 0 or asked.band == "fake"
     if total == 0 and asked.band != "fake":
         notes.append("no evidence rows served")
+    hot_ids = {
+        str(hint.get("datasource_id", ""))
+        for hint in _hints(trace)
+        if "hot" in str(hint.get("reason", "")).split()
+    }
+    hot_ids.discard("")
+    ev_ids = {
+        str(entry.get("datasource", ""))
+        for entry in _evidence_entries(trace)
+        if isinstance(entry, dict)
+    }
+    ev_ids.discard("")
+    if not hot_ids:
+        checks["activity_hint_hit"] = True
+        notes.append("no hot hints to test")
+    elif not ev_ids:
+        checks["activity_hint_hit"] = True
+        notes.append("no evidence to test")
+    else:
+        hit = bool(hot_ids & ev_ids)
+        checks["activity_hint_hit"] = hit
+        if not hit:
+            notes.append("evidence missed the hot set")
     evidence_expectations = asked.expected_evidence
     checks["evidence_expectations"] = True
     if evidence_expectations is None:
@@ -83,6 +106,14 @@ def _hints(trace: dict[str, object]) -> list[dict[str, object]]:
     hints = routing.get("hints", [])
     assert isinstance(hints, list)
     return [hint for hint in hints if isinstance(hint, dict)]
+
+
+def _evidence_entries(trace: dict[str, object]) -> list[object]:
+    evidence = trace.get("evidence", {})
+    assert isinstance(evidence, dict)
+    entries = evidence.get("entries", [])
+    assert isinstance(entries, list)
+    return entries
 
 
 def diff_traces(first: dict[str, object], second: dict[str, object]) -> dict[str, list[str]]:

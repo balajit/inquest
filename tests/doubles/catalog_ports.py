@@ -27,6 +27,7 @@ class ScriptedCatalog:
         tenant_id: str = "t",
         datasource_id: str = "shop",
         dialect: DatabaseDialect = DatabaseDialect.POSTGRESQL,
+        snapshot: StoredCatalog | None = None,
     ) -> None:
         self._tenant_id = tenant_id
         self._result = DatabaseCatalogResult(
@@ -36,6 +37,7 @@ class ScriptedCatalog:
             from_snapshot=True,
         )
         self._datasource_id = datasource_id
+        self._snapshot = snapshot
 
     async def capture(self, request: DatabaseCatalogRequest) -> DatabaseCatalogResult:
         """Return the canned catalog for the owning tenant; empty otherwise."""
@@ -46,6 +48,12 @@ class ScriptedCatalog:
                 reflected_at=datetime.now(UTC),
             )
         return self._result
+
+    async def read_snapshot(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
+        """Return the seeded snapshot, or None when absent or foreign."""
+        if (tenant_id, datasource_id) != (self._tenant_id, self._datasource_id):
+            return None
+        return self._snapshot
 
 
 class PresetSnapshots:
@@ -141,7 +149,7 @@ def assert_catalog_port_contract(make: Callable[[], DatabaseCatalogPort]) -> Non
     from pydantic import SecretStr
 
     from inquest.code_intel.model import TableRef
-    from inquest.runtime.db import DatabaseCatalogRequest, DatasourceRef
+    from inquest.runtime.db import DatabaseCatalogRequest, DatasourceRef, StoredCatalog
 
     async def _check() -> None:
         port = make()
@@ -176,6 +184,25 @@ def assert_catalog_port_contract(make: Callable[[], DatabaseCatalogPort]) -> Non
             )
         )
         assert other.tables == ()
+        assert await fake.read_snapshot("t", "shop") is None
+        assert await fake.read_snapshot("other", "shop") is None
+        from datetime import UTC, datetime
+
+        seeded = ScriptedCatalog(
+            table,
+            snapshot=StoredCatalog(
+                tenant_id="t",
+                datasource_id="shop",
+                dialect=DatabaseDialect.POSTGRESQL,
+                fingerprint="fp-1",
+                tables=(table,),
+                reflected_at=datetime.now(UTC),
+                checked_at=datetime.now(UTC),
+            ),
+        )
+        assert isinstance(seeded, DatabaseCatalogPort)
+        assert await seeded.read_snapshot("t", "shop") is not None
+        assert await seeded.read_snapshot("t", "ghost") is None
 
     asyncio.run(_check())
 

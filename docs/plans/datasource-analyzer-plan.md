@@ -40,7 +40,7 @@ Status: planned, no approval to start. Work begins only on explicit go.
 
 - Capture: graph build always, qualified matching, rewrite-vs-touch, D8 inline net retained.
 - `revalidate` resolve-based admission; diagnostics gate drops hash half, logs drift.
-- Propose display (qualified names plus refused), validate matching, `_key_tables` snapshot branch, ranking velocity/freshness term with reasons.
+- Propose display (qualified names; refusal aborts fail-closed naming the table for human escalation, no partial proposals), `_key_tables` snapshot branch, ranking velocity/freshness term with reasons.
 - Routing: verified owns, hotness tiebreak, grant-aware ordering, activity-hint-hit benchmark counterpart.
 - Gates: contract goldens (refused plus hotness reasons), timestamped-reason pins, hinted==unhinted suites still green, full `pytest` plus integration pass per the house rule.
 

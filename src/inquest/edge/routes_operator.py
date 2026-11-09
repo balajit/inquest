@@ -10,7 +10,9 @@ key stay global; writes and listings are operator-scoped.
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -34,6 +36,7 @@ from inquest.code_intel.service_names import extract_service_names
 from inquest.code_intel.tables import (
     CodeTableLinkRequest,
     CodeTableLinkService,
+    TableActivity,
     rank_key_tables,
 )
 from inquest.edge.deps import require_services
@@ -162,6 +165,8 @@ from inquest.runtime.db import (
     DatabaseCatalogRequest,
     DatabaseDialect,
     DatasourceRef,
+    StoredCatalog,
+    TableOutcome,
     dsn_connection_metadata,
 )
 from inquest.runtime.git_clone import (
@@ -1713,7 +1718,13 @@ def _binding_or_404(profile: ApplicationProfile, datasource_id: str) -> Datasour
 async def propose_datasource(
     request: Request, operator_id: str, tenant_id: str, name: str, body: ProposeDatasourceBody
 ) -> SchemaMapProposal:
-    """List what a stored connection can see. Reads live schemas, writes nothing."""
+    """List what a stored connection can see. Reads live schemas, writes nothing.
+
+    Tables display schema-qualified. A grant refusal aborts fail-closed with
+    a 403 naming the qualified table: knowing the shape is not the data, and
+    a missing table the investigation needs escalates to a human (scope
+    narrowing or grant review), never to a silent partial proposal.
+    """
     await _may_use_tenant(request, operator_id, tenant_id, admin=False)
     services = require_operator_services(request)
     tenant = await services.tenants.get(tenant_id)
@@ -1736,7 +1747,14 @@ async def propose_datasource(
             force_refresh=True,
         )
     )
-    tables = sorted({table.table_ref.table_name for table in result.tables})
+    tables = sorted(
+        {
+            f"{table.table_ref.schema_name}.{table.table_ref.table_name}"
+            if table.table_ref.schema_name
+            else table.table_ref.table_name
+            for table in result.tables
+        }
+    )
     logger.info(
         "datasource proposed tenant_id=%s name=%s datasource_id=%s tables=%d truncated=%s",
         tenant_id,
@@ -2272,6 +2290,42 @@ async def scan_repo(
         raise HTTPException(status_code=502, detail=f"checkout unreadable: {canonical}") from exc
 
 
+def _activity_from_snapshot(snapshot: StoredCatalog) -> dict[str, TableActivity]:
+    """Resolve folded windows into ranking signals, keyed casefolded-qualified.
+
+    Rate takes the first known window (daily, weekly, hourly, monthly); the
+    trend word rides through verbatim for reason rendering. Ranking consumes
+    both maps as distinct evidence per the agentic split.
+    """
+    activity: dict[str, TableActivity] = {}
+    for key, fold in snapshot.windows.items():
+        rate = fold.v_24h
+        if rate is None:
+            rate = fold.v_7d
+        if rate is None:
+            rate = fold.v_1h
+        if rate is None:
+            rate = fold.v_30d
+        trend = snapshot.trend_outcomes.get(key)
+        trend_word: Literal["", "reload-suspected", "churn", "zeroed"] = ""
+        if trend is TableOutcome.RELOAD_SUSPECTED:
+            trend_word = "reload-suspected"
+        elif trend is TableOutcome.CHURN:
+            trend_word = "churn"
+        elif trend is TableOutcome.ZEROED:
+            trend_word = "zeroed"
+        activity[key.casefold()] = TableActivity(
+            rate_per_day=rate,
+            last_write=fold.last_ts,
+            trend=trend_word,
+        )
+    logger.debug(
+        "key-table activity resolved tables=%d",
+        len(activity),
+    )
+    return activity
+
+
 @traced("operator.repo.key_tables.rank")
 @timed("operator.repo.key_tables.rank")
 def _key_tables(
@@ -2280,8 +2334,14 @@ def _key_tables(
     stored: RepositoryDetails,
     datasource_id: str,
     limit: int,
+    snapshot: StoredCatalog | None = None,
 ) -> KeyTablesReport:
-    """Static DDL plus mined operations plus recorded owns, ranked with reasons."""
+    """Static DDL plus mined operations plus recorded owns, ranked with reasons.
+
+    A stored snapshot adds the advisory activity branch: folded velocity and
+    freshness promote, trend words explain, and structural order still wins
+    ties. Absent snapshot means today's static path, unchanged.
+    """
     logger.debug(
         "key tables requested repo_root=%s datasource_id=%s limit=%d",
         canonical,
@@ -2306,10 +2366,13 @@ def _key_tables(
             datasource_id=datasource_id,
         )
     )
+    activity = _activity_from_snapshot(snapshot) if snapshot is not None else {}
     ranked = rank_key_tables(
         list(linked.tables),
         list(facts.db_operations),
         owns=tuple(stored.owns),
+        activity=activity,
+        at=datetime.now(UTC),
     )
     entries = [
         KeyTableEntry(
@@ -2356,14 +2419,17 @@ async def key_tables(
     dest = _checkout_dir(tenant_id, canonical)
     if dest is None or not dest.is_dir():
         raise HTTPException(status_code=404, detail=f"checkout missing: {canonical}")
+    datasource_id = body.datasource_id.strip() or "default"
+    snapshot = await require_services(request).catalog.read_snapshot(tenant_id, datasource_id)
     try:
         return await run_blocking(
             _key_tables,
             canonical,
             dest,
             stored,
-            body.datasource_id.strip() or "default",
+            datasource_id,
             body.limit,
+            snapshot,
         )
     except (NotADirectoryError, CloneFailed) as exc:
         raise HTTPException(status_code=502, detail=f"checkout unreadable: {canonical}") from exc

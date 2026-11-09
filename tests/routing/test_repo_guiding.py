@@ -8,11 +8,14 @@ import pytest
 
 from inquest.evidence.inventory import StaticRepoInventory
 from inquest.routing.model import (
+    DatasourceRouteSignals,
     RepoEntry,
     RepoGuidingAgentPort,
+    RepoHint,
     RepoInventoryError,
     RoutingReference,
     RoutingRequest,
+    ScopeHint,
 )
 from inquest.routing.rank import rank_services
 from inquest.routing.services import build_repo_guiding_agent, inventory_digest
@@ -808,3 +811,73 @@ def test_route_map_cache_round_trip_and_expiry() -> None:
         assert await cache.get("t") is None
 
     asyncio.run(scenario())
+
+
+def _hints() -> tuple[RepoHint, ...]:
+    return (
+        RepoHint(repo_root="shop/checkout", rank=1, reason="ref:orders"),
+        RepoHint(repo_root="shop/pricing", rank=2, reason="ref:price"),
+        RepoHint(repo_root="shop/cart", rank=3, reason="ref:cart"),
+    )
+
+
+def _resolve(**signals: dict[str, object]) -> tuple[ScopeHint, ...]:
+    agent = build_repo_guiding_agent(ScriptedRepoInventory(*_inventory()))
+    parsed = {
+        name: DatasourceRouteSignals(**spec)  # type: ignore[arg-type]
+        for name, spec in signals.items()
+    }
+    resolved = asyncio.run(agent.resolve_scope("t", _hints(), parsed))
+    assert all(isinstance(hint, ScopeHint) for hint in resolved)
+    return resolved
+
+
+def test_resolve_scope_follows_repo_rank_without_signals() -> None:
+    """No signals means today's order: repo rank, then sorted datasource."""
+    assert [hint.datasource_id for hint in _resolve()] == [
+        "checkout",
+        "premiums",
+        "pricing",
+        "cart",
+    ]
+    assert all("verified" not in hint.reason and "hot" not in hint.reason for hint in _resolve())
+
+
+def test_resolve_scope_verified_owns_the_order() -> None:
+    """A verified datasource leads even from the last-ranked repo; nothing drops."""
+    resolved = _resolve(cart={"verified": True})
+    assert [hint.datasource_id for hint in resolved][0] == "cart"
+    assert {hint.datasource_id for hint in resolved} == {
+        "checkout",
+        "premiums",
+        "pricing",
+        "cart",
+    }
+    assert "verified" in resolved[0].reason
+    # Rank describes the emitted consult order, which the gateway follows.
+    assert [hint.rank for hint in resolved] == [1, 2, 3, 4]
+
+
+def test_resolve_scope_hot_breaks_ties() -> None:
+    """Hotness reorders within a verification class without touching repo rank."""
+    resolved = _resolve(pricing={"hot": True})
+    ids = [hint.datasource_id for hint in resolved]
+    assert ids.index("pricing") < ids.index("premiums")
+    assert "hot" in next(hint.reason for hint in resolved if hint.datasource_id == "pricing")
+    # Cold datasources keep their repo-ranked positions around the hot one.
+    assert ids[0] == "checkout"
+
+
+def test_resolve_scope_verified_repo_rank_hot() -> None:
+    """Ordering keys compose: verified class, then repo rank, then hot."""
+    resolved = _resolve(
+        premiums={"verified": True, "hot": True},
+        cart={"verified": True},
+        pricing={"hot": True},
+    )
+    assert [hint.datasource_id for hint in resolved] == [
+        "premiums",
+        "cart",
+        "checkout",
+        "pricing",
+    ]

@@ -1,6 +1,7 @@
 """RepoGuidingAgent: starting-service routing, deterministic core plus LLM judge."""
 
 from inquest.routing.model import (
+    DatasourceRouteSignals,
     RepoEntry,
     RepoGuidingAgentPort,
     RepoInventoryError,
@@ -21,6 +22,7 @@ from inquest.routing.services import (
 )
 
 __all__ = [
+    "DatasourceRouteSignals",
     "RepoEntry",
     "RepoGuidingAgent",
     "RepoGuidingAgentPort",

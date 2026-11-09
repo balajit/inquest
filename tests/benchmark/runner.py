@@ -59,6 +59,12 @@ def _utc_compact() -> str:
     )
 
 
+def _activity_applicable(verdict: dict[str, object]) -> bool:
+    """A verdict tests activity guidance only with hot hints and evidence to hit."""
+    notes = str(verdict.get("notes", ""))
+    return "no hot hints to test" not in notes and "no evidence to test" not in notes
+
+
 def build_corpus(
     estate_root: str | Path, inventory: Sequence[RepoEntry], *, include_facts: bool = False
 ) -> tuple[CheckoutCorpus, dict[str, int]]:
@@ -350,6 +356,12 @@ def run_benchmark(
             hint_applicable = [
                 v for v in verdicts if v.get("checks", {}).get("top_k_hit") is not None
             ]
+            activity_hits = [
+                v
+                for v in verdicts
+                if v.get("checks", {}).get("activity_hint_hit") is True and _activity_applicable(v)
+            ]
+            activity_applicable = [v for v in verdicts if _activity_applicable(v)]
             summary = {
                 "total": len(questions),
                 "passed": sum(1 for v in verdicts if v.get("passed") is True),
@@ -362,6 +374,9 @@ def run_benchmark(
                 ),
                 "hint_hit_rate": (
                     len(hint_hits) / len(hint_applicable) if hint_applicable else None
+                ),
+                "activity_hint_hit_rate": (
+                    len(activity_hits) / len(activity_applicable) if activity_applicable else None
                 ),
                 "total_ms": (time.time() - run_started) * 1000.0,
             }

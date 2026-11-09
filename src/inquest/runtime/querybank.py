@@ -8,6 +8,7 @@ attempt; verbatim SQL is never bankable because it carries literal values.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 from typing import Protocol, runtime_checkable
 
@@ -81,15 +82,24 @@ def template_tables(query_tables: tuple[str, ...], datasource_id: str) -> tuple[
 
 @traced("runtime.querybank.revalidate")
 @timed("runtime.querybank.revalidate")
-def revalidate(entry: SavedQuery, catalog_hash: str, resolve: object = None) -> bool:
+def revalidate(
+    entry: SavedQuery,
+    catalog_hash: str,
+    resolve: Callable[[str], object | None] | None = None,
+) -> bool:
     """Whether a banked template may run against this catalog revision.
 
     Same hash runs as-is. A new hash requires every referenced table to still
-    resolve; the caller re-resolves and rewrites catalog_hash on success.
+    resolve through the caller's resolver; the caller rewrites catalog_hash
+    on success and refuses naming the missing tables otherwise. Without a
+    resolver a changed hash never admits: the caller cannot prove liveness.
     Verbatim shapes never reach here — only planner-built templates.
     """
-    _ = resolve
-    return entry.catalog_hash == catalog_hash
+    if entry.catalog_hash == catalog_hash:
+        return True
+    if resolve is None:
+        return False
+    return all(resolve(ref.table_name) is not None for ref in entry.tables)
 
 
 __all__ = [

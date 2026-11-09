@@ -26,6 +26,7 @@ from inquest.runtime.db import (
     DatasourceRef,
     DatasourceRefusedError,
     InMemoryCatalogStore,
+    StoredCatalog,
 )
 from inquest.runtime.logs import InMemoryLogSearchService, LogHit, LogSearchPort
 from inquest.runtime.services import build_database_catalog_service
@@ -231,6 +232,10 @@ def test_catalog_capture_refused_maps_to_403() -> None:
         async def capture(self, request: DatabaseCatalogRequest) -> DatabaseCatalogResult:
             _ = request
             raise DatasourceRefusedError("orders", "no_match")
+
+        async def read_snapshot(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
+            _ = (tenant_id, datasource_id)
+            return None
 
     assert isinstance(_RefusingCatalog(), DatabaseCatalogPort)
     response = _authed_client(_services(catalog=_RefusingCatalog())).post(  # type: ignore[arg-type]

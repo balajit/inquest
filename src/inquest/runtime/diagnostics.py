@@ -21,10 +21,11 @@ import sqlalchemy as sa
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.dialects import sqlite
 
+from inquest.code_intel.catalog import grant_resource_forms
 from inquest.code_intel.facts import CodeFactsPort
 from inquest.code_intel.model import DbOperationRef, RevisionScope, TableSchema
 from inquest.foundation.http.core.blocking import run_blocking
-from inquest.foundation.logging import get_logger
+from inquest.foundation.logging import bounded, get_logger
 from inquest.foundation.telemetry import timed, traced
 from inquest.profiles.grants import GrantPort
 from inquest.runtime.checkout import CheckoutCorpus
@@ -210,18 +211,49 @@ def validate_select_only(sql: str) -> None:
 
 
 def _table_index(catalog: list[TableSchema]) -> dict[str, TableSchema]:
-    """Catalog by table name. Exact match first; live truth needs no guessing."""
+    """Catalog by bare table name, for SQL rendering only.
+
+    Duplicate bare names collapse to the last schema: rendering never
+    decides identity. Every resolution decision uses _qualified_table_index.
+    """
     return {table.table_ref.table_name: table for table in catalog}
 
 
-def _match_table(index: dict[str, TableSchema], name: str) -> TableSchema | None:
-    """Resolve a touched table against the live catalog, case-tolerantly."""
-    if name in index:
-        return index[name]
-    lowered = name.lower()
-    for table_name, schema in index.items():
-        if table_name.lower() == lowered:
-            return schema
+def _qualified_table_index(catalog: list[TableSchema]) -> dict[tuple[str, str], TableSchema]:
+    """Catalog by (schema, name), casefolded, for every resolution decision."""
+    return {
+        (
+            (table.table_ref.schema_name or "").casefold(),
+            table.table_ref.table_name.casefold(),
+        ): table
+        for table in catalog
+    }
+
+
+def _match_qualified_table(
+    index: dict[tuple[str, str], TableSchema],
+    schema_name: str | None,
+    name: str,
+) -> TableSchema | None:
+    """Resolve a table reference against the live catalog.
+
+    Qualified references pin their schema: a qualified miss resolves to
+    nothing, never to another schema's same-named table. A bare name
+    resolves only when unambiguous — zero or several same-name schemas
+    mean no match, so a plan never runs against the wrong schema by
+    guesswork.
+    """
+    schema_key = (schema_name or "").casefold()
+    table_name = name
+    if not schema_key and "." in name:
+        schema_key, _, table_name = name.rpartition(".")
+        schema_key = schema_key.casefold()
+    name_key = table_name.casefold()
+    if schema_key:
+        return index.get((schema_key, name_key))
+    bare = [schema for (owner, key), schema in index.items() if key == name_key]
+    if len(bare) == 1:
+        return bare[0]
     return None
 
 
@@ -338,30 +370,39 @@ def _candidate_tables(
     catalog: list[TableSchema],
 ) -> list[TableSchema]:
     """Tables worth asking about: touched-and-resolved first, then name-matched."""
-    index = _table_index(catalog)
+    index = _qualified_table_index(catalog)
     lowered_terms = [term.lower() for term in terms if term]
     if not lowered_terms:
         return []
     ordered: list[TableSchema] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     for operation in touchpoints:
-        schema = _match_table(index, operation.table_ref.table_name)
-        if schema is None or schema.table_ref.table_name in seen:
+        schema = _match_qualified_table(
+            index, operation.table_ref.schema_name, operation.table_ref.table_name
+        )
+        if schema is None:
+            continue
+        key = (
+            schema.table_ref.schema_name or "",
+            schema.table_ref.table_name,
+        )
+        if key in seen:
             continue
         if lowered_terms and not any(
             term in schema.table_ref.table_name.lower() for term in lowered_terms
         ):
             continue
-        seen.add(schema.table_ref.table_name)
+        seen.add(key)
         ordered.append(schema)
     lowered = lowered_terms
     for schema in catalog:
         name = schema.table_ref.table_name
-        if name in seen:
+        key = (schema.table_ref.schema_name or "", name)
+        if key in seen:
             continue
         haystack = f"{name} {' '.join(column.name for column in schema.columns)}".lower()
         if any(term and term in haystack for term in lowered):
-            seen.add(name)
+            seen.add(key)
             ordered.append(schema)
     return ordered
 
@@ -402,7 +443,7 @@ def plan_queries(
         len(catalog),
     )
     candidates = _candidate_tables(terms, touchpoints, catalog)
-    index = _table_index(catalog)
+    index = _qualified_table_index(catalog)
     plans: list[PlannedQuery] = []
     for schema in candidates:
         if len(plans) >= max_queries:
@@ -423,7 +464,7 @@ def plan_queries(
             continue
         joined: PlannedQuery | None = None
         for foreign in schema.foreign_keys:
-            parent = _match_table(index, foreign.ref_table)
+            parent = _match_qualified_table(index, None, foreign.ref_table)
             if parent is None or not foreign.columns or not foreign.ref_columns:
                 continue
             if len(plans) >= max_queries:
@@ -635,6 +676,7 @@ class DiagnosticRunner:
             catalog = [t for t in captured.tables if t.table_ref.datasource_id]
             fingerprint = catalog_fingerprint(catalog)
             index = _table_index(catalog)
+            qindex = _qualified_table_index(catalog)
             plans = plan_queries(
                 question.query_terms,
                 touchpoints,
@@ -646,7 +688,7 @@ class DiagnosticRunner:
                 question,
                 source,
                 [p.table for p in plans] + [j.table for p in plans for j in p.joins],
-                index,
+                qindex,
             )
             plans = [
                 p for p in plans if p.table in allowed and all(j.table in allowed for j in p.joins)
@@ -670,15 +712,22 @@ class DiagnosticRunner:
                     )
                 )
                 stored_tables = [table.table_name for table in stored.tables]
-                if stored.catalog_hash != fingerprint and not all(
-                    _match_table(index, name) is not None for name in stored_tables
-                ):
+                from functools import partial
+
+                from inquest.runtime.querybank import revalidate
+
+                resolve = partial(_match_qualified_table, qindex, None)
+                if not revalidate(stored, fingerprint, resolve):
+                    missing = sorted(name for name in stored_tables if resolve(name) is None)
                     logger.warning(
-                        "diagnostic template stale tenant_id=%s query=%s",
+                        "diagnostic template unresolvable tenant_id=%s query=%s missing=%s",
                         question.tenant_id,
                         query_id[:12],
+                        bounded(missing),
                     )
-                    raise PlannedQueryError(f"stale diagnostic template: {query_id[:12]}")
+                    raise PlannedQueryError(
+                        f"stale diagnostic template: {query_id[:12]} missing={','.join(missing)}"
+                    )
                 final_sql = build_final(plan, index, source.dialect.value)
                 validate_select_only(final_sql)
                 result = await execute_with_retry(port, final_sql, config, server)
@@ -709,25 +758,46 @@ class DiagnosticRunner:
         question: DiagnosticQuestion,
         source: DatasourceRef,
         tables: list[str],
-        index: dict[str, TableSchema],
+        index: dict[tuple[str, str], TableSchema],
     ) -> set[str]:
-        """Grant-gate every planned table. First refusal fails the pull closed."""
+        """Grant-gate every planned table. First refusal fails the pull closed.
+
+        Existence resolves qualified-or-unambiguous-bare: an ambiguous bare
+        name matches no schema and the plan drops it rather than running
+        against the wrong one.
+        """
         allowed: set[str] = set()
         for name in dict.fromkeys(tables):
-            if _match_table(index, name) is None:
+            matched = _match_qualified_table(index, None, name)
+            if matched is None:
+                logger.debug(
+                    "diagnostic table unresolvable tenant_id=%s datasource_id=%s table=%s",
+                    question.tenant_id,
+                    source.datasource_id,
+                    name,
+                )
                 continue
-            verdict = self._grants.check(question.tenant_id, "db.read", source.datasource_id, name)
-            if not verdict.allow:
+            schema = matched.table_ref.schema_name or ""
+            refusal = None
+            for resource in grant_resource_forms(schema, name):
+                verdict = self._grants.check(
+                    question.tenant_id, "db.read", source.datasource_id, resource
+                )
+                if verdict.allow:
+                    refusal = None
+                    break
+                refusal = verdict
+            if refusal is not None:
                 logger.warning(
                     "diagnostic refused tenant_id=%s datasource_id=%s table=%s reason=%s",
                     question.tenant_id,
                     source.datasource_id,
                     name,
-                    verdict.reason.value,
+                    refusal.reason.value,
                 )
                 from inquest.runtime.db import DatasourceRefusedError
 
-                raise DatasourceRefusedError(name, verdict.reason.value)
+                raise DatasourceRefusedError(name, refusal.reason.value)
             allowed.add(name)
         return allowed
 

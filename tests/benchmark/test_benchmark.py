@@ -160,3 +160,64 @@ def test_goldens_load() -> None:
         "shop/pricing",
     ]
     assert [entry.service_names for entry in load_inventory(root)][0] == ("checkout-handler",)
+
+
+def _trace(hints: list[dict[str, object]], entries: list[dict[str, object]]) -> dict[str, object]:
+    from tests.benchmark.model import BenchQuestion
+
+    return {
+        "run_id": "r-1",
+        "question": BenchQuestion(
+            id="Q1",
+            band="accurate",
+            query="q",
+            expected_services_top_k=(),
+            expected_evidence={},
+        ).model_dump(mode="json"),
+        "routing": {"hints": hints, "inventory_digest": "d"},
+        "evidence": {"entries": entries, "total": len(entries), "truncated": False},
+        "turn": {"action": "pull", "done": True},
+        "db": {"before": {}, "after": {}},
+        "ledger": [],
+        "timings_ms": {},
+        "environment": {},
+    }
+
+
+def _hint(datasource_id: str, reason: str) -> dict[str, object]:
+    return {"datasource_id": datasource_id, "rank": 1, "reason": reason}
+
+
+def _row(datasource: str) -> dict[str, object]:
+    return {"ref": f"{datasource}:1", "source": "row", "datasource": datasource}
+
+
+def test_activity_hint_hit_when_evidence_lands_on_hot() -> None:
+    """Evidence from a hot-marked datasource counts as an activity hit."""
+    from tests.benchmark.trace import analyze_trace
+
+    verdict = analyze_trace(
+        _trace([_hint("shop", "ref:orders hot"), _hint("billing", "ref:orders")], [_row("shop")])
+    )
+    assert verdict.checks["activity_hint_hit"] is True
+    assert verdict.passed is True
+
+
+def test_activity_hint_miss_fails_with_reason() -> None:
+    """Evidence only from cold datasources misses the hot set and fails."""
+    from tests.benchmark.trace import analyze_trace
+
+    verdict = analyze_trace(_trace([_hint("shop", "ref:orders hot")], [_row("billing")]))
+    assert verdict.checks["activity_hint_hit"] is False
+    assert verdict.passed is False
+    assert "evidence missed the hot set" in verdict.notes
+
+
+def test_activity_hint_vacuous_without_hot_hints() -> None:
+    """No hot marks means nothing to test: vacuous pass with a reason."""
+    from tests.benchmark.trace import analyze_trace
+
+    verdict = analyze_trace(_trace([_hint("shop", "ref:orders")], [_row("shop")]))
+    assert verdict.checks["activity_hint_hit"] is True
+    assert "no hot hints to test" in verdict.notes
+    assert verdict.passed is True

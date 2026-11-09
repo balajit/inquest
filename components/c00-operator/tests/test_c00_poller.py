@@ -8,13 +8,11 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import SecretStr
 
-from inquest.foundation.persistence import EnginePool
 from inquest.operator.datasources import TenantDatasource
 from inquest.operator.model import Tenant
 from inquest.operator.poller import (
     PollerDeps,
     PollTarget,
-    _countable_keys,
     _fold_tick,
     plan_poll,
     run_poll_tick,
@@ -28,15 +26,9 @@ from inquest.runtime.db import (
     TableOutcome,
     TableSample,
     TableWindowFold,
+    countable_keys,
     reflect_to_tables,
 )
-
-
-def _pool() -> EnginePool:
-    return EnginePool(
-        metadata_dsn="sqlite+aiosqlite:///:memory:",
-        investigations_dsn="sqlite+aiosqlite:///:memory:",
-    )
 
 
 class _Tenants:
@@ -139,7 +131,6 @@ def _deps(
     snapshots_fake = _Snapshots(snapshots or [])
     stats_fake = _Stats()
     deps = PollerDeps(
-        pool=_pool(),
         tenants=_Tenants(
             tenants if tenants is not None else [Tenant(tenant_id="t", operator_id="op")]
         ),
@@ -196,7 +187,7 @@ def test_countable_keys_skip_views_marked_skipped() -> None:
         "shop",
     )
     snapshot = _snapshot(tables=tables, outcomes={"billing.v_orders": TableOutcome.SKIPPED})
-    assert _countable_keys(snapshot) == ("billing.orders",)
+    assert countable_keys(snapshot) == ("billing.orders",)
 
 
 def test_fold_tick_records_samples_and_clears_stale_outcomes() -> None:
@@ -216,6 +207,7 @@ def test_fold_tick_records_samples_and_clears_stale_outcomes() -> None:
     assert updated.counts == {"billing.orders": 9}
     assert updated.counts_at == now
     assert updated.outcomes == {}
+    assert updated.trend_outcomes == {}
     assert updated.windows["billing.orders"].last_count == 9
     assert updated.reflected_at == snapshot.reflected_at
 
@@ -235,6 +227,7 @@ def test_fold_tick_keeps_last_good_signals_when_nothing_samples() -> None:
     assert updated.counts == {"billing.orders": 5}
     assert updated.counts_at == before
     assert updated.outcomes == {"billing.orders": TableOutcome.TIMEOUT}
+    assert updated.trend_outcomes == {}
 
 
 def test_fold_tick_maps_cliffs_to_reload_suspected() -> None:
@@ -250,8 +243,30 @@ def test_fold_tick_maps_cliffs_to_reload_suspected() -> None:
     reflected = [ReflectedTable(name="orders", schema_name="billing", row_count=100)]
     updated, samples = _fold_tick(snapshot, reflected, now)
     assert len(samples) == 1
-    assert updated.outcomes == {"billing.orders": TableOutcome.RELOAD_SUSPECTED}
+    assert updated.outcomes == {}
+    assert updated.trend_outcomes == {"billing.orders": TableOutcome.RELOAD_SUSPECTED}
     assert updated.windows["billing.orders"].v_1h == 0.0
+
+
+def test_fold_tick_keeps_guard_and_trend_maps_separate() -> None:
+    """One writer per map: a guarded read and a shrinking trend coexist."""
+    now = datetime.now(UTC)
+    snapshot = _snapshot(
+        windows={
+            "billing.orders": TableWindowFold(
+                last_count=1000, last_ts=datetime(2026, 11, 7, tzinfo=UTC)
+            )
+        }
+    )
+    reflected = [
+        ReflectedTable(
+            name="orders", schema_name="billing", row_count=900, outcome=TableOutcome.GUARDED
+        )
+    ]
+    updated, samples = _fold_tick(snapshot, reflected, now)
+    assert len(samples) == 1
+    assert updated.outcomes == {"billing.orders": TableOutcome.GUARDED}
+    assert updated.trend_outcomes == {"billing.orders": TableOutcome.CHURN}
 
 
 def test_sample_target_samples_oracle_and_dual_writes(
@@ -392,7 +407,6 @@ def test_poll_tick_maps_snapshot_read_failure_to_failed_tick() -> None:
 
     deps, _, _ = _deps(snapshots=[_snapshot()])
     deps = PollerDeps(
-        pool=deps.pool,
         tenants=deps.tenants,
         datasources=deps.datasources,
         credentials=deps.credentials,
@@ -450,3 +464,22 @@ def test_fold_tick_marks_partition_slice_source() -> None:
     _, samples = _fold_tick(snapshot, reflected, now)
     assert len(samples) == 1
     assert samples[0].source == "slice"
+
+
+def test_fold_tick_maps_emptied_table_to_zeroed() -> None:
+    """A drop to zero resets windows with the zeroed signal, never reload."""
+    now = datetime.now(UTC)
+    snapshot = _snapshot(
+        windows={
+            "billing.orders": TableWindowFold(
+                last_count=1000, last_ts=datetime(2026, 11, 7, tzinfo=UTC)
+            )
+        }
+    )
+    reflected = [ReflectedTable(name="orders", schema_name="billing", row_count=0)]
+    updated, samples = _fold_tick(snapshot, reflected, now)
+    assert len(samples) == 1
+    assert updated.outcomes == {}
+    assert updated.trend_outcomes == {"billing.orders": TableOutcome.ZEROED}
+    assert updated.windows["billing.orders"].last_count == 0
+    assert updated.windows["billing.orders"].v_1h == 0.0

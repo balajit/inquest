@@ -127,9 +127,11 @@ class ReflectedKind(StrEnum):
 class TableOutcome(StrEnum):
     """Per-object outcome. Absent from the result map means OK.
 
-    RELOAD_SUSPECTED and CHURN are set by the stats poller from folded
-    windows, never by capture: capture records what one read saw, the
-    poller judges what the trend means.
+    RELOAD_SUSPECTED, CHURN, and ZEROED are set by count folding (poller
+    ticks and inline refresh), never by capture: capture records what one
+    read saw, folding judges what the trend means. A drop to zero is never
+    reload-suspected on counts alone — counts cannot distinguish a purge
+    from a reload — so it reports ZEROED with reset velocities instead.
     """
 
     OK = "ok"
@@ -138,6 +140,7 @@ class TableOutcome(StrEnum):
     SKIPPED = "skipped"
     RELOAD_SUSPECTED = "reload-suspected"
     CHURN = "churn"
+    ZEROED = "zeroed"
 
 
 class TableWindowFold(BaseModel):
@@ -164,13 +167,18 @@ _CLIFF_RATIO = 0.5
 
 
 class FoldedSample(BaseModel):
-    """One fold step. Flags name the trend; the poller maps them to outcomes."""
+    """One fold step. Flags name the trend; the mapper below assigns outcomes."""
 
     model_config = ConfigDict(frozen=True)
 
     fold: TableWindowFold = Field(description="Updated windows.")
     cliff: bool = Field(default=False, description="Count fell below half the prior.")
     shrinking: bool = Field(default=False, description="Every known window velocity is negative.")
+    zeroed: bool = Field(
+        default=False,
+        description="Count dropped to zero from a nonzero prior. Never a cliff: "
+        "counts alone cannot distinguish a purge from a reload.",
+    )
 
 
 def fold_sample(previous: TableWindowFold | None, new_count: int, new_ts: datetime) -> FoldedSample:
@@ -186,27 +194,134 @@ def fold_sample(previous: TableWindowFold | None, new_count: int, new_ts: dateti
             fold=TableWindowFold(last_count=new_count, last_ts=new_ts),
             cliff=False,
             shrinking=False,
+            zeroed=False,
         )
     elapsed_days = (new_ts - previous.last_ts).total_seconds() / 86400.0
     if elapsed_days <= 0:
-        return FoldedSample(fold=previous, cliff=False, shrinking=False)
-    cliff = previous.last_count > 0 and new_count * 2 < previous.last_count
+        return FoldedSample(fold=previous, cliff=False, shrinking=False, zeroed=False)
+    zeroed = previous.last_count > 0 and new_count == 0
+    cliff = previous.last_count > 0 and new_count > 0 and new_count * 2 < previous.last_count
     rate = (new_count - previous.last_count) / elapsed_days
     windows: dict[str, float | None] = {}
     for window, alpha in _WindowAlpha.items():
         prior = getattr(previous, window)
-        if cliff:
+        if zeroed or cliff:
             windows[window] = 0.0
         elif prior is None:
             windows[window] = rate
         else:
             windows[window] = alpha * rate + (1.0 - alpha) * prior
     values = [value for value in windows.values() if value is not None]
-    shrinking = not cliff and len(values) == len(_WindowAlpha) and all(v < 0 for v in values)
+    shrinking = (
+        not cliff and not zeroed and len(values) == len(_WindowAlpha) and all(v < 0 for v in values)
+    )
     return FoldedSample(
         fold=TableWindowFold(last_count=new_count, last_ts=new_ts, **windows),
         cliff=cliff,
         shrinking=shrinking,
+        zeroed=zeroed,
+    )
+
+
+def trend_outcome(folded: FoldedSample) -> TableOutcome | None:
+    """Map one fold step to the poller-owned trend outcome. None clears the trend.
+
+    Only the fold judges trends. A single read's guard signal stays in the
+    capture-owned outcomes map; the two maps never share a writer.
+    """
+    if folded.zeroed:
+        return TableOutcome.ZEROED
+    if folded.cliff:
+        return TableOutcome.RELOAD_SUSPECTED
+    if folded.shrinking:
+        return TableOutcome.CHURN
+    return None
+
+
+def countable_keys(snapshot: StoredCatalog) -> tuple[str, ...]:
+    """Snapshot keys worth a count read. Views and synonyms stay skipped.
+
+    The stored SKIPPED outcome is the marker: capture records it for every
+    view and synonym, and the reflect primitive backstops anything older by
+    returning row_count None for non-countable objects.
+    """
+    return tuple(
+        qualified_key(table.schema_name or None, table.table_ref.table_name)
+        for table in snapshot.tables
+        if snapshot.outcomes.get(
+            qualified_key(table.schema_name or None, table.table_ref.table_name)
+        )
+        is not TableOutcome.SKIPPED
+    )
+
+
+def _prune_signals(
+    stored: StoredCatalog | None, keys: set[str]
+) -> tuple[dict[str, int], dict[str, TableWindowFold], dict[str, TableOutcome]]:
+    """Intersect stored signal maps with the rebuilt table set. Pure.
+
+    Counts, windows, and trends are keyed by qualified table name; a
+    structural rebuild must not carry signals for dropped tables, or dead
+    keys accumulate forever. Absent snapshots yield empty maps.
+    """
+    if stored is None:
+        return {}, {}, {}
+    return (
+        {key: value for key, value in stored.counts.items() if key in keys},
+        {key: fold for key, fold in stored.windows.items() if key in keys},
+        {key: trend for key, trend in stored.trend_outcomes.items() if key in keys},
+    )
+
+
+def fold_counts_into_snapshot(
+    snapshot: StoredCatalog, reflected: list[ReflectedTable], now: datetime
+) -> StoredCatalog:
+    """Fold one tick's reads into counts, outcomes, and trend outcomes. Pure.
+
+    Two writers, two maps: capture-owned outcomes record what one read saw
+    (a fresh OK read clears a stale guard), while poller-owned trend outcomes
+    record what the fold judges (cleared only by a newer fold). Counts and
+    windows move only on real samples; a read with no samples leaves the
+    last-good signals untouched.
+    """
+    by_key = {
+        qualified_key(table.schema_name or None, table.table_ref.table_name)
+        for table in snapshot.tables
+    }
+    counts = dict(snapshot.counts)
+    outcomes = dict(snapshot.outcomes)
+    trends = dict(snapshot.trend_outcomes)
+    windows = dict(snapshot.windows)
+    sampled_any = False
+    for table in reflected:
+        key = qualified_key(table.schema_name or None, table.name)
+        if key not in by_key:
+            continue
+        if table.row_count is None:
+            if table.outcome is not TableOutcome.OK:
+                outcomes[key] = table.outcome
+            continue
+        sampled_any = True
+        folded = fold_sample(windows.get(key), table.row_count, now)
+        windows[key] = folded.fold
+        counts[key] = table.row_count
+        trend = trend_outcome(folded)
+        if trend is None:
+            trends.pop(key, None)
+        else:
+            trends[key] = trend
+        if table.outcome is not TableOutcome.OK:
+            outcomes[key] = table.outcome
+        else:
+            outcomes.pop(key, None)
+    return snapshot.model_copy(
+        update={
+            "counts": counts,
+            "counts_at": now if sampled_any else snapshot.counts_at,
+            "outcomes": outcomes,
+            "trend_outcomes": trends,
+            "windows": windows,
+        }
     )
 
 
@@ -303,6 +418,14 @@ class DatabaseCatalogRequest(BaseModel):
             "Caller-driven per the no-automatic-refresh rule."
         ),
     )
+    counts_max_age: str = Field(
+        default="24h",
+        description=(
+            "Inline count refresh threshold (D8): a snapshot read with older "
+            "counts refreshes them inline within the count budget. "
+            "Counts stay Oracle-only for now; other dialects never refresh."
+        ),
+    )
 
 
 class DatabaseCatalogResult(BaseModel):
@@ -330,9 +453,16 @@ class DatabaseCatalogResult(BaseModel):
         default_factory=dict,
         description="Bounded row counts, same keys as grant_forms. Empty unless requested.",
     )
+    counts_at: datetime | None = Field(
+        default=None, description="When counts were measured; None when never taken."
+    )
     outcomes: dict[str, TableOutcome] = Field(
         default_factory=dict,
-        description="Non-OK per-object outcomes only; absent means OK.",
+        description="Non-OK per-object outcomes only, capture-owned; absent means OK.",
+    )
+    trend_outcomes: dict[str, TableOutcome] = Field(
+        default_factory=dict,
+        description="Folded trend outcomes only, poller-owned; absent means no trend.",
     )
     event_time_columns: dict[str, str] = Field(
         default_factory=dict,
@@ -366,7 +496,11 @@ class StoredCatalog(BaseModel):
     )
     outcomes: dict[str, TableOutcome] = Field(
         default_factory=dict,
-        description="Non-OK per-object outcomes at persist time; absent means OK.",
+        description="Non-OK per-object outcomes at persist time, capture-owned; absent means OK.",
+    )
+    trend_outcomes: dict[str, TableOutcome] = Field(
+        default_factory=dict,
+        description="Folded trend outcomes at persist time, poller-owned; absent means no trend.",
     )
     missing_fk_targets: tuple[str, ...] = Field(
         default=(), description="Dangling foreign-key targets at persist time."
@@ -433,6 +567,28 @@ def qualified_key(schema: str | None, name: str) -> str:
     return f"{schema}.{name}" if schema else name
 
 
+_DURATION_SCALES = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+
+def parse_duration_s(value: str) -> float:
+    """Parse a bounded duration like '24h' into seconds. Pure.
+
+    Fails closed with DatasourceError on missing units, unknown suffixes,
+    and non-positive spans; the value is operator config, never a secret.
+    """
+    text = value.strip().casefold()
+    for suffix, scale in _DURATION_SCALES.items():
+        if text.endswith(suffix) and len(text) > len(suffix):
+            try:
+                seconds = float(text[: -len(suffix)].strip()) * scale
+            except ValueError:
+                raise DatasourceError(f"bad duration: {value!r}") from None
+            if seconds <= 0:
+                raise DatasourceError(f"bad duration: {value!r}")
+            return seconds
+    raise DatasourceError(f"bad duration: {value!r}")
+
+
 def allowlist_wants(allowlist: tuple[str, ...], schema: str | None, name: str) -> bool:
     """Reflection scoping predicate. Bare or qualified entry, case-insensitive.
 
@@ -484,14 +640,15 @@ def admit_tables(
                 break
             refusal = verdict
         if refusal is not None:
+            key = qualified_key(schema or None, table.name)
             logger.warning(
                 "catalog refused tenant_id=%s datasource_id=%s table=%s reason=%s",
                 tenant_id,
                 datasource_id,
-                table.name,
+                key,
                 refusal.reason.value,
             )
-            raise DatasourceRefusedError(table.name, refusal.reason.value, tuple(tried))
+            raise DatasourceRefusedError(key, refusal.reason.value, tuple(tried))
         logger.debug(
             "catalog grant admitted tenant_id=%s datasource_id=%s table=%s form=%s",
             tenant_id,
@@ -516,6 +673,10 @@ class DatabaseCatalogPort(Protocol):
 
     async def capture(self, request: DatabaseCatalogRequest) -> DatabaseCatalogResult:
         """Return the catalog: stored snapshot when fresh, else reflect and store."""
+        ...
+
+    async def read_snapshot(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
+        """Return the stored snapshot without reflecting. None when never captured."""
         ...
 
 
@@ -954,6 +1115,82 @@ class DatabaseCatalogService:
         self._snapshots = snapshots
         self._config = config or RuntimeConfig()
 
+    def _counts_stale(
+        self, stored: StoredCatalog, request: DatabaseCatalogRequest, now: datetime
+    ) -> bool:
+        """Whether a snapshot read owes an inline count refresh per D8.
+
+        Counts stay Oracle-only: other dialects have no count primitive, so
+        their counts never go stale. Absent counts refresh only when asked;
+        present counts refresh whenever older than counts_max_age.
+        """
+        if request.source.dialect is not DatabaseDialect.ORACLE:
+            return False
+        if stored.counts_at is None:
+            # Unknown age counts as maximally stale; absent counts refresh
+            # only when the caller asked for them.
+            return bool(stored.counts) or request.include_counts
+        if not stored.counts:
+            return request.include_counts
+        max_age_s = parse_duration_s(request.counts_max_age)
+        return (now - stored.counts_at).total_seconds() > max_age_s
+
+    async def _refresh_counts_inline(
+        self, request: DatabaseCatalogRequest, stored: StoredCatalog, now: datetime
+    ) -> StoredCatalog | None:
+        """Fold one bounded count pass into the stored snapshot. None on failure.
+
+        Structure, fingerprint, and reflected_at never move; only counts,
+        counts_at, outcomes, and windows change. A failed refresh serves
+        last-good signals instead of failing the read — availability over
+        freshness, loudly logged.
+        """
+        keys = countable_keys(stored)
+        if not keys:
+            return None
+        logger.debug(
+            "catalog counts refreshing tenant_id=%s datasource_id=%s tables=%d",
+            request.tenant_id,
+            request.source.datasource_id,
+            len(keys),
+        )
+        try:
+            reflected = await self._reflect(
+                request.source,
+                keys,
+                count_timeout_s=self._config.count_timeout_s,
+                count_budget_s=self._config.count_budget_s,
+            )
+        except Exception:
+            logger.exception(
+                "catalog counts refresh failed tenant_id=%s datasource_id=%s",
+                request.tenant_id,
+                request.source.datasource_id,
+            )
+            return None
+        updated = fold_counts_into_snapshot(stored, reflected, now)
+        await self._snapshots.aput(updated)
+        logger.info(
+            "catalog counts refreshed tenant_id=%s datasource_id=%s tables=%d",
+            request.tenant_id,
+            request.source.datasource_id,
+            len(updated.counts),
+        )
+        return updated
+
+    @traced("runtime.db.read_snapshot")
+    @timed("runtime.db.read_snapshot")
+    async def read_snapshot(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
+        """Return the stored snapshot without reflecting. None when never captured."""
+        stored = await self._snapshots.aget(tenant_id, datasource_id)
+        logger.debug(
+            "catalog snapshot read tenant_id=%s datasource_id=%s found=%s",
+            tenant_id,
+            datasource_id,
+            stored is not None,
+        )
+        return stored
+
     @traced("runtime.db.capture")
     @timed("runtime.db.capture")
     async def capture(self, request: DatabaseCatalogRequest) -> DatabaseCatalogResult:
@@ -973,6 +1210,10 @@ class DatabaseCatalogService:
         if stored is not None and not request.force_refresh:
             age_s = (now - stored.checked_at).total_seconds()
             if age_s <= max_age:
+                if self._counts_stale(stored, request, now):
+                    refreshed = await self._refresh_counts_inline(request, stored, now)
+                    if refreshed is not None:
+                        stored = refreshed
                 tables = stored.tables
                 if request.table_allowlist is not None:
                     missing = _allowlist_missing(tables, request.table_allowlist)
@@ -1010,7 +1251,9 @@ class DatabaseCatalogService:
                     from_snapshot=True,
                     event_time_columns=_stored_event_time_columns(tables, stored.dialect),
                     counts=dict(stored.counts),
+                    counts_at=stored.counts_at,
                     outcomes=dict(stored.outcomes),
+                    trend_outcomes=dict(stored.trend_outcomes),
                     missing_fk_targets=tuple(stored.missing_fk_targets),
                 )
         try:
@@ -1087,13 +1330,30 @@ class DatabaseCatalogService:
             if table.event_time_max is not None
         }
         missing_fk_targets = find_missing_fk_targets(kept)
+        pruned_counts, pruned_windows, pruned_trends = _prune_signals(stored, kept_keys)
+        dropped = (
+            len(stored.counts)
+            + len(stored.windows)
+            + len(stored.trend_outcomes)
+            - len(pruned_counts)
+            - len(pruned_windows)
+            - len(pruned_trends)
+            if stored is not None
+            else 0
+        )
+        if dropped:
+            logger.debug(
+                "catalog signals pruned tenant_id=%s datasource_id=%s dropped=%d",
+                request.tenant_id,
+                request.source.datasource_id,
+                dropped,
+            )
         if request.include_counts:
             served_counts = counts
             served_counts_at: datetime | None = now
         else:
-            # Structure-only refresh preserves last-good counts; D8 staleness
-            # marking arrives in Phase 5.
-            served_counts = dict(stored.counts) if stored is not None else {}
+            # Structure-only refresh preserves last-good counts for live tables.
+            served_counts = pruned_counts
             served_counts_at = stored.counts_at if stored is not None else None
         tables = reflect_to_tables(kept, request.source.datasource_id)
         if request.table_allowlist is not None:
@@ -1115,7 +1375,11 @@ class DatabaseCatalogService:
                 limitation_code="truncated" if truncated else "",
                 grant_forms=grant_forms,
                 counts=counts,
+                counts_at=now if request.include_counts else None,
                 outcomes=outcomes,
+                # Scoped pulls never fold: trends always ride the stored map,
+                # while counts carry only what this pull measured.
+                trend_outcomes=dict(stored.trend_outcomes) if stored is not None else {},
                 event_time_columns=event_time_columns,
                 event_time_max=event_time_max,
                 missing_fk_targets=missing_fk_targets,
@@ -1137,7 +1401,10 @@ class DatabaseCatalogService:
                 limitation_code="truncated",
                 grant_forms=grant_forms,
                 counts=counts,
+                counts_at=now if request.include_counts else None,
                 outcomes=outcomes,
+                # Truncated pulls never fold either: same stored-trend rule as scoped.
+                trend_outcomes=dict(stored.trend_outcomes) if stored is not None else {},
                 event_time_columns=event_time_columns,
                 event_time_max=event_time_max,
                 missing_fk_targets=missing_fk_targets,
@@ -1151,6 +1418,10 @@ class DatabaseCatalogService:
                 request.source.datasource_id,
                 len(tables),
             )
+            if self._counts_stale(stored, request, now):
+                refreshed = await self._refresh_counts_inline(request, stored, now)
+                if refreshed is not None:
+                    stored = refreshed
             return DatabaseCatalogResult(
                 tables=stored.tables,
                 dialect=stored.dialect,
@@ -1158,7 +1429,9 @@ class DatabaseCatalogService:
                 from_snapshot=True,
                 event_time_columns=_stored_event_time_columns(stored.tables, stored.dialect),
                 counts=dict(stored.counts),
+                counts_at=stored.counts_at,
                 outcomes=dict(stored.outcomes),
+                trend_outcomes=dict(stored.trend_outcomes),
                 missing_fk_targets=tuple(stored.missing_fk_targets),
             )
         snapshot = StoredCatalog(
@@ -1170,6 +1443,8 @@ class DatabaseCatalogService:
             counts=served_counts,
             counts_at=served_counts_at,
             outcomes=outcomes,
+            trend_outcomes=pruned_trends,
+            windows=pruned_windows,
             missing_fk_targets=missing_fk_targets,
             reflected_at=now,
             checked_at=now,
@@ -1193,7 +1468,9 @@ class DatabaseCatalogService:
             limitation_code="truncated" if truncated else "",
             grant_forms=grant_forms,
             counts=served_counts,
+            counts_at=served_counts_at,
             outcomes=outcomes,
+            trend_outcomes=dict(pruned_trends),
             event_time_columns=event_time_columns,
             event_time_max=event_time_max,
             missing_fk_targets=missing_fk_targets,

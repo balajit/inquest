@@ -30,6 +30,7 @@ class DatasourceCatalogRow(InvestigationsBase):
     counts: Mapped[dict[str, int] | None] = mapped_column(JSON, nullable=True, default=None)
     counts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     outcomes: Mapped[dict[str, str] | None] = mapped_column(JSON, nullable=True, default=None)
+    trend_outcomes: Mapped[dict[str, str] | None] = mapped_column(JSON, nullable=True, default=None)
     missing_fk_targets: Mapped[list[str] | None] = mapped_column(JSON, nullable=True, default=None)
     windows: Mapped[dict[str, dict[str, object]] | None] = mapped_column(
         JSON, nullable=True, default=None

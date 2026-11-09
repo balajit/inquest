@@ -7,6 +7,8 @@ a dedicated repository path touches them, user reads never do.
 
 from __future__ import annotations
 
+from typing import Any
+
 import sqlalchemy as sa
 from alembic import op
 
@@ -16,7 +18,7 @@ branch_labels = None
 depends_on = None
 
 
-def _credential_columns() -> list[sa.Column]:
+def _credential_columns() -> list[sa.Column[Any]]:
     """Shared credential shape for user and operator rows."""
     return [
         sa.Column("password_salt", sa.String(64), nullable=False, server_default=""),

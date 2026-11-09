@@ -97,6 +97,29 @@ def test_dual_write_persists_samples_with_folded_windows() -> None:
         found = asyncio.run(store.aget("t", "shop"))
         assert found is not None
         assert found.windows["billing.orders"].v_1h is None
+        assert found.trend_outcomes == {}
+    finally:
+        asyncio.run(pool.dispose())
+
+
+def test_trend_outcomes_round_trip_with_windows_sqlite() -> None:
+    """Poller-owned trends persist beside capture-owned outcomes, writer-separated."""
+    from inquest.runtime.db import TableOutcome
+
+    pool = _pool()
+    try:
+        store = DbCatalogStore(pool)
+        now = datetime.now(UTC)
+        snapshot = _snapshot(
+            outcomes={"billing.orders": TableOutcome.TIMEOUT},
+            trend_outcomes={"billing.orders": TableOutcome.CHURN},
+            windows={"billing.orders": TableWindowFold(last_count=7, last_ts=now)},
+        )
+        asyncio.run(store.aput_with_samples(snapshot, [_sample(taken_at=now)]))
+        found = asyncio.run(store.aget("t", "shop"))
+        assert found is not None
+        assert found.outcomes == {"billing.orders": TableOutcome.TIMEOUT}
+        assert found.trend_outcomes == {"billing.orders": TableOutcome.CHURN}
     finally:
         asyncio.run(pool.dispose())
 

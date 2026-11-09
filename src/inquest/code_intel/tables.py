@@ -29,7 +29,8 @@ Skipped, with reasons:
 from __future__ import annotations
 
 import re
-from typing import Protocol, runtime_checkable
+from datetime import datetime
+from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -591,8 +592,52 @@ class KeyTableRank(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     table: TableRef = Field(description="Ranked table identity.")
-    score: float = Field(description="Hub plus calls plus owns seed, row-dampened.")
+    score: float = Field(description="Hub plus calls plus owns, row-dampened, activity-capped.")
     reasons: tuple[str, ...] = Field(default=(), description="Firing signals, e.g. hub:call.")
+
+
+class TableActivity(BaseModel):
+    """Folded liveness for one table, resolved by the caller.
+
+    Plain data only — no runtime imports: the edge resolves snapshot windows
+    into rates plus the last write plus the trend word, and ranking consumes
+    the resolved signal. Absent rate means unknown velocity, never zero.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    rate_per_day: float | None = Field(
+        default=None, description="Newest known rows/day; None when never sampled."
+    )
+    last_write: datetime | None = Field(
+        default=None, description="Newest sample timestamp; None when never sampled."
+    )
+    trend: Literal["", "reload-suspected", "churn", "zeroed"] = Field(
+        default="",
+        description="Folded trend word; empty means no trend.",
+    )
+
+
+_ACTIVITY_SCORE_CAP = 2.0
+"""Ceiling for the combined activity bonus, matching the owns-seed magnitude."""
+
+
+def _format_rate(rate: float) -> str:
+    """Human rate: 1200 reads 1.2k, small rates keep two decimals."""
+    if rate >= 1000:
+        return f"{rate / 1000.0:.1f}k"
+    if rate >= 1:
+        return f"{rate:.0f}"
+    return f"{rate:.2f}"
+
+
+def _format_age(age_s: float) -> str:
+    """Human age: 300 reads 5m, 7200 reads 2h, 259200 reads 3d."""
+    if age_s < 3600:
+        return f"{age_s / 60.0:.0f}m"
+    if age_s < 86400:
+        return f"{age_s / 3600.0:.0f}h"
+    return f"{age_s / 86400.0:.0f}d"
 
 
 def rank_key_tables(
@@ -600,13 +645,18 @@ def rank_key_tables(
     operations: list[DbOperationRef],
     owns: tuple[str, ...] = (),
     row_counts: dict[str, int] | None = None,
+    activity: dict[str, TableActivity] | None = None,
+    at: datetime | None = None,
 ) -> list[KeyTableRank]:
     """Rank key tables for the agent from hub shape plus profile owns.
 
     Score is code fan-in plus inbound foreign keys plus an owns seed, with
     outbound keys at half weight; link tables halve again. Tables the live
     database reports as empty drop to half score but stay in the list: a
-    zero-row table still counts as a reference. Ties break by (schema, name).
+    zero-row table still counts as a reference. Activity is advisory and
+    capped: growth plus freshness add at most the owns-seed magnitude, so
+    hotness promotes without dethroning structural hubs. Ties break by
+    (schema, name).
     """
     logger.debug(
         "key-table ranking requested table_count=%d operation_count=%d owns=%d",
@@ -629,6 +679,13 @@ def rank_key_tables(
             code_hits[key] = code_hits.get(key, 0) + 1
     owned = {name.casefold() for name in owns}
     counts = row_counts or {}
+    signals = activity or {}
+    live_rates = [
+        signal.rate_per_day
+        for signal in signals.values()
+        if signal.rate_per_day is not None and signal.rate_per_day > 0
+    ]
+    max_rate = max(live_rates, default=0.0)
     ranked: list[KeyTableRank] = []
     for schema in tables:
         name = schema.table_ref.table_name
@@ -652,6 +709,32 @@ def rank_key_tables(
         if count == 0:
             score *= 0.5
             reasons.append("zero-rows")
+        signal = signals.get(qualified_name.casefold(), signals.get(name.casefold()))
+        growth = 0.0
+        fresh = 0.0
+        if signal is not None:
+            rate = signal.rate_per_day
+            if rate is not None and rate > 0 and max_rate > 0:
+                growth = _ACTIVITY_SCORE_CAP * rate / max_rate
+                reasons.append(f"write:+{_format_rate(rate)}/d")
+            last_write = signal.last_write
+            if (
+                last_write is not None
+                and at is not None
+                and last_write.tzinfo is not None
+                and at.tzinfo is not None
+            ):
+                age_s = (at - last_write).total_seconds()
+                if 0 <= age_s < 86400:
+                    fresh = 0.5
+                    reasons.append(f"written:{_format_age(age_s)}-ago")
+            if signal.trend == "reload-suspected":
+                reasons.append("reload-suspected")
+            elif signal.trend == "churn":
+                reasons.append("churn")
+            elif signal.trend == "zeroed":
+                reasons.append("zeroed")
+        score += min(_ACTIVITY_SCORE_CAP, growth + fresh)
         ranked.append(KeyTableRank(table=schema.table_ref, score=score, reasons=tuple(reasons)))
     ranked.sort(
         key=lambda entry: (-entry.score, entry.table.schema_name or "", entry.table.table_name)
@@ -692,6 +775,7 @@ __all__ = [
     "CodeTableLinkService",
     "KeyTableRank",
     "SUPPORTS",
+    "TableActivity",
     "is_link_table",
     "link_tables",
     "parse_ddl",

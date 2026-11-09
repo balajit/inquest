@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from inquest.runtime.db import TableOutcome, TableWindowFold, fold_sample
+from inquest.runtime.db import TableOutcome, TableWindowFold, fold_sample, trend_outcome
 
 
 def _at(day: int) -> datetime:
@@ -57,6 +57,47 @@ def test_zero_elapsed_time_keeps_prior_velocities() -> None:
     assert repeat.shrinking is False
 
 
+def test_drop_to_zero_reports_zeroed_never_reload() -> None:
+    """An emptied table resets velocities with a zeroed flag, not a cliff.
+
+    Counts alone cannot distinguish a purge from a reload, so zero never
+    accuses; the reset still denies the emptied table any hotness credit.
+    """
+    first = fold_sample(None, 1000, _at(8)).fold
+    wiped = fold_sample(first, 0, _at(9))
+    assert wiped.cliff is False
+    assert wiped.shrinking is False
+    assert wiped.zeroed is True
+    assert wiped.fold.last_count == 0
+    assert wiped.fold.v_1h == 0.0
+    assert wiped.fold.v_30d == 0.0
+    assert trend_outcome(wiped) is TableOutcome.ZEROED
+
+
+def test_sharp_nonzero_drop_stays_reload_suspected() -> None:
+    """Reload-suspected is reserved for qualifying drops that remain nonzero."""
+    first = fold_sample(None, 1000, _at(8)).fold
+    dropped = fold_sample(first, 100, _at(9))
+    assert dropped.cliff is True
+    assert dropped.zeroed is False
+    assert trend_outcome(dropped) is TableOutcome.RELOAD_SUSPECTED
+
+
+def test_trend_mapping_prefers_fold_over_single_read() -> None:
+    """Shrinkage and zeroing map to trends; a calm fold maps to nothing.
+
+    The mapper never sees the read's guard signal: capture-owned outcomes
+    and poller-owned trends are separate maps with separate writers.
+    """
+    first = fold_sample(None, 1000, _at(1)).fold
+    shrinking = fold_sample(first, 900, _at(2))
+    assert trend_outcome(shrinking) is TableOutcome.CHURN
+    calm = fold_sample(fold_sample(None, 100, _at(1)).fold, 110, _at(2))
+    assert trend_outcome(calm) is None
+    emptied = fold_sample(fold_sample(None, 100, _at(1)).fold, 0, _at(2))
+    assert trend_outcome(emptied) is TableOutcome.ZEROED
+
+
 def test_negative_cliff_zeroes_windows_and_flags_reload() -> None:
     """Losing more than half the rows is a reload: velocities zero, cliff set."""
     first = fold_sample(None, 1000, _at(8)).fold
@@ -97,6 +138,7 @@ def test_poller_outcomes_cover_the_trend_vocabulary() -> None:
     """The poller maps cliffs and shrinkage onto the closed outcome pair."""
     assert TableOutcome.RELOAD_SUSPECTED.value == "reload-suspected"
     assert TableOutcome.CHURN.value == "churn"
+    assert TableOutcome.ZEROED.value == "zeroed"
     assert TableWindowFold(last_count=7, last_ts=_at(8)).v_1h is None
 
 

@@ -61,6 +61,11 @@ def _to_domain(row: DatasourceCatalogRow) -> StoredCatalog:
             if row.outcomes is not None
             else {}
         ),
+        trend_outcomes=(
+            {key: TableOutcome(value) for key, value in row.trend_outcomes.items()}
+            if row.trend_outcomes is not None
+            else {}
+        ),
         missing_fk_targets=(
             tuple(row.missing_fk_targets) if row.missing_fk_targets is not None else ()
         ),
@@ -87,6 +92,7 @@ class CatalogSnapshotRepository:
         row = await self._row(snapshot.tenant_id, snapshot.datasource_id)
         payload = [table.model_dump(mode="json") for table in snapshot.tables]
         outcomes = {key: outcome.value for key, outcome in snapshot.outcomes.items()}
+        trends = {key: trend.value for key, trend in snapshot.trend_outcomes.items()}
         missing = list(snapshot.missing_fk_targets)
         windows = {key: fold.model_dump(mode="json") for key, fold in snapshot.windows.items()}
         if row is None:
@@ -100,6 +106,7 @@ class CatalogSnapshotRepository:
                     counts=dict(snapshot.counts),
                     counts_at=snapshot.counts_at,
                     outcomes=outcomes,
+                    trend_outcomes=trends,
                     missing_fk_targets=missing,
                     windows=windows,
                     reflected_at=snapshot.reflected_at,
@@ -113,6 +120,7 @@ class CatalogSnapshotRepository:
             row.counts = dict(snapshot.counts)
             row.counts_at = snapshot.counts_at
             row.outcomes = outcomes
+            row.trend_outcomes = trends
             row.missing_fk_targets = missing
             row.windows = windows
             row.reflected_at = snapshot.reflected_at
@@ -214,7 +222,8 @@ class TableStatsRepository:
             )
         )
         await self._session.flush()
-        removed = result.rowcount or 0
+        # Rowcount rides the sync cursor; the async Result type hides it.
+        removed = int(getattr(result, "rowcount", 0) or 0)
         logger.info("stats janitor deleted tenant_id=%s rows=%d", tenant_id, removed)
         return removed
 

@@ -63,7 +63,7 @@ Sampling is irregular (budget skips, timeouts), so velocity is a rate `(c1-c0)/(
 
 ### D6 — Observability matrix (what each hot may claim)
 
-Counts observe levels, hence growth (write-hot) and shrinkage (churn) only. Update-hot comes from code-mined `UPDATE` frequency today and `DBA_TAB_MODIFICATIONS` in Phase 2; read-hot comes from code-mined `SELECT` frequency today and segment statistics in Phase 2. Negative count cliffs record `reload-suspected` and contribute zero hotness; mild steady shrinkage records `churn`. Views and synonyms never carry counts or probes (outcome `skipped`); tables and materialized views without a count request stay structure-only with no outcome downgrade. Per-object `guarded` means a dictionary or reflection call degraded; `timeout` means the per-table timeout or the global count budget fired. Rejected: deriving read/update hots from counts — rejected, reads and in-place updates leave no trace in levels; any such claim is unsound.
+Counts observe levels, hence growth (write-hot) and shrinkage (churn) only. Update-hot comes from code-mined `UPDATE` frequency today and `DBA_TAB_MODIFICATIONS` in Phase 2; read-hot comes from code-mined `SELECT` frequency today and segment statistics in Phase 2. Negative count cliffs that remain nonzero record `reload-suspected` and contribute zero hotness; a drop to exactly zero resets velocities and reports a distinct `zeroed` signal instead — counts alone cannot distinguish a purge from a reload, so zero never accuses. Mild steady shrinkage records `churn`. Views and synonyms never carry counts or probes (outcome `skipped`); tables and materialized views without a count request stay structure-only with no outcome downgrade. Per-object `guarded` means a dictionary or reflection call degraded; `timeout` means the per-table timeout or the global count budget fired. Rejected: deriving read/update hots from counts — rejected, reads and in-place updates leave no trace in levels; any such claim is unsound.
 
 ### D7 — Event-time columns and partition awareness
 
@@ -75,7 +75,7 @@ Request carries `counts_max_age` (default 24h, tunable per component config). A 
 
 ### D9 — Ranking fusion is additive and capped
 
-Velocity/freshness enter `rank_key_tables` as an optional, capped additive term with reason strings (`write:+1.2k/d`, `written:5m-ago`, `top-3-writer:FIN`, `reload-suspected`). Cap order matches the owns-seed magnitude so hotness promotes without dethroning structural hubs. Rejected: multiplicative fusion — rejected, lets a hot log table outrank the transactional core; and silent score changes — rejected, every firing signal is a reason.
+Velocity/freshness enter `rank_key_tables` as an optional, capped additive term with reason strings (`write:+1.2k/d`, `written:5m-ago`, `reload-suspected`, `churn`, `zeroed`). Growth normalizes against the estate maximum (`2.0 × rate/max`, capped at the owns-seed magnitude) and freshness adds at most 0.5 for writes within 24h, so hotness promotes without dethroning structural hubs. Rejected: multiplicative fusion — rejected, lets a hot log table outrank the transactional core; and silent score changes — rejected, every firing signal is a reason.
 
 ### D10 — Dual-credential sweep is Phase 2, shaped now
 
@@ -97,6 +97,12 @@ Every consumer of velocity, freshness, and hot lists obeys the routing R3/R4 law
 
 A scheduled in-process loop (serve lifespan; single-fleet holds per the scaling rule, Temporal scheduled workflow named as the second-writer split-trigger migration) ticks every 1h. Each tick enrolls verified-plus-swept datasources (auto-enrolled on first successful sweep, per-datasource disable flag), skips running sweeps, and per table takes a guarded count/probe/slice read within the per-table timeout and global budget. Each sample dual-writes in one transaction: a raw row in the new stats table plus folded windows (`last_count`, `last_ts`, `v_1h/24h/7d/30d`, `counts_at`) in the snapshot. Readers use the O(1) snapshot path; raw samples serve audit and ad-hoc windows under a 90d TTL with janitor delete. The D8 staleness-triggered inline refresh stays as the net for unenrolled datasources and poller outages. The poller never flips `verified`; dead credentials surface as run/status failure, loudly logged. Rejected: read-time aggregation over samples — rejected, every ranking read would scan history; and a separate rollup job — rejected, write-time folding removes the second scheduler and the sample/aggregate lag entirely.
 
+### D15 — Agentic investigation over deterministic evidence coverage
+
+The agentic loop investigates; the deterministic portion measures how much of the agent's hypotheses have evidence. The loop stays advisory: it reads per-schema hot lists, freshness/activity reasons, and missing-reference facts to choose what to inspect and explain why — prioritization and investigation-context signals for forming and pursuing hypotheses. Grants, allowlists, and live table membership are deterministic safeguards enforced per operation by the retrieval ports, never by the agent. The deterministic portion reports coverage in a closed vocabulary — supported, contradicted, or missing — and does not choose the investigation or rank hypotheses. Investigative judgment stays with the agent; the closed vocabulary covers evidence coverage and retrieval outcomes only.
+
+The trend inputs follow the same split: velocity windows, hot lists, and reasons are facts the agent may use; outcome labels are deterministic judgments with fixed rules. A drop to zero rows is never reload-suspected on counts alone — counts cannot distinguish a purge from a reload — so the fold resets velocities (no positive hotness credit) and reports a distinct zero-count signal instead. Reload-suspected is reserved for qualifying sharp drops that remain nonzero, or drops with independent corroboration. Rejected: agent-enforced grants — rejected, the agent advises, the ports enforce; and count-only reload verdicts on emptied tables — rejected, unsound without corroboration.
+
 ## Data Storage
 
 Two homes. Graph, outcomes, windows, and freshness live as nullable row columns on the snapshot (single schema: Phase 3 banked signals as columns, Phase 4 extends them); raw count samples live in a new stats table:
@@ -106,6 +112,7 @@ snapshot: {
   ...existing StoredCatalog fields...,
   schemas: [{owner, tables[], views[], synonyms[], hot_tables{1h,24h,7d,30d}}],
   outcomes: [{schema, name, outcome, reason, credential_role}],
+  trend_outcomes: [{schema, name, trend}] per table folded by the count fold,
   counts: {last_count, last_ts, v_1h, v_24h, v_7d, v_30d, counts_at} per table,
   freshness: {event_time_columns[], last_write_ts, age_span} per table,
   partitions: {scheme, key, count, latest{name, rows}} per table,
@@ -179,7 +186,7 @@ graph TD
     poll[Count poller 1h] --> stats[(stats table raw samples)]
     poll --> snap
     snap --> cap[capture result]
-    cap --> propose[propose: visible + refused]
+    cap --> propose[propose: qualified visible list; refusal aborts fail-closed]
     cap --> verify2[verify: allowlist re-check]
     snap --> keytables[key-tables: merged ranking]
     codemeta[code DDL + operations] --> keytables
@@ -198,18 +205,18 @@ New REST surfaces (sweep handles); changed surfaces otherwise:
 
 | Surface | Change | Errors |
 |---|---|---|
-| `POST .../datasources/propose` | `SchemaMapProposal` gains optional `refused[]` with reasons; tables qualified display names | unchanged codes |
-| `capture()` port | `counts_max_age` param; inline count refresh on staleness; graph build always | `DatasourceRefusedError` survives for auth-death only |
+| `POST .../datasources/propose` | tables are schema-qualified display names; a grant refusal aborts fail-closed with a 403 naming the qualified table, reason, and tried forms for human escalation (scope narrowing or grant review) — never a silent partial proposal | 403 on refusal, unchanged otherwise |
+| `capture()` port | `counts_max_age` param; inline count refresh on staleness; graph build always | `DatasourceRefusedError` aborts fail-closed, naming the qualified table |
 | `_key_tables` helper | one snapshot branch: snapshot present → merged ranking; absent → today's path | unchanged codes |
 | `rank_key_tables` | optional velocity/freshness input, capped additive term, new reasons | pure function, no errors |
-| UI propose modal | renders visible plus refused lists | actionable per-table reasons |
-| Routing ranker + tools | verified-owns grounding, hotness/freshness signals, grant-aware ordering; new tools beside `tables.hubs` read per-schema hot lists | empty signals route blind (today's behavior) |
+| UI propose modal | renders the qualified visible list; a refusal surfaces the named table for human follow-up | actionable per-table reasons |
+| Routing ranker + tools | verified-owns grounding, hotness/freshness signals, grant-aware ordering; per-schema hot-list tool reads deferred (reasons carry activity into the step-zero pull today) | empty signals route blind (today's behavior) |
 | `ScopeHint` reasons | carry activity (`hot:+1.2k/d top-writer:FIN`) into the step-zero pull for consult order | hints order only, never narrow |
-| `plan_queries` | time-bounded questions plan against recent partitions where a scheme exists | falls back to full-table planning without a scheme |
+| `plan_queries` | qualified matching for touchpoints, FK walks, and the inline gate (partition-aware pruning deferred: plans fall back to full-table scans on partitioned heaps) | falls back to full-table planning without a scheme |
 
 ## Implementation Detail
 
-Assembly order: (1) sweep runner — run records, single-flight, verify-handle plus status endpoints, UI poll; (2) shapes plus pure `build_catalog_index` over fixtures; (3) Oracle sweep extension behind the Phase-0 live-proof gate; (4) stats-table migration plus poller loop with dual-write; (5) capture integration (matching, precedence, rewrite rules, D8 net); (6) consumer updates (propose display, validate matching, `_key_tables` branch, ranking term); (7) docs and ledger close. Settings: `counts_max_age` (default 24h), poll tick (default 1h), per-table count timeout, global count budget, EWMA alphas, stats retention (default 90d) — all per-component `from_env()` on `INQUEST_*`, version-pinned behavior never env-switched. Background work: sweep runner plus poller loop in the serve lifespan (bridge/pool for blocking reflection, idempotency keys on triggers); Temporal scheduled workflow named as the second-writer split-trigger migration, not built now.
+Assembly order: (1) sweep runner — run records, single-flight, verify-handle plus status endpoints, UI poll; (2) shapes plus pure `build_catalog_index` over fixtures; (3) Oracle sweep extension behind the Phase-0 live-proof gate; (4) stats-table migration plus poller loop with dual-write; (5) capture integration (matching, precedence, rewrite rules, D8 net); (6) consumer updates (qualified propose display with fail-closed named refusal, `_key_tables` branch, ranking term); (7) docs and ledger close. Settings: `counts_max_age` (default 24h), poll tick (default 1h), per-table count timeout, global count budget, EWMA alphas, stats retention (default 90d) — all per-component `from_env()` on `INQUEST_*`, version-pinned behavior never env-switched. Background work: sweep runner plus poller loop in the serve lifespan (bridge/pool for blocking reflection, idempotency keys on triggers); Temporal scheduled workflow named as the second-writer split-trigger migration, not built now.
 
 ## Migrations
 
@@ -217,11 +224,11 @@ One: `datasource_table_stats` (shape in §Data Storage) on the investigations ch
 
 ## Testing Philosophy
 
-Core: fixture-only unit tests for index building, EWMA folding, precedence matching, structure-hash exclusion, and rewrite-vs-touch rules. Contract: golden proposal/ranking outputs with refused and hotness reasons asserted; `revalidate` pins resolve-based admission (changed hash with all tables resolving runs and rewrites; unresolvable tables refuse by name; hash mismatch alone never refuses). Replay: scripted catalog doubles extended with graph/outcome/velocity shapes; existing `PresetSnapshots` parse unchanged. Edge: route tests for qualified display names, bare-scope compatibility, grant-form attribution, sweep-handle round trip (verify returns handle, second trigger returns same `run_id`, failed sweep leaves `verified` true), and per-datasource single-flight. Poller: dual-write atomicity (sample row plus folded windows in one transaction), unenrolled/disabled/running-sweep skips, janitor retention. Measurement: the routing benchmark gains an activity-hint-hit counterpart (evidence hits inside the activity-hinted set), same harness as hint-hit rate; timestamped reason shapes are golden-pinned. Durable: no Temporal surface changes. Live Oracle stays in `/tmp`-only proofs per the verification plan; units never touch a live database.
+Core: fixture-only unit tests for index building, EWMA folding, precedence matching, structure-hash exclusion, and rewrite-vs-touch rules. Contract: golden proposal outputs with qualified display names and hotness reasons asserted; refusal path asserts the named qualified table; `revalidate` pins resolve-based admission (changed hash with all tables resolving runs and rewrites; unresolvable tables refuse by name; hash mismatch alone never refuses). Replay: scripted catalog doubles extended with graph/outcome/velocity shapes; existing `PresetSnapshots` parse unchanged. Edge: route tests for qualified display names, bare-scope compatibility, grant-form attribution, sweep-handle round trip (verify returns handle, second trigger returns same `run_id`, failed sweep leaves `verified` true), and per-datasource single-flight. Poller: dual-write atomicity (sample row plus folded windows in one transaction), unenrolled/disabled/running-sweep skips, janitor retention. Measurement: the routing benchmark gains an activity-hint-hit counterpart (evidence hits inside the activity-hinted set), same harness as hint-hit rate; timestamped reason shapes are golden-pinned. Durable: no Temporal surface changes. Live Oracle stays in `/tmp`-only proofs per the verification plan; units never touch a live database.
 
 ## Documentation Plan
 
-`docs/requirements/REQ-db-003.md` states the behavior (audience: owner, acceptance). This doc is the implementer contract. `docs/architecture/ADR-006` records the graph-plus-velocity decision and its rejected alternatives (audience: future architects). The operator-management design gains a subsection on the propose-refused surface and dual-credential roles (audience: operators). The ledger tracks the dual-credential thought and the agentic-vs-deterministic consumption discussion as `OPEN` items.
+`docs/requirements/REQ-db-003.md` states the behavior (audience: owner, acceptance). This doc is the implementer contract. `docs/architecture/ADR-006` records the graph-plus-velocity decision and its rejected alternatives (audience: future architects). The operator-management design gains a subsection on refusal escalation (named qualified table plus reason on 403, human scope-narrowing or grant review) and dual-credential roles (audience: operators). The ledger tracks the dual-credential thought as an `OPEN` item; the agentic-vs-deterministic discussion is decided in D15.
 
 ## Risks / Trade-offs
 

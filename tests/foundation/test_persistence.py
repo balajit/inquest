@@ -200,6 +200,7 @@ def test_migration_chain_offline_round_trip(
         assert "CREATE TABLE DATASOURCE_TABLE_STATS" in upgrade_sql
         assert "CREATE POLICY DATASOURCE_TABLE_STATS_TENANT_ISOLATION" in upgrade_sql
         assert "ADD COLUMN WINDOWS" in upgrade_sql
+        assert "ADD COLUMN TREND_OUTCOMES" in upgrade_sql
         assert "DROP TABLE DATASOURCE_TABLE_STATS" in downgrade_sql
     if chain == "metadata":
         assert "ADD COLUMN STATS_POLLING_DISABLED" in upgrade_sql

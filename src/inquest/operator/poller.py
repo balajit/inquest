@@ -22,7 +22,6 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from inquest.foundation.http.core.blocking import run_blocking
 from inquest.foundation.logging import get_logger
-from inquest.foundation.persistence import EnginePool
 from inquest.foundation.telemetry import timed, traced
 from inquest.operator.credentials import CredentialStorePort
 from inquest.operator.datasources import TenantDatasource
@@ -34,9 +33,9 @@ from inquest.runtime.db import (
     DatasourceRef,
     ReflectedTable,
     StoredCatalog,
-    TableOutcome,
     TableSample,
-    fold_sample,
+    countable_keys,
+    fold_counts_into_snapshot,
     qualified_key,
 )
 from inquest.runtime.oracle.reflect import reflect_oracle_sync
@@ -148,7 +147,6 @@ class StatsJanitor(Protocol):
 class PollerDeps:
     """Everything one tick needs. Stores, never sessions: the tick owns commits."""
 
-    pool: EnginePool
     tenants: TenantLister
     datasources: DatasourceLister
     credentials: CredentialStorePort
@@ -158,47 +156,23 @@ class PollerDeps:
     retention_days: int = 90
 
 
-def _countable_keys(snapshot: StoredCatalog) -> tuple[str, ...]:
-    """Snapshot keys worth a count read. Views and synonyms stay skipped.
-
-    The stored SKIPPED outcome is the marker: capture records it for every
-    view and synonym, and the reflect primitive backstops anything older by
-    returning row_count None for non-countable objects.
-    """
-    return tuple(
-        qualified_key(table.schema_name or None, table.table_ref.table_name)
-        for table in snapshot.tables
-        if snapshot.outcomes.get(
-            qualified_key(table.schema_name or None, table.table_ref.table_name)
-        )
-        is not TableOutcome.SKIPPED
-    )
-
-
 def _fold_tick(
     snapshot: StoredCatalog, reflected: list[ReflectedTable], now: datetime
 ) -> tuple[StoredCatalog, list[TableSample]]:
-    """Fold one tick's reads into windows, counts, and outcomes. Pure.
+    """Fold one tick's reads plus stage the raw audit samples.
 
-    Counts and windows move only on real samples; a tick with no samples
-    leaves the last-good signals untouched. A fresh OK sample clears a prior
-    trend outcome; cliffs and shrinkage set the poller-owned outcomes.
+    The fold itself is shared with inline refresh; the samples list is the
+    poller's audit grain and travels with the dual-write.
     """
-    by_key = {
-        qualified_key(table.schema_name or None, table.table_ref.table_name): table
+    updated = fold_counts_into_snapshot(snapshot, reflected, now)
+    keys = {
+        qualified_key(table.schema_name or None, table.table_ref.table_name)
         for table in snapshot.tables
     }
-    counts = dict(snapshot.counts)
-    outcomes = dict(snapshot.outcomes)
-    windows = dict(snapshot.windows)
     samples: list[TableSample] = []
     for table in reflected:
         key = qualified_key(table.schema_name or None, table.name)
-        if key not in by_key:
-            continue
-        if table.row_count is None:
-            if table.outcome is not TableOutcome.OK:
-                outcomes[key] = table.outcome
+        if key not in keys or table.row_count is None:
             continue
         schema_name, _, table_name = key.rpartition(".")
         if "." not in key:
@@ -215,28 +189,7 @@ def _fold_tick(
                 duration_ms=None,
             )
         )
-        folded = fold_sample(windows.get(key), table.row_count, now)
-        windows[key] = folded.fold
-        counts[key] = table.row_count
-        if folded.cliff:
-            outcomes[key] = TableOutcome.RELOAD_SUSPECTED
-        elif folded.shrinking:
-            outcomes[key] = TableOutcome.CHURN
-        elif table.outcome is not TableOutcome.OK:
-            outcomes[key] = table.outcome
-        else:
-            outcomes.pop(key, None)
-    return (
-        snapshot.model_copy(
-            update={
-                "counts": counts,
-                "counts_at": now if samples else snapshot.counts_at,
-                "outcomes": outcomes,
-                "windows": windows,
-            }
-        ),
-        samples,
-    )
+    return updated, samples
 
 
 async def _collect_targets(deps: PollerDeps) -> list[PollTarget]:
@@ -322,7 +275,7 @@ async def sample_target(deps: PollerDeps, target: PollTarget, now: datetime) -> 
         return PollTargetResult(
             tenant_id=target.tenant_id, datasource_id=target.datasource_id, decision=decision
         )
-    keys = _countable_keys(snapshot)
+    keys = countable_keys(snapshot)
     if not keys:
         return PollTargetResult(
             tenant_id=target.tenant_id, datasource_id=target.datasource_id, decision=decision

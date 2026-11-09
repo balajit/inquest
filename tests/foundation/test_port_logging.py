@@ -1639,7 +1639,6 @@ def test_poller_tick_logs_request_and_landmark(
     import asyncio
     from datetime import datetime
 
-    from inquest.foundation.persistence import EnginePool
     from inquest.operator.model import Tenant
     from inquest.operator.poller import PollerDeps, run_poll_tick
     from inquest.runtime.db import StoredCatalog, TableSample
@@ -1669,10 +1668,6 @@ def test_poller_tick_logs_request_and_landmark(
     tenants.rows["t"] = Tenant(tenant_id="t", operator_id="op")
 
     deps = PollerDeps(
-        pool=EnginePool(
-            metadata_dsn="sqlite+aiosqlite:///:memory:",
-            investigations_dsn="sqlite+aiosqlite:///:memory:",
-        ),
         tenants=tenants,
         datasources=FakeDatasourceCatalog(),
         credentials=_Credentials(),
@@ -1685,3 +1680,112 @@ def test_poller_tick_logs_request_and_landmark(
     infos = _messages(_logs, _stdlib_logging.INFO)
     assert any("poll tick starting" in line for line in debugs)
     assert sum("poll tick finished" in line and "targets=0" in line for line in infos) == 1
+
+
+def test_catalog_counts_refresh_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inline count refresh logs one DEBUG plus one terminal INFO with identifiers."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from pydantic import SecretStr
+
+    from inquest.runtime.config import RuntimeConfig
+    from inquest.runtime.db import (
+        DatabaseCatalogRequest,
+        DatabaseCatalogService,
+        DatabaseDialect,
+        DatasourceRef,
+        InMemoryCatalogStore,
+        ReflectedColumn,
+        ReflectedTable,
+        StoredCatalog,
+        fingerprint_tables,
+        reflect_to_tables,
+    )
+    from tests.doubles import AllowAllGrants
+
+    now = datetime.now(UTC)
+    table = ReflectedTable(
+        name="orders",
+        schema_name="billing",
+        columns=(ReflectedColumn(name="id", data_type="INTEGER", nullable=False),),
+        primary_key=("id",),
+        foreign_keys=(),
+    )
+    store = InMemoryCatalogStore(
+        [
+            StoredCatalog(
+                tenant_id="t",
+                datasource_id="shop",
+                dialect=DatabaseDialect.ORACLE,
+                fingerprint=fingerprint_tables([table]),
+                tables=reflect_to_tables([table], "shop"),
+                counts={"billing.orders": 5},
+                counts_at=now - timedelta(hours=25),
+                outcomes={},
+                missing_fk_targets=(),
+                windows={},
+                reflected_at=now,
+                checked_at=now,
+            )
+        ]
+    )
+    service = DatabaseCatalogService(AllowAllGrants(), store, RuntimeConfig())
+
+    async def _reflect(
+        source: DatasourceRef,
+        table_allowlist: tuple[str, ...] | None = None,
+        count_timeout_s: float | None = None,
+        count_budget_s: float | None = None,
+    ) -> list[ReflectedTable]:
+        _ = (source, table_allowlist, count_timeout_s, count_budget_s)
+        return [table.model_copy(update={"row_count": 9})]
+
+    monkeypatch.setattr(service, "_reflect", _reflect)
+    result = asyncio.run(
+        service.capture(
+            DatabaseCatalogRequest(
+                tenant_id="t",
+                source=DatasourceRef(
+                    datasource_id="shop",
+                    dialect=DatabaseDialect.ORACLE,
+                    dsn=SecretStr("oracle+oracledb://u:p@db.internal/svc"),
+                ),
+            )
+        )
+    )
+    assert result.counts == {"billing.orders": 9}
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any(
+        "catalog counts refreshing" in line
+        and "tenant_id=t" in line
+        and "datasource_id=shop" in line
+        for line in debugs
+    )
+    assert sum("catalog counts refreshed" in line for line in infos) == 1
+
+
+def test_catalog_read_snapshot_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Snapshot reads log one DEBUG with the found flag; misses stay silent data."""
+    import asyncio
+
+    from inquest.runtime.db import DatabaseCatalogService, InMemoryCatalogStore
+    from tests.doubles import AllowAllGrants
+
+    service = DatabaseCatalogService(AllowAllGrants(), InMemoryCatalogStore())
+    found = asyncio.run(service.read_snapshot("t", "shop"))
+    assert found is None
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    assert any(
+        "catalog snapshot read" in line
+        and "tenant_id=t" in line
+        and "datasource_id=shop" in line
+        and "found=False" in line
+        for line in debugs
+    )

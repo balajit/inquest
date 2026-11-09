@@ -101,3 +101,21 @@ def test_full_cap_fails_loud() -> None:
     assert BANK_HARD_CAP == 10_000
     with pytest.raises(QueryBankFullError):
         raise QueryBankFullError("t")
+
+
+def test_revalidate_admits_same_hash_without_resolver() -> None:
+    """Same hash runs as-is; no resolver needed."""
+    from inquest.runtime.querybank import revalidate
+
+    assert revalidate(_entry(), "f" * 64) is True
+    assert revalidate(_entry(), "f" * 64, resolve=lambda name: None) is True
+
+
+def test_revalidate_resolves_changed_hash() -> None:
+    """A changed hash admits only when every referenced table still resolves."""
+    from inquest.runtime.querybank import revalidate
+
+    entry = _entry()
+    assert revalidate(entry, "0" * 64) is False
+    assert revalidate(entry, "0" * 64, resolve=lambda name: object()) is True
+    assert revalidate(entry, "0" * 64, resolve=lambda name: None) is False

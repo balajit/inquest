@@ -203,7 +203,10 @@ class SchemaMapProposal(BaseModel):
 
     datasource_id: str = Field(description="Datasource the proposal was read from.")
     dialect: str = Field(description="Dialect the proposal was read with.")
-    tables: list[str] = Field(default_factory=list, description="Visible tables, sorted.")
+    tables: list[str] = Field(
+        default_factory=list,
+        description="Visible tables, schema-qualified when the source reports schemas, sorted.",
+    )
     truncated: bool = Field(default=False, description="True when ceilings cut the list.")
     limitation_code: str = Field(default="", description="Closed vocab: '' ok, 'truncated'.")
 

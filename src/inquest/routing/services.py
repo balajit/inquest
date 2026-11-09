@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from inquest.foundation.llm.core.model import (
     ChatMessage,
@@ -18,6 +18,7 @@ from inquest.foundation.telemetry import timed, traced
 from inquest.registry.model import RepositoryDetails
 from inquest.routing.cache import RouteMapCachePort
 from inquest.routing.model import (
+    DatasourceRouteSignals,
     RepoEntry,
     RepoHint,
     RepoInventoryPort,
@@ -462,28 +463,58 @@ class RepoGuidingAgent:
         )
 
     async def resolve_scope(
-        self, tenant_id: str, hints: tuple[RepoHint, ...]
+        self,
+        tenant_id: str,
+        hints: tuple[RepoHint, ...],
+        signals: Mapping[str, DatasourceRouteSignals] | None = None,
     ) -> tuple[ScopeHint, ...]:
-        """Resolve repo hints to gateway datasource hints. Order follows repo rank."""
+        """Resolve repo hints to gateway datasource hints.
+
+        Order follows repo rank; live signals reorder consult priority without
+        narrowing: verified datasources lead, hot breaks ties within equal
+        standing, and every hinted datasource stays in the list. Reasons carry
+        the firing signals so the agent can explain the order.
+        """
         if not hints:
             return ()
         entries = await self._inventory.list_repos(tenant_id)
         by_root = {entry.repo_root: entry for entry in entries}
-        resolved: list[ScopeHint] = []
-        for hint in hints:
+        known: dict[str, DatasourceRouteSignals] = dict(signals or {})
+        ordered: list[tuple[tuple[int, int, int, str], ScopeHint]] = []
+        for position, hint in enumerate(hints):
             entry = by_root.get(hint.repo_root)
             if entry is None:
                 logger.warning("routing dropped unknown repo_root=%s", hint.repo_root[:64])
                 continue
             for datasource_id in sorted(set(entry.datasource_ids)):
-                resolved.append(
-                    ScopeHint(
-                        datasource_id=datasource_id,
-                        rank=hint.rank,
-                        reason=hint.reason,
+                signal = known.get(datasource_id, DatasourceRouteSignals())
+                reasons = [hint.reason]
+                if signal.verified:
+                    reasons.append("verified")
+                if signal.hot:
+                    reasons.append("hot")
+                ordered.append(
+                    (
+                        (
+                            0 if signal.verified else 1,
+                            position,
+                            0 if signal.hot else 1,
+                            datasource_id,
+                        ),
+                        ScopeHint(
+                            datasource_id=datasource_id,
+                            rank=hint.rank,
+                            reason=" ".join(reasons),
+                        ),
                     )
                 )
-        return tuple(resolved)
+        ordered.sort(key=lambda item: item[0])
+        # Rank is list position: the gateway consults in rank order, so the
+        # emitted rank must describe the final order, not the repo rank.
+        return tuple(
+            hint.model_copy(update={"rank": position + 1})
+            for position, (_, hint) in enumerate(ordered)
+        )
 
 
 def build_repo_guiding_agent(
