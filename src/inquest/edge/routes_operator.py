@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -36,7 +35,6 @@ from inquest.code_intel.service_names import extract_service_names
 from inquest.code_intel.tables import (
     CodeTableLinkRequest,
     CodeTableLinkService,
-    TableActivity,
     rank_key_tables,
 )
 from inquest.edge.deps import require_services
@@ -166,7 +164,6 @@ from inquest.runtime.db import (
     DatabaseDialect,
     DatasourceRef,
     StoredCatalog,
-    TableOutcome,
     dsn_connection_metadata,
 )
 from inquest.runtime.git_clone import (
@@ -178,6 +175,7 @@ from inquest.runtime.git_clone import (
     read_revision,
 )
 from inquest.runtime.probes import run_database_probe
+from inquest.runtime.signals import activity_from_snapshot
 
 logger = get_logger(__name__)
 
@@ -1419,6 +1417,26 @@ async def verify_tenant_datasource(
         _raise_probe_failure(exc)
     verified = await services.datasources.set_verified(tenant_id, stored.datasource_id, True)
     assert verified is not None
+    # Flag first, signals second: the definition row stays the source of truth
+    # while the read-model upsert rides a separate chain. A failed upsert logs
+    # loud and heals on the next poll tick; it never fails the verify.
+    try:
+        publisher = require_services(request).signals
+        if publisher is not None:
+            await publisher.amark_verified(tenant_id, stored.datasource_id, True, datetime.now(UTC))
+        else:
+            logger.warning(
+                "verify signals unwritten tenant_id=%s datasource_id=%s reason=%s",
+                tenant_id,
+                stored.datasource_id,
+                "no-signals-publisher",
+            )
+    except Exception:
+        logger.exception(
+            "verify signals unwritten tenant_id=%s datasource_id=%s",
+            tenant_id,
+            stored.datasource_id,
+        )
     catalog = require_services(request).catalog
     sweep_request = DatabaseCatalogRequest(
         tenant_id=tenant_id,
@@ -2290,42 +2308,6 @@ async def scan_repo(
         raise HTTPException(status_code=502, detail=f"checkout unreadable: {canonical}") from exc
 
 
-def _activity_from_snapshot(snapshot: StoredCatalog) -> dict[str, TableActivity]:
-    """Resolve folded windows into ranking signals, keyed casefolded-qualified.
-
-    Rate takes the first known window (daily, weekly, hourly, monthly); the
-    trend word rides through verbatim for reason rendering. Ranking consumes
-    both maps as distinct evidence per the agentic split.
-    """
-    activity: dict[str, TableActivity] = {}
-    for key, fold in snapshot.windows.items():
-        rate = fold.v_24h
-        if rate is None:
-            rate = fold.v_7d
-        if rate is None:
-            rate = fold.v_1h
-        if rate is None:
-            rate = fold.v_30d
-        trend = snapshot.trend_outcomes.get(key)
-        trend_word: Literal["", "reload-suspected", "churn", "zeroed"] = ""
-        if trend is TableOutcome.RELOAD_SUSPECTED:
-            trend_word = "reload-suspected"
-        elif trend is TableOutcome.CHURN:
-            trend_word = "churn"
-        elif trend is TableOutcome.ZEROED:
-            trend_word = "zeroed"
-        activity[key.casefold()] = TableActivity(
-            rate_per_day=rate,
-            last_write=fold.last_ts,
-            trend=trend_word,
-        )
-    logger.debug(
-        "key-table activity resolved tables=%d",
-        len(activity),
-    )
-    return activity
-
-
 @traced("operator.repo.key_tables.rank")
 @timed("operator.repo.key_tables.rank")
 def _key_tables(
@@ -2366,7 +2348,7 @@ def _key_tables(
             datasource_id=datasource_id,
         )
     )
-    activity = _activity_from_snapshot(snapshot) if snapshot is not None else {}
+    activity = activity_from_snapshot(snapshot) if snapshot is not None else {}
     ranked = rank_key_tables(
         list(linked.tables),
         list(facts.db_operations),

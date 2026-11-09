@@ -31,6 +31,7 @@ from inquest.reasoning.model import (
 )
 from inquest.reasoning.persistence.stores import DbClaimStore, DbTurnStore
 from inquest.routing.model import (
+    DatasourceSignalsPort,
     RepoEntry,
     RepoGuidingAgentPort,
     RepoHint,
@@ -39,6 +40,7 @@ from inquest.routing.model import (
 from inquest.routing.persistence.stores import DbRoutingDecisionStore
 from tests.doubles import (
     PresetProfiles,
+    ScriptedDatasourceSignals,
     ScriptedEvidence,
     ScriptedMemory,
     ScriptedProvider,
@@ -97,6 +99,7 @@ def _service(
     router: RepoGuidingAgentPort | None = None,
     routing_control: RepoGuidingAgentPort | None = None,
     routing_decisions: DbRoutingDecisionStore | None = None,
+    signals: DatasourceSignalsPort | None = None,
 ) -> tuple[TurnLoopService, DbTurnStore, DbClaimStore, ScriptedMemory]:
     mem = memory if memory is not None else ScriptedMemory()
     service = TurnLoopService(
@@ -111,6 +114,7 @@ def _service(
         router=router,
         routing_control=routing_control,
         routing_decisions=routing_decisions,
+        signals=signals,
     )
     return service, DbTurnStore(pool), DbClaimStore(pool), mem
 
@@ -647,6 +651,85 @@ def test_route_hint_continues_when_decision_store_fails() -> None:
             result = await service.run_turn(_request(investigation_id="i-blind"))
             assert result.action is AgentAction.ABSTAIN
             assert len(record.calls) == 1
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+class _RecordingRouter:
+    """Guiding fake that records the signals map the loop passed through."""
+
+    def __init__(self) -> None:
+        self.inner = ScriptedRepoGuidingAgent(
+            RepoHint(repo_root="acme-shop", rank=1, reason="judge reads trace"),
+            inventory=(
+                RepoEntry(
+                    repo_root="acme-shop",
+                    service_names=("checkout-handler",),
+                    datasource_ids=("shop",),
+                ),
+            ),
+        )
+        self.seen: list[object] = []
+
+    async def route(self, request: object) -> object:
+        return await self.inner.route(request)  # type: ignore[arg-type]
+
+    async def resolve_scope(self, tenant_id: str, hints: object, signals: object = None) -> object:
+        self.seen.append(signals)
+        return await self.inner.resolve_scope(tenant_id, hints)  # type: ignore[arg-type]
+
+
+def test_route_hint_passes_live_signals_to_resolve_scope() -> None:
+    """The loop hands the fetched signals map to scope ordering."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            from inquest.routing.model import DatasourceRouteSignals
+
+            ports = ScriptedDatasourceSignals()
+            ports.seed("shop", DatasourceRouteSignals(verified=True, hot=True))
+            router = _RecordingRouter()
+            service, _, _, _ = _service(
+                ScriptedProvider(_complete("abstain", done=False)),
+                pool,
+                router=router,  # type: ignore[arg-type]
+                signals=ports,
+            )
+            result = await service.run_turn(_request(investigation_id="i-signals"))
+            assert result.action is AgentAction.ABSTAIN
+            assert [hint.datasource_id for hint in result.scope_hints] == ["shop"]
+            assert router.seen == [{"shop": DatasourceRouteSignals(verified=True, hot=True)}]
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_route_hint_degrades_to_unsigned_when_signals_fail() -> None:
+    """A failing signals port degrades to unsigned ordering; the turn completes."""
+
+    class _BombSignals(ScriptedDatasourceSignals):
+        async def signals_for_tenant(self, tenant_id: str) -> object:
+            _ = tenant_id
+            raise RuntimeError("signals gone")
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            router = _RecordingRouter()
+            service, _, _, _ = _service(
+                ScriptedProvider(_complete("abstain", done=False)),
+                pool,
+                router=router,  # type: ignore[arg-type]
+                signals=_BombSignals(),
+            )
+            result = await service.run_turn(_request(investigation_id="i-unsigned"))
+            assert result.action is AgentAction.ABSTAIN
+            assert [hint.datasource_id for hint in result.scope_hints] == ["shop"]
+            assert router.seen == [None]
         finally:
             await pool.dispose()
 

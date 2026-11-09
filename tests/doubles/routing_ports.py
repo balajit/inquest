@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from inquest.routing.model import (
+    DatasourceRouteSignals,
+    DatasourceSignalsPort,
     RepoEntry,
     RepoGuidingAgentPort,
     RepoHint,
@@ -41,10 +43,10 @@ class ScriptedRepoGuidingAgent:
         )
 
     async def resolve_scope(
-        self, tenant_id: str, hints: tuple[RepoHint, ...]
+        self, tenant_id: str, hints: tuple[RepoHint, ...], signals: object = None
     ) -> tuple[ScopeHint, ...]:
-        """Resolve canned repo hints through the canned inventory."""
-        _ = tenant_id
+        """Resolve canned repo hints through the canned inventory; signals pass through."""
+        _ = (tenant_id, signals)
         by_root = {entry.repo_root: entry for entry in self._inventory}
         resolved: list[ScopeHint] = []
         for hint in hints or self._hints:
@@ -145,9 +147,72 @@ def assert_repo_inventory_port_contract(make: Callable[[], RepoInventoryPort]) -
     asyncio.run(_check())
 
 
+class ScriptedDatasourceSignals:
+    """Signals port fake keyed by tenant. Reads return canned maps, writes record."""
+
+    def __init__(self, tenant_id: str = "t") -> None:
+        self._tenant_id = tenant_id
+        self._rows: dict[str, DatasourceRouteSignals] = {}
+        self.marks: list[tuple[str, str, bool]] = []
+        self.deletes: list[tuple[str, str]] = []
+
+    def seed(self, datasource_id: str, signals: DatasourceRouteSignals) -> None:
+        """Stage one row. Unknown ids read as default signals."""
+        self._rows[datasource_id] = signals
+
+    async def signals_for_tenant(self, tenant_id: str) -> Mapping[str, DatasourceRouteSignals]:
+        """Return canned rows for the seeded tenant, empty otherwise."""
+        _ = tenant_id
+        return dict(self._rows)
+
+    async def aget(self, tenant_id: str, datasource_id: str) -> tuple[bool, object]:
+        """Row read for the agent-side reader. Absent rows read unverified."""
+        _ = tenant_id
+        known = self._rows.get(datasource_id)
+        if known is None:
+            return False, None
+        return known.verified, None
+
+    async def amark_verified(
+        self, tenant_id: str, datasource_id: str, verified: bool, at: object
+    ) -> None:
+        """Record the stamp and apply it, like the poller tick would."""
+        _ = at
+        self.marks.append((tenant_id, datasource_id, verified))
+        self._rows[datasource_id] = DatasourceRouteSignals(verified=verified)
+
+    async def alist_sources(self, tenant_id: str) -> tuple[str, ...]:
+        """Every seeded datasource_id in id order."""
+        _ = tenant_id
+        return tuple(sorted(self._rows))
+
+    async def adelete(self, tenant_id: str, datasource_id: str) -> bool:
+        """Remove one row. False when absent; idempotent."""
+        _ = tenant_id
+        if datasource_id not in self._rows:
+            return False
+        del self._rows[datasource_id]
+        self.deletes.append((tenant_id, datasource_id))
+        return True
+
+
+def assert_signals_port_contract(make: Callable[[], DatasourceSignalsPort]) -> None:
+    """Shared signals shape: tenant map, defaults for unknown tenants."""
+
+    async def _check() -> None:
+        port = make()
+        assert isinstance(port, DatasourceSignalsPort)
+        assert await port.signals_for_tenant("t") == {}
+        await port.signals_for_tenant("other")
+
+    asyncio.run(_check())
+
+
 __all__ = [
+    "ScriptedDatasourceSignals",
     "ScriptedRepoGuidingAgent",
     "ScriptedRepoInventory",
     "assert_repo_guiding_port_contract",
     "assert_repo_inventory_port_contract",
+    "assert_signals_port_contract",
 ]

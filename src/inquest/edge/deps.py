@@ -11,6 +11,7 @@ from inquest.code_intel.search import CodeSearchPort
 from inquest.evidence.gateway import EvidenceGatewayPort
 from inquest.runtime.db import DatabaseCatalogPort
 from inquest.runtime.logs import LogSearchPort
+from inquest.runtime.signals import SignalsPublisher
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,7 @@ class EdgeServices:
     catalog: DatabaseCatalogPort
     evidence: EvidenceGatewayPort
     checkout_root: Path
+    signals: SignalsPublisher | None = None
 
 
 def require_services(request: Request) -> EdgeServices:

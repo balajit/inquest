@@ -5,7 +5,7 @@ Status: phases 1–5 built and committed; what follows runs under explicit go pe
 ## Source of truth
 
 - Requirements: `docs/requirements/REQ-db-003.md` (draft).
-- Contract: `docs/design/datasource-analyzer.md` (D1–D17).
+- Contract: `docs/design/datasource-analyzer.md` (D1–D18).
 - Decision record: `docs/architecture/ADR-006-datasource-analyzer-graph.md` (proposed).
 - Phase-0 gate: `docs/plans/oracle-live-verification.md` — `/tmp`-only live proof precedes any Oracle behavior claim.
 
@@ -48,10 +48,14 @@ Status: phases 1–5 built and committed; what follows runs under explicit go pe
 
 - Operator-management subsection (propose-refused surface, dual-credential roles), agentic-vs-deterministic discussion resolved before the ranking term ships, ledger items moved to `IMPLEMENTED` with gate evidence or explicitly carried.
 
-## Next sequencing (agreed 2026-11-09, explicit go per item)
+## Next sequencing (agreed 2026-11-09, revised; explicit go per item)
 
-- Next: live-signal seam plus shared hot-list tools plus convergence — operator-side publishing (poller stamp per tick, verify write-through in the flag-flip transaction, tick reconciliation of unenrolled rows), agent-side port over runtime-owned data, thin loop wiring with fail-open degrade, new tenant-scoped narrow-by-default tools, and migration of the overlapping operator readers (`_activity_from_snapshot`, `_key_tables`) onto the shared tools with no grandfathering. Gates: port contracts, ordering goldens, port-logging both call paths, hinted==unhinted suites green, benchmark hint-hit comparison, full `pytest`.
-- Soon after: partition-aware diagnostic planning as the optimization item — design note first (recency predicate on the event-time column first, partition-slice SQL second), then planner shape, template-hash versioning, fingerprint extension, and separate evidence knobs. Trigger is diagnostic timeouts on partitioned heaps if they bite earlier.
+- Complete (gates green, uncommitted): live-signal seam plus shared hot-list tools plus convergence — operator-side publishing (poller stamp per tick, verify write-through in the flag-flip handler, tick reconciliation of unenrolled rows), agent-side port over runtime-owned data, thin loop wiring with fail-open degrade, tenant-scoped narrow-by-default tools, migration of the overlapping operator readers onto the shared tools with no grandfathering, and the legacy tool upgrade to explicit truncated/total payloads.
+- Next: datasource lifecycle integrity — delete cascade first (definition delete drops snapshot plus signals plus stats rows; no behavior change to live flows), then auth-death flips verified on the closed auth-failure set with signals write-through in the same handler; timeouts, network faults, and budget exhaustion never flip. Gate: timeout-does-not-flip proof, loud-log paths, full unit gate.
+- Then: UI flow enablement — operator reads go through the shared tools (signals, activity, rank reasons; no bespoke UI endpoints); admin-only single-datasource sample-now reusing poller budgets outright (product, not scaffolding); auth-death refusal surfacing (credential-dead vs never-verified). No workspace overhaul. Gate: manual end-to-end Oracle flow onboarding → verify → sample → rank → consult.
+- Then: Postgres counts/probes/poller enrollment (bounded counts, optional system-catalog sizing; event-time probe reuse verified at build time) — only after the Oracle flow passes. Not general Postgres parity.
+- With the count-path work: partition-aware diagnostic planning as the optimization item — design note first (recency predicate on the event-time column first, partition-slice SQL second), then planner shape, template-hash versioning, fingerprint extension, and separate evidence knobs. Oracle-first; trigger is diagnostic timeouts on partitioned heaps if they bite earlier.
+- Later: dual-credential sweep plus dictionary depth as investigation-loop depth — only when traces show update/read-hot would have changed consult order (evidence-driven, not speculative).
 - Parallel path: integration baseline against live backends — starts after Oracle-side testing completes; fixes the 503-vs-502 mapping, hardens absent-backend skips, and documents the two unlisted modules in the suite README. Non-gating for the seam and partition work.
 - Deferred: RLS on/off switch — fully specified (flag, `session_for_tenant()` choke point, dual-mismatch startup gate, posture surfacing) and parked as the first act of prod-readiness preparation per owner direction 2026-11-09.
 

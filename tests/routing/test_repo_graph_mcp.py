@@ -54,10 +54,10 @@ def _run(coro: object) -> object:
 
 
 def test_tool_surface_excludes_submit_and_requires_tenant() -> None:
-    """Nine graph reads, no terminal submit; tenant_id required on each."""
+    """Twelve graph reads, no terminal submit; tenant_id required on each."""
     defs = mcp_tool_defs()
     names = [item["name"] for item in defs]
-    assert len(names) == 9
+    assert len(names) == 12
     assert "submit_repo_ranking" not in names
     assert "repos.list" in names and "owns.lookup" in names
     for item in defs:
@@ -85,7 +85,7 @@ def test_dispatch_initialize_and_unknown_method() -> None:
 def test_dispatch_lists_tools_and_calls_one() -> None:
     """tools/list returns the surface; tools/call runs reads over cached rows."""
     listed = _run(dispatch_request(_server(), {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
-    assert len(listed["result"]["tools"]) == 9
+    assert len(listed["result"]["tools"]) == 12
     called = _run(
         dispatch_request(
             _server(),
@@ -153,7 +153,7 @@ def test_stdio_serves_initialize_and_list(monkeypatch: pytest.MonkeyPatch) -> No
     serve_stdio(_server())
     lines = [json.loads(line) for line in out.getvalue().strip().split("\n")]
     assert lines[0]["result"]["protocolVersion"] == "2024-11-05"
-    assert len(lines[1]["result"]["tools"]) == 9
+    assert len(lines[1]["result"]["tools"]) == 12
     assert lines[2]["error"]["code"] == -32700
 
 

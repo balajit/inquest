@@ -18,7 +18,7 @@ from urllib.parse import quote, urlparse
 from fastapi import FastAPI
 
 from inquest.operator.poller import PollerDeps, poller_loop
-from inquest.runtime.persistence.stores import DbCatalogStore, DbTableStatsStore
+from inquest.runtime.persistence.stores import DbCatalogStore, DbSignalsStore, DbTableStatsStore
 
 _REPO_MARKERS = ("pyproject.toml",)
 
@@ -177,6 +177,7 @@ def create_dev_app() -> FastAPI:
         catalog=catalog,
         evidence=gateway,
         checkout_root=root / checkout,
+        signals=DbSignalsStore(pool),
     )
     (
         tenant_store,
@@ -264,6 +265,7 @@ def create_dev_app() -> FastAPI:
                         credentials=_credential_store,
                         snapshots=DbCatalogStore(pool),
                         stats=DbTableStatsStore(pool),
+                        signals=DbSignalsStore(pool),
                         retention_days=operator_config.stats_retention_days,
                     ),
                     operator_config.stats_tick_s,

@@ -159,6 +159,21 @@ class RepoGuidingAgentPort(Protocol):
         ...
 
 
+@runtime_checkable
+class DatasourceSignalsPort(Protocol):
+    """Live liveness per datasource. Advisory ordering input, never admission.
+
+    The agent calls this port; the implementation reads runtime-owned data
+    (signals rows plus snapshot windows) and never touches operator services
+    or the metadata chain. Absent rows read as default signals: unverified
+    and cold, never an error.
+    """
+
+    async def signals_for_tenant(self, tenant_id: str) -> Mapping[str, DatasourceRouteSignals]:
+        """Every known signal keyed by datasource_id. Empty when none stamped."""
+        ...
+
+
 class RepoInventoryError(ValueError):
     """Inventory store failure. Unknown roots and unreadable stores fail here."""
 
@@ -185,6 +200,8 @@ class RepoInventoryPort(Protocol):
 
 
 __all__ = [
+    "DatasourceRouteSignals",
+    "DatasourceSignalsPort",
     "RepoEntry",
     "RepoGuidingAgentPort",
     "RepoHint",

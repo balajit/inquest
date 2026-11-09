@@ -45,6 +45,7 @@ _LOGGERS = [
     "inquest.runtime.diagnostics",
     "inquest.runtime.mcp",
     "inquest.runtime.probes",
+    "inquest.runtime.signals",
     "inquest.runtime.persistence.repositories",
     "inquest.runtime.persistence.stores",
     "inquest.evidence.gateway",
@@ -57,6 +58,7 @@ _LOGGERS = [
     "inquest.intake.accept",
     "inquest.intake.vocabulary",
     "inquest.routing.services",
+    "inquest.routing.signals",
     "inquest.routing.persistence.repositories",
     "inquest.routing.persistence.stores",
     "inquest.registry.persistence.repositories",
@@ -95,6 +97,71 @@ def _logs() -> Iterator[list[_stdlib_logging.LogRecord]]:
     for logger in loggers:
         logger.removeHandler(handler)
         logger.setLevel(_stdlib_logging.INFO)
+
+
+def test_signals_store_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Signal marks log DEBUG plus a terminal INFO; reads log DEBUG with found."""
+    import asyncio
+    from datetime import UTC, datetime
+
+    from inquest.foundation.persistence import DatabaseName, EnginePool, InvestigationsBase
+    from inquest.runtime.persistence.stores import DbSignalsStore
+
+    async def scenario() -> None:
+        pool = EnginePool(
+            metadata_dsn="sqlite+aiosqlite:///:memory:",
+            investigations_dsn="sqlite+aiosqlite:///:memory:",
+        )
+        async with pool.engine(DatabaseName.INVESTIGATIONS).begin() as conn:
+            await conn.run_sync(InvestigationsBase.metadata.create_all)
+        try:
+            store = DbSignalsStore(pool)
+            await store.amark_verified("t", "shop", True, datetime.now(UTC))
+            verified, _ = await store.aget("t", "shop")
+            assert verified is True
+            assert await store.adelete("t", "shop") is True
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any(
+        "signals row marked" in line and "tenant_id=t" in line and "datasource_id=shop" in line
+        for line in debugs
+    )
+    assert any(
+        "signals row marked" in line and "tenant_id=t" in line and "verified=True" in line
+        for line in infos
+    )
+
+
+def test_signals_reader_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Signal reads log DEBUG plus a terminal INFO with the datasource count."""
+    import asyncio
+
+    from inquest.routing.signals import DbDatasourceSignalsReader
+    from tests.doubles.catalog_ports import PresetSnapshots
+    from tests.doubles.routing_ports import ScriptedDatasourceSignals
+
+    async def scenario() -> None:
+        fake = ScriptedDatasourceSignals()
+        reader = DbDatasourceSignalsReader(signals=fake, snapshots=PresetSnapshots())
+        known = await reader.signals_for_tenant("t")
+        assert known == {}
+
+    asyncio.run(scenario())
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any("signals requested" in line and "tenant_id=t" in line for line in debugs)
+    assert any(
+        "signals answered" in line and "tenant_id=t" in line and "datasources=0" in line
+        for line in infos
+    )
 
 
 def _messages(records: list[_stdlib_logging.LogRecord], level: int) -> list[str]:
@@ -1643,6 +1710,7 @@ def test_poller_tick_logs_request_and_landmark(
     from inquest.operator.poller import PollerDeps, run_poll_tick
     from inquest.runtime.db import StoredCatalog, TableSample
     from tests.doubles.operator_ports import FakeDatasourceCatalog, FakeTenants
+    from tests.doubles.routing_ports import ScriptedDatasourceSignals
 
     class _Credentials:
         async def fetch_plaintext(self, tenant_id: str, name: str) -> bytes | None:
@@ -1673,6 +1741,7 @@ def test_poller_tick_logs_request_and_landmark(
         credentials=_Credentials(),
         snapshots=_Snapshots(),
         stats=_Stats(),
+        signals=ScriptedDatasourceSignals(),
     )
     report = asyncio.run(run_poll_tick(deps, datetime.now()))
     assert report.targets == ()

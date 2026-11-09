@@ -48,6 +48,44 @@ class DatasourceCatalogRow(InvestigationsBase):
     )
 
 
+class DatasourceSignalsRow(InvestigationsBase):
+    """Live liveness signal. One row per verified (tenant_id, datasource_id).
+
+    Stamped by the poller each tick and by the verify route on a passing
+    probe; rows for unenrolled targets are reconciled away by the tick.
+    Absence of a row means unverified, never an error.
+    """
+
+    __tablename__ = "datasource_signals"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "datasource_id",
+            name="uq_signals_tenant_source",
+        ),
+        Index(
+            "ix_signals_tenant_source",
+            "tenant_id",
+            "datasource_id",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    datasource_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    verified: Mapped[bool] = mapped_column(nullable=False, default=False)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
 class DatasourceTableStatRow(InvestigationsBase):
     """One raw poll sample. One row per table per poll tick, janitor-trimmed."""
 
@@ -123,4 +161,9 @@ class DiagnosticQueryRow(InvestigationsBase):
     )
 
 
-__all__ = ["DatasourceCatalogRow", "DatasourceTableStatRow", "DiagnosticQueryRow"]
+__all__ = [
+    "DatasourceCatalogRow",
+    "DatasourceSignalsRow",
+    "DatasourceTableStatRow",
+    "DiagnosticQueryRow",
+]

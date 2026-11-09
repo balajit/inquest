@@ -46,10 +46,12 @@ from tests.doubles.reasoning_ports import (
     assert_verification_port_contract,
 )
 from tests.doubles.routing_ports import (
+    ScriptedDatasourceSignals,
     ScriptedRepoGuidingAgent,
     ScriptedRepoInventory,
     assert_repo_guiding_port_contract,
     assert_repo_inventory_port_contract,
+    assert_signals_port_contract,
 )
 
 __all__ = [
@@ -77,6 +79,7 @@ __all__ = [
     "ScriptedRepoInventory",
     "ScriptedCatalog",
     "ScriptedConnection",
+    "ScriptedDatasourceSignals",
     "ScriptedInspector",
     "ScriptedResult",
     "ScriptedRunDispatch",
@@ -98,6 +101,7 @@ __all__ = [
     "assert_query_bank_port_contract",
     "assert_repo_guiding_port_contract",
     "assert_repo_inventory_port_contract",
+    "assert_signals_port_contract",
     "assert_catalog_port_contract",
     "assert_snapshot_port_contract",
     "assert_run_dispatch_port_contract",

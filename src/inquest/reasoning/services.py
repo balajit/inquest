@@ -10,7 +10,7 @@ from inquest.reasoning.config import ReasoningConfig
 from inquest.reasoning.loop import TurnLoopService
 from inquest.reasoning.model import MemoryPort, ProviderPort
 from inquest.reasoning.persistence.stores import DbClaimStore, DbTurnStore
-from inquest.routing.model import RepoGuidingAgentPort
+from inquest.routing.model import DatasourceSignalsPort, RepoGuidingAgentPort
 from inquest.routing.persistence.stores import DbRoutingDecisionStore
 
 logger = get_logger(__name__)
@@ -33,6 +33,7 @@ def build_turn_loop_services(
     router: RepoGuidingAgentPort | None = None,
     routing_control: RepoGuidingAgentPort | None = None,
     routing_decisions: DbRoutingDecisionStore | None = None,
+    signals: DatasourceSignalsPort | None = None,
 ) -> TurnLoopService:
     """Build the turn loop over live ports and DB-backed stores."""
     service = TurnLoopService(
@@ -47,6 +48,7 @@ def build_turn_loop_services(
         router=router,
         routing_control=routing_control,
         routing_decisions=routing_decisions,
+        signals=signals,
     )
     logger.info("reasoning services built services=turn-loop,context-compiler")
     return service

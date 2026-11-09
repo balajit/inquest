@@ -16,6 +16,7 @@ from inquest.profiles.persistence.bridge import run_await
 from inquest.runtime.db import StoredCatalog, TableSample
 from inquest.runtime.persistence.repositories import (
     CatalogSnapshotRepository,
+    DatasourceSignalsRepository,
     QueryBankRepository,
     TableStatsRepository,
 )
@@ -138,6 +139,55 @@ class DbTableStatsStore:
             return removed
 
 
+class DbSignalsStore:
+    """Live liveness signals over the investigations database. Async-only;
+    the poller and the verify route are the sole writers and both run on loops."""
+
+    def __init__(self, pool: EnginePool) -> None:
+        self._pool = pool
+
+    @traced("runtime.store.signals.get")
+    @timed("runtime.store.signals.get")
+    async def aget(self, tenant_id: str, datasource_id: str) -> tuple[bool, datetime | None]:
+        """Return (verified, verified_at). Absent row reads unverified."""
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            return await DatasourceSignalsRepository(session).get(tenant_id, datasource_id)
+
+    @traced("runtime.store.signals.mark")
+    @timed("runtime.store.signals.mark")
+    async def amark_verified(
+        self, tenant_id: str, datasource_id: str, verified: bool, at: datetime
+    ) -> None:
+        """Upsert one signal. The verify flag stays the source of truth."""
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            await DatasourceSignalsRepository(session).mark_verified(
+                tenant_id, datasource_id, verified, at
+            )
+            await session.commit()
+        logger.info(
+            "signals row marked tenant_id=%s datasource_id=%s verified=%s",
+            tenant_id,
+            datasource_id,
+            verified,
+        )
+
+    @traced("runtime.store.signals.list")
+    @timed("runtime.store.signals.list")
+    async def alist_sources(self, tenant_id: str) -> tuple[str, ...]:
+        """Every datasource_id with a signals row for one tenant."""
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            return await DatasourceSignalsRepository(session).list_sources(tenant_id)
+
+    @traced("runtime.store.signals.delete")
+    @timed("runtime.store.signals.delete")
+    async def adelete(self, tenant_id: str, datasource_id: str) -> bool:
+        """Remove one signal. False when absent; idempotent."""
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            removed = await DatasourceSignalsRepository(session).delete(tenant_id, datasource_id)
+            await session.commit()
+            return removed
+
+
 class DbQueryBankStore:
     """QueryBankPort backed by the investigations database."""
 
@@ -200,4 +250,4 @@ class DbQueryBankStore:
             return await QueryBankRepository(session).list(tenant_id, limit)
 
 
-__all__ = ["DbQueryBankStore", "DbCatalogStore", "DbTableStatsStore"]
+__all__ = ["DbQueryBankStore", "DbCatalogStore", "DbSignalsStore", "DbTableStatsStore"]

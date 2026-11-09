@@ -6,6 +6,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 
+from inquest.code_intel.tables import TableActivity
 from inquest.foundation.llm.core.model import (
     ChatMessage,
     ChatRole,
@@ -19,6 +20,7 @@ from inquest.registry.model import RepositoryDetails
 from inquest.routing.cache import RouteMapCachePort
 from inquest.routing.model import (
     DatasourceRouteSignals,
+    DatasourceSignalsPort,
     RepoEntry,
     RepoHint,
     RepoInventoryPort,
@@ -28,8 +30,10 @@ from inquest.routing.model import (
 )
 from inquest.routing.prompt import SUBMIT_TOOL, render_routing_prompt
 from inquest.routing.rank import rank_services
+from inquest.routing.signals import SnapshotRowReader
 from inquest.routing.tools import graph_tool_names, run_graph_tool
 from inquest.routing.tools import routing_tools as full_routing_tools
+from inquest.runtime.signals import activity_from_snapshot
 
 logger = get_logger(__name__)
 
@@ -185,12 +189,50 @@ class RepoGuidingAgent:
         route_map_cache: RouteMapCachePort | None = None,
         registry_details: tuple[RepositoryDetails, ...] = (),
         provider: str = "",
+        signals: DatasourceSignalsPort | None = None,
+        snapshots: SnapshotRowReader | None = None,
     ) -> None:
         self._inventory = inventory
         self._llm = llm
         self._route_map_cache = route_map_cache
         self._registry_details = registry_details
         self._provider = provider
+        self._signals = signals
+        self._snapshots = snapshots
+
+    async def _live_tool_data(
+        self, tenant_id: str, entries: tuple[RepoEntry, ...]
+    ) -> tuple[Mapping[str, DatasourceRouteSignals], dict[str, dict[str, TableActivity]]]:
+        """Best-effort liveness for the hot tools. Misses read unavailable.
+
+        Signals come from the agent-side port; per-table activity comes from
+        snapshot windows for the datasources the inventory names. Either miss
+        degrades the hot tools to explicit errors, never silent empties.
+        """
+        signals: Mapping[str, DatasourceRouteSignals] = {}
+        if self._signals is not None:
+            try:
+                signals = await self._signals.signals_for_tenant(tenant_id)
+            except Exception:
+                logger.exception("routing signals fault tenant_id=%s", tenant_id)
+                signals = {}
+        activity: dict[str, dict[str, TableActivity]] = {}
+        if self._snapshots is not None:
+            for datasource_id in sorted(
+                {datasource for entry in entries for datasource in entry.datasource_ids}
+            ):
+                try:
+                    snapshot = await self._snapshots.aget(tenant_id, datasource_id)
+                except Exception:
+                    logger.exception(
+                        "routing snapshot fault tenant_id=%s datasource_id=%s",
+                        tenant_id,
+                        datasource_id,
+                    )
+                    continue
+                if snapshot is not None:
+                    activity[datasource_id] = activity_from_snapshot(snapshot)
+        return signals, activity
 
     @traced("routing.route")
     @timed("routing.route")
@@ -233,6 +275,7 @@ class RepoGuidingAgent:
                     request.frame_id,
                 )
                 route_map = None
+        tool_signals, tool_activity = await self._live_tool_data(request.tenant_id, entries)
         try:
             system, user = render_routing_prompt(request, entries)
         except Exception:
@@ -316,6 +359,8 @@ class RepoGuidingAgent:
                         entries,
                         route_map,
                         self._registry_details,
+                        signals=tool_signals,
+                        activity=tool_activity,
                     )
                     for call in completion.tool_calls
                 ]

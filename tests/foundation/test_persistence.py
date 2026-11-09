@@ -76,6 +76,7 @@ def test_bases_split_chains() -> None:
     assert set(InvestigationsBase.metadata.tables) == {
         "outbox",
         "datasource_catalog_snapshot",
+        "datasource_signals",
         "datasource_table_stats",
         "diagnostic_query_bank",
         "reasoning_turn",
@@ -192,6 +193,8 @@ def test_migration_chain_offline_round_trip(
         assert "CREATE TABLE INTAKE_JOB" in upgrade_sql
         assert "CREATE POLICY INTAKE_FRAME_TENANT_ISOLATION" in upgrade_sql
         assert "CREATE POLICY INTAKE_JOB_TENANT_ISOLATION" in upgrade_sql
+        assert "CREATE TABLE DATASOURCE_SIGNALS" in upgrade_sql
+        assert "CREATE POLICY DATASOURCE_SIGNALS_TENANT_ISOLATION" in upgrade_sql
         assert "RENAME COLUMN IDEMPOTENCY_KEY TO SUBMISSION_KEY" in upgrade_sql
         assert "RENAME COLUMN IDEMPOTENCY_KEY TO TURN_KEY" in upgrade_sql
         assert "RENAME COLUMN IDEMPOTENCY_KEY TO OUTBOX_KEY" in upgrade_sql

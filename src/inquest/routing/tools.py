@@ -8,12 +8,14 @@ bounded JSON text for the tool-result message.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 
+from inquest.code_intel.tables import TableActivity
 from inquest.foundation.llm.core.model import LlmTool
 from inquest.registry.model import RepositoryDetails
 from inquest.registry.route_map import RouteMap
 from inquest.routing import graph_tools
-from inquest.routing.model import RepoEntry
+from inquest.routing.model import DatasourceRouteSignals, RepoEntry
 from inquest.routing.prompt import SUBMIT_TOOL
 
 
@@ -90,6 +92,24 @@ TABLES_HUBS_TOOL = _tool(
     {"properties": {"type": "object", "properties": {}}},
     [],
 )
+DATASOURCES_SIGNALS_TOOL = _tool(
+    "datasources.signals",
+    "Verified plus hot for one datasource, with firing reasons.",
+    {"datasource_id": {"type": "string"}},
+    ["datasource_id"],
+)
+DATASOURCES_HOT_TOOL = _tool(
+    "datasources.hot",
+    "Hot datasources with reasons, bounded.",
+    {"properties": {"type": "object", "properties": {}}},
+    [],
+)
+TABLES_HOT_TOOL = _tool(
+    "tables.hot",
+    "Hottest tables for one datasource, bounded with reasons.",
+    {"datasource_id": {"type": "string"}, "schema": {"type": "string"}},
+    ["datasource_id"],
+)
 
 _GRAPH_TOOLS = (
     REPOS_LIST_TOOL,
@@ -101,6 +121,9 @@ _GRAPH_TOOLS = (
     EDGES_UNRESOLVED_TOOL,
     TABLES_FOR_REPO_TOOL,
     TABLES_HUBS_TOOL,
+    DATASOURCES_SIGNALS_TOOL,
+    DATASOURCES_HOT_TOOL,
+    TABLES_HOT_TOOL,
 )
 
 
@@ -120,6 +143,8 @@ def run_graph_tool(
     entries: tuple[RepoEntry, ...],
     route_map: RouteMap | None,
     details: tuple[RepositoryDetails, ...] = (),
+    signals: Mapping[str, DatasourceRouteSignals] | None = None,
+    activity: Mapping[str, dict[str, TableActivity]] | None = None,
 ) -> str:
     """Run one graph read over cached rows. Bounded JSON, never extraction."""
     try:
@@ -129,7 +154,7 @@ def run_graph_tool(
     if not isinstance(args, dict):
         return json.dumps({"error": "unparseable arguments"})
     if name == "repos.list":
-        return json.dumps({"repos": graph_tools.repos_list(entries)})
+        return json.dumps(graph_tools.repos_list(entries))
     if name == "repos.get":
         root = args.get("repo_root")
         if not isinstance(root, str) or not root:
@@ -139,17 +164,17 @@ def run_graph_tool(
         noun = args.get("noun")
         if not isinstance(noun, str) or not noun:
             return json.dumps({"error": "noun is required"})
-        return json.dumps({"repos": graph_tools.owns_lookup(entries, noun)})
+        return json.dumps(graph_tools.owns_lookup(entries, noun))
     if name == "services.list":
         repo = args.get("repo", "")
         if not isinstance(repo, str):
             return json.dumps({"error": "repo must be a string"})
-        return json.dumps({"services": graph_tools.services_list(route_map, repo)})
+        return json.dumps(graph_tools.services_list(route_map, repo))
     if name == "routes.by_path":
         path = args.get("path")
         if not isinstance(path, str) or not path:
             return json.dumps({"error": "path is required"})
-        return json.dumps({"routes": graph_tools.routes_by_path(route_map, path)})
+        return json.dumps(graph_tools.routes_by_path(route_map, path))
     if name == "routes.neighbors":
         service = args.get("service")
         if not isinstance(service, str) or not service:
@@ -157,20 +182,37 @@ def run_graph_tool(
         grade = args.get("grade", "")
         if not isinstance(grade, str):
             return json.dumps({"error": "grade must be a string"})
-        return json.dumps({"neighbors": graph_tools.routes_neighbors(route_map, service, grade)})
+        return json.dumps(graph_tools.routes_neighbors(route_map, service, grade))
     if name == "edges.unresolved":
-        return json.dumps({"edges": graph_tools.edges_unresolved(details)})
+        return json.dumps(graph_tools.edges_unresolved(details))
     if name == "tables.for_repo":
         root = args.get("repo_root")
         if not isinstance(root, str) or not root:
             return json.dumps({"error": "repo_root is required"})
         return json.dumps(graph_tools.tables_for_repo(entries, root))
     if name == "tables.hubs":
-        return json.dumps({"hubs": graph_tools.tables_hubs(entries)})
+        return json.dumps(graph_tools.tables_hubs(entries))
+    if name == "datasources.signals":
+        datasource_id = args.get("datasource_id")
+        if not isinstance(datasource_id, str) or not datasource_id:
+            return json.dumps({"error": "datasource_id is required"})
+        return json.dumps(graph_tools.datasource_signals(signals, datasource_id))
+    if name == "datasources.hot":
+        return json.dumps(graph_tools.datasources_hot(signals))
+    if name == "tables.hot":
+        datasource_id = args.get("datasource_id")
+        if not isinstance(datasource_id, str) or not datasource_id:
+            return json.dumps({"error": "datasource_id is required"})
+        schema = args.get("schema", "")
+        if not isinstance(schema, str):
+            return json.dumps({"error": "schema must be a string"})
+        return json.dumps(graph_tools.tables_hot(activity, datasource_id, schema))
     return json.dumps({"error": f"unknown tool: {name}"})
 
 
 __all__ = [
+    "DATASOURCES_HOT_TOOL",
+    "DATASOURCES_SIGNALS_TOOL",
     "EDGES_UNRESOLVED_TOOL",
     "OWNS_LOOKUP_TOOL",
     "REPOS_GET_TOOL",
@@ -179,6 +221,7 @@ __all__ = [
     "ROUTES_NEIGHBORS_TOOL",
     "SERVICES_LIST_TOOL",
     "TABLES_FOR_REPO_TOOL",
+    "TABLES_HOT_TOOL",
     "TABLES_HUBS_TOOL",
     "graph_tool_names",
     "routing_tools",

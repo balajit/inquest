@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping
 
 from inquest.evidence.model import EvidenceGatewayPort, EvidenceRequest
 from inquest.foundation.context import scoped
@@ -45,6 +46,8 @@ from inquest.reasoning.model import (
 )
 from inquest.reasoning.persistence.stores import DbClaimStore, DbTurnStore
 from inquest.routing.model import (
+    DatasourceRouteSignals,
+    DatasourceSignalsPort,
     RepoGuidingAgentPort,
     RepoHint,
     RoutingDecision,
@@ -162,6 +165,7 @@ class TurnLoopService:
         router: RepoGuidingAgentPort | None = None,
         routing_control: RepoGuidingAgentPort | None = None,
         routing_decisions: DbRoutingDecisionStore | None = None,
+        signals: DatasourceSignalsPort | None = None,
     ) -> None:
         if not isinstance(evidence, EvidenceGatewayPort):
             raise TurnError("evidence must implement EvidenceGatewayPort")
@@ -176,6 +180,7 @@ class TurnLoopService:
         self._router = router
         self._routing_control = routing_control
         self._routing_decisions = routing_decisions
+        self._signals = signals
 
     @traced("reasoning.turn.run")
     @timed("reasoning.turn.run")
@@ -817,7 +822,9 @@ class TurnLoopService:
                 query=request.query,
             )
         )
-        scope_hints = await self._router.resolve_scope(request.tenant_id, routed.hints)
+        scope_hints = await self._router.resolve_scope(
+            request.tenant_id, routed.hints, await self._live_signals(request.tenant_id)
+        )
         logger.debug(
             "routing answered tenant_id=%s frame_id=%s strategy=%s model=%s "
             "repos=%d datasources=%s",
@@ -841,6 +848,25 @@ class TurnLoopService:
             )
             await self._persist_decision(request, control)
         return scope_hints, routed.hints, routed.strategy
+
+    async def _live_signals(self, tenant_id: str) -> Mapping[str, DatasourceRouteSignals] | None:
+        """Best-effort liveness for consult ordering. Miss routes unsigned.
+
+        Signals are advisory only: a failed fetch logs with traceback and the
+        turn continues exactly as if no port were wired — the hinted==unhinted
+        guarantee holds by construction, never by luck.
+        """
+        if self._signals is None:
+            return None
+        try:
+            return await self._signals.signals_for_tenant(tenant_id)
+        except Exception:
+            logger.warning(
+                "routing signals unreadable tenant_id=%s",
+                tenant_id,
+                exc_info=True,
+            )
+            return None
 
     async def _persist_decision(self, request: TurnRequest, routed: RoutingResult) -> None:
         """Best-effort decision write. Failure is logged with traceback; the turn

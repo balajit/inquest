@@ -159,17 +159,19 @@ v1 takes the repo inventory as a frozen input value (operator-provided snapshot 
 
 The agent asks the model for up to three starting repos over the full snapshot (no shortlist — fifteen repos fit comfortably) and validates every id against the snapshot before returning. When wired, the model may call repo-graph tools before answering; the terminal call is always `submit_repo_ranking`. Tool results are local reads over cached `RepositoryDetails` plus `RouteMap` artifacts — never new extraction. When no LLM is wired, when the inventory is empty, when the turn budget expires, or when the model answer cannot be parsed, the deterministic ranker (R2) decides or the answer is empty — today's blind behavior, never an error. The deterministic core doubles as the benchmark's comparison baseline and as the no-LLM path, so it stays golden-tested regardless of which engine answers in production.
 
-Full tool set (all pure, tenant-scoped, bounded):
+Full tool set (all pure, tenant-scoped, bounded; capped lists carry explicit `truncated`/`total` flags, never silent cuts):
 
-- `repos.list` — snapshot rows (`repo_root`, services, owns; no curated text, no aliases).
+- `repos.list` — snapshot rows (`repo_root`, services, owns; no curated text, no aliases), capped.
 - `repos.get` — one entry projection with curated `summary` plus `responsibilities`, `workflows`, and paths; unknown root returns a tool error.
-- `owns.lookup` — repos owning a noun; same stemming as R2.
-- `services.list` / `services.get` — `RouteNode` rows filtered by repo, with controllers, exposed paths, labels, identity grade.
-- `routes.by_path` — edges whose operations contain a path, plus owning servers.
-- `routes.neighbors` — inbound/outbound `RouteEdge` peers for a service key, with grade filter.
-- `edges.unresolved` — `UNRESOLVED` connections grouped by logical target and reason.
-- `code.neighbors` — `traverse_graph` over cached graphs, bounded by `max_depth` and `max_nodes`.
-- `tables.for_repo` / `tables.hubs` — owned nouns plus `rank_hubs` fan-in/fan-out.
+- `owns.lookup` — repos owning a noun, same stemming as R2; requires the noun, capped.
+- `services.list` — `RouteNode` rows optionally filtered by repo, with controllers, exposed paths, labels, identity grade; capped.
+- `routes.by_path` — edges whose operations contain a path, plus owning servers; requires the path, capped.
+- `routes.neighbors` — inbound/outbound `RouteEdge` peers for a service key, with grade filter; requires the service, capped.
+- `edges.unresolved` — `UNRESOLVED` connections grouped by logical target and reason; capped.
+- `tables.for_repo` / `tables.hubs` — owned nouns plus fan-in fan-out; per-repo reads require the root, capped.
+- `datasources.signals` — verified plus hot for one datasource with firing reasons; requires the id; unknown ids read unsigned.
+- `datasources.hot` — hot datasources with reasons; capped.
+- `tables.hot` — hottest tables for one datasource with reasons; requires the id, optional schema filter, capped.
 - `submit_repo_ranking` — terminal tool, `{hints: [{repo_root, reason}]}` max 3, validated like text answers.
 
 Turn budget: 3 turns is the success target; 5 is the hard max. Stop early when a turn yields no new repos, no new edges, or a repeated tool call with identical arguments. Expired budget degrades to empty hints with a warning, never to a text guess.

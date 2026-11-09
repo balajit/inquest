@@ -39,6 +39,7 @@ from inquest.runtime.db import (
     qualified_key,
 )
 from inquest.runtime.oracle.reflect import reflect_oracle_sync
+from inquest.runtime.signals import SignalsPublisher
 
 logger = get_logger(__name__)
 
@@ -152,6 +153,7 @@ class PollerDeps:
     credentials: CredentialStorePort
     snapshots: SnapshotDualWriter
     stats: StatsJanitor
+    signals: SignalsPublisher
     runtime_config: RuntimeConfig = field(default_factory=RuntimeConfig)
     retention_days: int = 90
 
@@ -302,6 +304,14 @@ async def sample_target(deps: PollerDeps, target: PollTarget, now: datetime) -> 
         )
     updated, samples = _fold_tick(snapshot, reflected, now)
     await deps.snapshots.aput_with_samples(updated, samples)
+    try:
+        await deps.signals.amark_verified(target.tenant_id, target.datasource_id, True, now)
+    except Exception:
+        logger.exception(
+            "poll signals stamp failed tenant_id=%s datasource_id=%s",
+            target.tenant_id,
+            target.datasource_id,
+        )
     logger.info(
         "poll target sampled tenant_id=%s datasource_id=%s samples=%d",
         target.tenant_id,
@@ -314,6 +324,28 @@ async def sample_target(deps: PollerDeps, target: PollTarget, now: datetime) -> 
         decision=decision,
         samples=len(samples),
     )
+
+
+async def _reconcile_signals(deps: PollerDeps, tenant_id: str) -> int:
+    """Drop signals rows for targets that are no longer enrolled.
+
+    A deleted, unverified, or opted-out datasource keeps no signal: absence
+    reads unverified, so a lingering row would contradict the definition.
+    Credential-missing targets keep their row — a transient secret outage
+    must not read as unverified.
+    """
+    definitions = {
+        entry.datasource_id: entry for entry in await deps.datasources.list_for_tenant(tenant_id)
+    }
+    removed = 0
+    for datasource_id in await deps.signals.alist_sources(tenant_id):
+        entry = definitions.get(datasource_id)
+        if entry is None or not entry.verified or entry.stats_polling_disabled:
+            if await deps.signals.adelete(tenant_id, datasource_id):
+                removed += 1
+    if removed:
+        logger.info("poll signals reconciled tenant_id=%s removed=%d", tenant_id, removed)
+    return removed
 
 
 @traced("operator.poller.run_tick")
@@ -346,6 +378,13 @@ async def run_poll_tick(deps: PollerDeps, now: datetime | None = None) -> PollTi
         except Exception:
             logger.exception(
                 "poll janitor failed tenant_id=%s",
+                tenant.tenant_id,
+            )
+        try:
+            await _reconcile_signals(deps, tenant.tenant_id)
+        except Exception:
+            logger.exception(
+                "poll signals reconcile failed tenant_id=%s",
                 tenant.tenant_id,
             )
     logger.info("poll tick finished targets=%d", len(results))

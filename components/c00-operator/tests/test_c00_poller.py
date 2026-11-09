@@ -18,6 +18,7 @@ from inquest.operator.poller import (
     run_poll_tick,
     sample_target,
 )
+from inquest.routing.model import DatasourceRouteSignals
 from inquest.runtime.db import (
     DatabaseDialect,
     DatasourceRef,
@@ -29,6 +30,7 @@ from inquest.runtime.db import (
     countable_keys,
     reflect_to_tables,
 )
+from tests.doubles.routing_ports import ScriptedDatasourceSignals
 
 
 class _Tenants:
@@ -138,6 +140,7 @@ def _deps(
         credentials=_Credentials(secrets if secrets is not None else {("t", "ro"): b"secret"}),
         snapshots=snapshots_fake,
         stats=stats_fake,
+        signals=ScriptedDatasourceSignals(),
     )
     return deps, snapshots_fake, stats_fake
 
@@ -412,6 +415,7 @@ def test_poll_tick_maps_snapshot_read_failure_to_failed_tick() -> None:
         credentials=deps.credentials,
         snapshots=_BombSnapshots([_snapshot()]),
         stats=deps.stats,
+        signals=deps.signals,
     )
     report = asyncio.run(run_poll_tick(deps, datetime.now(UTC)))
     assert [result.decision for result in report.targets] == ["failed:tick"]
@@ -445,6 +449,71 @@ def test_enroll_skips_missing_and_unknown_credentials() -> None:
     report = asyncio.run(run_poll_tick(deps, datetime.now(UTC)))
     assert report.targets == ()
     assert [cutoff[0] for cutoff in stats.cutoffs] == ["t"]
+
+
+def test_sample_target_stamps_signals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sampled tick stamps the signal row; a stamp failure never loses the sample."""
+    import inquest.operator.poller as poller
+
+    def _fake(source: object, allowlist: object, **kwargs: object) -> list[ReflectedTable]:
+        _ = (source, allowlist, kwargs)
+        return [ReflectedTable(name="orders", schema_name="billing", row_count=10)]
+
+    deps, _, _ = _deps(snapshots=[_snapshot()])
+    monkeypatch.setattr(poller, "reflect_oracle_sync", _fake)
+    result = asyncio.run(sample_target(deps, _target(), datetime.now(UTC)))
+    assert result.decision == "sampled"
+    assert deps.signals.marks == [("t", "shop", True)]
+
+
+def test_sample_target_stamp_failure_keeps_sample(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed stamp logs loud and keeps the dual-write, healing next tick."""
+    import inquest.operator.poller as poller
+
+    def _fake(source: object, allowlist: object, **kwargs: object) -> list[ReflectedTable]:
+        _ = (source, allowlist, kwargs)
+        return [ReflectedTable(name="orders", schema_name="billing", row_count=10)]
+
+    async def _bomb(tenant_id: str, datasource_id: str, verified: bool, at: datetime) -> None:
+        _ = (tenant_id, datasource_id, verified, at)
+        raise RuntimeError("signals gone")
+
+    deps, snapshots, _ = _deps(snapshots=[_snapshot()])
+    monkeypatch.setattr(poller, "reflect_oracle_sync", _fake)
+    monkeypatch.setattr(deps.signals, "amark_verified", _bomb)
+    result = asyncio.run(sample_target(deps, _target(), datetime.now(UTC)))
+    assert result.decision == "sampled"
+    assert len(snapshots.writes) == 1
+
+
+def test_reconcile_drops_unenrolled_signals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deleted, unverified, and opted-out rows reconcile away; enrolled rows stay."""
+    import inquest.operator.poller as poller
+
+    def _fake(source: object, allowlist: object, **kwargs: object) -> list[ReflectedTable]:
+        _ = (source, allowlist, kwargs)
+        return [ReflectedTable(name="orders", schema_name="billing", row_count=10)]
+
+    datasources = [
+        _entry(),
+        _entry(datasource_id="cold", verified=False),
+        _entry(datasource_id="paused", stats_polling_disabled=True),
+    ]
+    deps, _, _ = _deps(datasources=datasources, snapshots=[_snapshot()])
+    assert isinstance(deps.signals, ScriptedDatasourceSignals)
+    verified = DatasourceRouteSignals(verified=True)
+    deps.signals.seed("shop", verified)
+    deps.signals.seed("gone", verified)
+    deps.signals.seed("cold", verified)
+    deps.signals.seed("paused", verified)
+    monkeypatch.setattr(poller, "reflect_oracle_sync", _fake)
+    asyncio.run(run_poll_tick(deps, datetime.now(UTC)))
+    assert deps.signals.marks[0][:3] == ("t", "shop", True)
+    remaining = asyncio.run(deps.signals.alist_sources("t"))
+    assert "shop" in remaining
+    assert "gone" not in remaining
+    assert "cold" not in remaining
+    assert "paused" not in remaining
 
 
 def test_fold_tick_marks_partition_slice_source() -> None:

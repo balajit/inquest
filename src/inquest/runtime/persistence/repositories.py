@@ -26,6 +26,7 @@ from inquest.runtime.db import (
 from inquest.runtime.diagnostics import PlanReason
 from inquest.runtime.persistence.models import (
     DatasourceCatalogRow,
+    DatasourceSignalsRow,
     DatasourceTableStatRow,
     DiagnosticQueryRow,
 )
@@ -228,6 +229,99 @@ class TableStatsRepository:
         return removed
 
 
+class DatasourceSignalsRepository:
+    """Live liveness rows keyed by (tenant_id, datasource_id)."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    @traced("runtime.db.signals.get")
+    @timed("runtime.db.signals.get")
+    async def get(self, tenant_id: str, datasource_id: str) -> tuple[bool, datetime | None]:
+        """Return (verified, verified_at). Absent row reads unverified, never an error."""
+        row = await self._row(tenant_id, datasource_id)
+        if row is None:
+            logger.debug(
+                "signals row read tenant_id=%s datasource_id=%s found=False",
+                tenant_id,
+                datasource_id,
+            )
+            return False, None
+        logger.debug(
+            "signals row read tenant_id=%s datasource_id=%s found=True verified=%s",
+            tenant_id,
+            datasource_id,
+            row.verified,
+        )
+        return bool(row.verified), _utc(row.verified_at)
+
+    @traced("runtime.db.signals.mark")
+    @timed("runtime.db.signals.mark")
+    async def mark_verified(
+        self, tenant_id: str, datasource_id: str, verified: bool, at: datetime
+    ) -> None:
+        """Upsert one signal. Caller owns commit; flush only."""
+        row = await self._row(tenant_id, datasource_id)
+        if row is None:
+            self._session.add(
+                DatasourceSignalsRow(
+                    tenant_id=tenant_id,
+                    datasource_id=datasource_id,
+                    verified=verified,
+                    verified_at=at if verified else None,
+                )
+            )
+        else:
+            row.verified = verified
+            row.verified_at = at if verified else None
+        await self._session.flush()
+        logger.debug(
+            "signals row marked tenant_id=%s datasource_id=%s verified=%s",
+            tenant_id,
+            datasource_id,
+            verified,
+        )
+
+    @traced("runtime.db.signals.list_sources")
+    @timed("runtime.db.signals.list_sources")
+    async def list_sources(self, tenant_id: str) -> tuple[str, ...]:
+        """Every datasource_id with a signals row for one tenant, in id order."""
+        rows = (
+            await self._session.execute(
+                select(DatasourceSignalsRow.datasource_id)
+                .where(DatasourceSignalsRow.tenant_id == tenant_id)
+                .order_by(DatasourceSignalsRow.datasource_id.asc())
+            )
+        ).scalars()
+        return tuple(rows)
+
+    @traced("runtime.db.signals.delete")
+    @timed("runtime.db.signals.delete")
+    async def delete(self, tenant_id: str, datasource_id: str) -> bool:
+        """Remove one signal. False when absent; idempotent. Flush only."""
+        row = await self._row(tenant_id, datasource_id)
+        if row is None:
+            return False
+        await self._session.delete(row)
+        await self._session.flush()
+        logger.debug(
+            "signals row deleted tenant_id=%s datasource_id=%s",
+            tenant_id,
+            datasource_id,
+        )
+        return True
+
+    async def _row(self, tenant_id: str, datasource_id: str) -> DatasourceSignalsRow | None:
+        return (
+            await self._session.execute(
+                select(DatasourceSignalsRow).where(
+                    DatasourceSignalsRow.tenant_id == tenant_id,
+                    DatasourceSignalsRow.datasource_id == datasource_id,
+                )
+            )
+        ).scalar_one_or_none()
+
+
 def _query_to_domain(row: DiagnosticQueryRow) -> SavedQuery:
     """Translate one bank row. Corrupt enums fail closed rather than guessing."""
     tables = tuple(
@@ -358,4 +452,4 @@ class QueryBankRepository:
         ).scalar_one_or_none()
 
 
-__all__ = ["QueryBankRepository", "CatalogSnapshotRepository"]
+__all__ = ["QueryBankRepository", "CatalogSnapshotRepository", "DatasourceSignalsRepository"]

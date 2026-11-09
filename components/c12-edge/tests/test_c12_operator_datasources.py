@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 from operator_harness import (
     FakeClone,
     FakeDbProbe,
@@ -15,6 +17,8 @@ from operator_harness import (
     _seeded,
     _tenant_client,
 )
+
+from tests.doubles.routing_ports import ScriptedDatasourceSignals
 
 
 def test_datasource_propose_approve_verify_round_trip() -> None:
@@ -129,6 +133,28 @@ def test_tenant_datasource_verify_flips_flag() -> None:
     assert nocred.status_code == 201, nocred.text
     refused = client.post(f"{base}/verify", json={"datasource_id": "bare-db"})
     assert refused.status_code == 400
+
+
+def test_tenant_datasource_verify_stamps_signals() -> None:
+    """A passing probe flips the flag and stamps the signals row for the loop."""
+    client = _catalog_client()
+    base = "/v1/operator/op-1/tenants/Apple-billing/datasources"
+    publisher = ScriptedDatasourceSignals()
+    services = client.app.state.services
+    client.app.state.services = dataclasses.replace(services, signals=publisher)
+    created = client.post(
+        base,
+        json={
+            "datasource_id": "billing-db",
+            "credential": "billing-ro",
+            "schemas": ["billing"],
+        },
+    )
+    assert created.status_code == 201, created.text
+    verified = client.post(f"{base}/verify", json={"datasource_id": "billing-db"})
+    assert verified.status_code == 200, verified.text
+    assert verified.json()["verified"] is True
+    assert publisher.marks == [("Apple-billing", "billing-db", True)]
 
 
 def test_tenant_datasource_verify_maps_probe_failures() -> None:

@@ -2,6 +2,7 @@
 
 from inquest.routing.model import (
     DatasourceRouteSignals,
+    DatasourceSignalsPort,
     RepoEntry,
     RepoGuidingAgentPort,
     RepoInventoryError,
@@ -20,9 +21,12 @@ from inquest.routing.services import (
     build_repo_guiding_agent,
     inventory_digest,
 )
+from inquest.routing.signals import DbDatasourceSignalsReader
 
 __all__ = [
     "DatasourceRouteSignals",
+    "DatasourceSignalsPort",
+    "DbDatasourceSignalsReader",
     "RepoEntry",
     "RepoGuidingAgent",
     "RepoGuidingAgentPort",
