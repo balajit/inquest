@@ -1,11 +1,11 @@
 # Plan: Datasource Analyzer Implementation
 
-Status: planned, no approval to start. Work begins only on explicit go.
+Status: phases 1–5 built and committed; what follows runs under explicit go per item, in the order recorded under Next sequencing.
 
 ## Source of truth
 
 - Requirements: `docs/requirements/REQ-db-003.md` (draft).
-- Contract: `docs/design/datasource-analyzer.md` (D1–D14).
+- Contract: `docs/design/datasource-analyzer.md` (D1–D17).
 - Decision record: `docs/architecture/ADR-006-datasource-analyzer-graph.md` (proposed).
 - Phase-0 gate: `docs/plans/oracle-live-verification.md` — `/tmp`-only live proof precedes any Oracle behavior claim.
 
@@ -48,8 +48,16 @@ Status: planned, no approval to start. Work begins only on explicit go.
 
 - Operator-management subsection (propose-refused surface, dual-credential roles), agentic-vs-deterministic discussion resolved before the ranking term ships, ledger items moved to `IMPLEMENTED` with gate evidence or explicitly carried.
 
+## Next sequencing (agreed 2026-11-09, explicit go per item)
+
+- Next: live-signal seam plus shared hot-list tools plus convergence — operator-side publishing (poller stamp per tick, verify write-through in the flag-flip transaction, tick reconciliation of unenrolled rows), agent-side port over runtime-owned data, thin loop wiring with fail-open degrade, new tenant-scoped narrow-by-default tools, and migration of the overlapping operator readers (`_activity_from_snapshot`, `_key_tables`) onto the shared tools with no grandfathering. Gates: port contracts, ordering goldens, port-logging both call paths, hinted==unhinted suites green, benchmark hint-hit comparison, full `pytest`.
+- Soon after: partition-aware diagnostic planning as the optimization item — design note first (recency predicate on the event-time column first, partition-slice SQL second), then planner shape, template-hash versioning, fingerprint extension, and separate evidence knobs. Trigger is diagnostic timeouts on partitioned heaps if they bite earlier.
+- Parallel path: integration baseline against live backends — starts after Oracle-side testing completes; fixes the 503-vs-502 mapping, hardens absent-backend skips, and documents the two unlisted modules in the suite README. Non-gating for the seam and partition work.
+- Deferred: RLS on/off switch — fully specified (flag, `session_for_tenant()` choke point, dual-mismatch startup gate, posture surfacing) and parked as the first act of prod-readiness preparation per owner direction 2026-11-09.
+
 ## Explicitly out of this plan
 
+- RLS enforcement in any form — deferred to prod readiness (see Next sequencing).
 - Temporal migration of the poller (named split trigger, not work).
 - Phase-2 dictionary depth (`DBA_TAB_MODIFICATIONS`, segment stats) — shaped, gated, unbuilt.
 - Automatic scheduling beyond the 1h poller tick; refresh cadence stays caller-driven via `counts_max_age`.
