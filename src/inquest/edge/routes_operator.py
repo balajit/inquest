@@ -1370,6 +1370,34 @@ async def delete_tenant_datasource(
         tenant_id,
         datasource_id,
     )
+    if deleted:
+        # Definition first, runtime rows second: the definition is the source
+        # of truth while the read-model teardown rides a second chain.
+        # A failed cascade logs loud and heals via the poller reconcile plus
+        # the stats TTL; it never fails the delete.
+        try:
+            eraser = require_services(request).erasure
+            if eraser is not None:
+                removed = await eraser.aerase(tenant_id, datasource_id.strip())
+                logger.info(
+                    "tenant datasource erased tenant_id=%s datasource_id=%s removed=%s",
+                    tenant_id,
+                    datasource_id,
+                    removed,
+                )
+            else:
+                logger.warning(
+                    "tenant datasource erasure skipped tenant_id=%s datasource_id=%s reason=%s",
+                    tenant_id,
+                    datasource_id,
+                    "no-erasure-publisher",
+                )
+        except Exception:
+            logger.exception(
+                "tenant datasource erasure failed tenant_id=%s datasource_id=%s",
+                tenant_id,
+                datasource_id,
+            )
     return {"deleted": deleted}
 
 

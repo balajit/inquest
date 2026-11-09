@@ -175,6 +175,22 @@ class CatalogSnapshotRepository:
             )
         ).scalar_one_or_none()
 
+    @traced("runtime.db.snapshot.delete")
+    @timed("runtime.db.snapshot.delete")
+    async def delete(self, tenant_id: str, datasource_id: str) -> bool:
+        """Remove one snapshot. False when absent; idempotent. Flush only."""
+        row = await self._row(tenant_id, datasource_id)
+        if row is None:
+            return False
+        await self._session.delete(row)
+        await self._session.flush()
+        logger.debug(
+            "catalog row deleted tenant_id=%s datasource_id=%s",
+            tenant_id,
+            datasource_id,
+        )
+        return True
+
 
 class TableStatsRepository:
     """Raw poll samples keyed by (tenant, datasource, schema, table, taken_at)."""
@@ -226,6 +242,26 @@ class TableStatsRepository:
         # Rowcount rides the sync cursor; the async Result type hides it.
         removed = int(getattr(result, "rowcount", 0) or 0)
         logger.info("stats janitor deleted tenant_id=%s rows=%d", tenant_id, removed)
+        return removed
+
+    @traced("runtime.db.stats.delete_for_source")
+    @timed("runtime.db.stats.delete_for_source")
+    async def delete_for_source(self, tenant_id: str, datasource_id: str) -> int:
+        """Delete every sample for one datasource. One statement, no row materialization."""
+        result = await self._session.execute(
+            delete(DatasourceTableStatRow).where(
+                DatasourceTableStatRow.tenant_id == tenant_id,
+                DatasourceTableStatRow.datasource_id == datasource_id,
+            )
+        )
+        await self._session.flush()
+        removed = int(getattr(result, "rowcount", 0) or 0)
+        logger.debug(
+            "stats source deleted tenant_id=%s datasource_id=%s rows=%d",
+            tenant_id,
+            datasource_id,
+            removed,
+        )
         return removed
 
 

@@ -44,6 +44,7 @@ class _Tenants:
 class _Datasources:
     def __init__(self, rows: list[TenantDatasource]) -> None:
         self.rows = {(row.tenant_id, row.datasource_id): row for row in rows}
+        self.flips: list[tuple[str, str, bool]] = []
 
     async def get(self, tenant_id: str, datasource_id: str) -> TenantDatasource | None:
         return self.rows.get((tenant_id, datasource_id))
@@ -53,6 +54,17 @@ class _Datasources:
             (row for (tid, _), row in self.rows.items() if tid == tenant_id),
             key=lambda row: row.datasource_id,
         )
+
+    async def set_verified(
+        self, tenant_id: str, datasource_id: str, verified: bool
+    ) -> TenantDatasource | None:
+        row = self.rows.get((tenant_id, datasource_id))
+        if row is None:
+            return None
+        updated = row.model_copy(update={"verified": verified})
+        self.rows[(tenant_id, datasource_id)] = updated
+        self.flips.append((tenant_id, datasource_id, verified))
+        return updated
 
 
 class _Credentials:
@@ -132,15 +144,17 @@ def _deps(
 ) -> tuple[PollerDeps, _Snapshots, _Stats]:
     snapshots_fake = _Snapshots(snapshots or [])
     stats_fake = _Stats()
+    datasources_fake = _Datasources(datasources if datasources is not None else [_entry()])
     deps = PollerDeps(
         tenants=_Tenants(
             tenants if tenants is not None else [Tenant(tenant_id="t", operator_id="op")]
         ),
-        datasources=_Datasources(datasources if datasources is not None else [_entry()]),
+        datasources=datasources_fake,
         credentials=_Credentials(secrets if secrets is not None else {("t", "ro"): b"secret"}),
         snapshots=snapshots_fake,
         stats=stats_fake,
         signals=ScriptedDatasourceSignals(),
+        verifier=datasources_fake,
     )
     return deps, snapshots_fake, stats_fake
 
@@ -416,6 +430,7 @@ def test_poll_tick_maps_snapshot_read_failure_to_failed_tick() -> None:
         snapshots=_BombSnapshots([_snapshot()]),
         stats=deps.stats,
         signals=deps.signals,
+        verifier=deps.verifier,
     )
     report = asyncio.run(run_poll_tick(deps, datetime.now(UTC)))
     assert [result.decision for result in report.targets] == ["failed:tick"]
@@ -514,6 +529,50 @@ def test_reconcile_drops_unenrolled_signals(monkeypatch: pytest.MonkeyPatch) -> 
     assert "gone" not in remaining
     assert "cold" not in remaining
     assert "paused" not in remaining
+
+
+class _AuthDeathError(Exception):
+    """Driver-shaped auth failure: oracle_code reads the numeric code."""
+
+    code = 1017
+
+
+def test_sample_target_flips_verified_on_auth_death(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Confirmed auth-death un-verifies and unmarks signals; the tick reports failed:auth."""
+
+    def _fake(source: object, allowlist: object, **kwargs: object) -> list[ReflectedTable]:
+        _ = (source, allowlist, kwargs)
+        raise _AuthDeathError("ORA-01017: invalid username/password")
+
+    deps, _, _ = _deps(snapshots=[_snapshot()])
+    assert isinstance(deps.verifier, _Datasources)
+    monkeypatch.setattr("inquest.operator.poller.reflect_oracle_sync", _fake)
+    result = asyncio.run(sample_target(deps, _target(), datetime.now(UTC)))
+    assert result.decision == "failed:auth"
+    assert deps.verifier.flips == [("t", "shop", False)]
+    assert deps.signals.marks == [("t", "shop", False)]
+    assert asyncio.run(deps.signals.alist_sources("t")) == ("shop",)
+    assert asyncio.run(deps.signals.aget("t", "shop")) == (False, None)
+
+
+def test_sample_target_timeout_never_flips_verified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Timeouts and faults degrade without touching the verified flag."""
+
+    def _fake(source: object, allowlist: object, **kwargs: object) -> list[ReflectedTable]:
+        _ = (source, allowlist, kwargs)
+        raise TimeoutError("slow estate")
+
+    deps, _, _ = _deps(snapshots=[_snapshot()])
+    assert isinstance(deps.verifier, _Datasources)
+    monkeypatch.setattr("inquest.operator.poller.reflect_oracle_sync", _fake)
+    result = asyncio.run(sample_target(deps, _target(), datetime.now(UTC)))
+    assert result.decision == "failed:reflect"
+    assert deps.verifier.flips == []
+    assert deps.signals.marks == []
 
 
 def test_fold_tick_marks_partition_slice_source() -> None:

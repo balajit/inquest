@@ -100,9 +100,13 @@ def _payload(name: str, arguments: str, **kwargs: object) -> dict[str, object]:
     entries = kwargs.get("entries", ())
     route_map = kwargs.get("route_map")
     details = kwargs.get("details", ())
+    signals = kwargs.get("signals")
+    activity = kwargs.get("activity")
     assert isinstance(entries, tuple) and isinstance(details, tuple)
     raw: object = json.loads(
-        _run(name, arguments, entries, route_map, details)  # type: ignore[arg-type]
+        _run(  # type: ignore[arg-type]
+            name, arguments, entries, route_map, details, signals=signals, activity=activity
+        )
     )
     assert isinstance(raw, dict)
     return raw
@@ -184,3 +188,16 @@ def test_every_graph_tool_is_narrow_or_explicitly_bounded() -> None:
             assert _required(name), f"{name} must require scope"
     # services.list, repos.list, tables.hubs, edges.unresolved, and datasources.hot
     # leave scope optional and read bounded with explicit flags (pinned above).
+
+
+def test_tables_hot_unknown_datasource_errors_in_band() -> None:
+    """A scoped read for an unknown datasource errors, never an empty list."""
+    from inquest.routing.model import DatasourceRouteSignals
+
+    payload = _payload(
+        "tables.hot",
+        '{"datasource_id": "ghost"}',
+        activity={"shop": {}},
+        signals={"shop": DatasourceRouteSignals(verified=True, hot=True)},
+    )
+    assert payload == {"error": "unknown datasource: ghost"}

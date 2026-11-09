@@ -98,6 +98,15 @@ class DbCatalogStore:
         """Async twin of touch: same write on the caller's own loop, no bridge."""
         await self._touch(tenant_id, datasource_id, at)
 
+    @traced("runtime.store.catalog.adelete")
+    @timed("runtime.store.catalog.adelete")
+    async def adelete(self, tenant_id: str, datasource_id: str) -> bool:
+        """Remove one snapshot. False when absent; idempotent."""
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            removed = await CatalogSnapshotRepository(session).delete(tenant_id, datasource_id)
+            await session.commit()
+            return removed
+
     @traced("runtime.store.catalog.aput_with_samples")
     @timed("runtime.store.catalog.aput_with_samples")
     async def aput_with_samples(
@@ -137,6 +146,55 @@ class DbTableStatsStore:
             removed = await TableStatsRepository(session).delete_older_than(tenant_id, cutoff)
             await session.commit()
             return removed
+
+    @traced("runtime.store.stats.delete_for_source")
+    @timed("runtime.store.stats.delete_for_source")
+    async def delete_for_source(self, tenant_id: str, datasource_id: str) -> int:
+        """Delete every sample for one datasource. Returns rows removed."""
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            removed = await TableStatsRepository(session).delete_for_source(
+                tenant_id, datasource_id
+            )
+            await session.commit()
+            return removed
+
+
+class DbDatasourceErasure:
+    """One-transaction datasource teardown over the investigations chain.
+
+    Snapshot plus signals plus samples share one session and one commit:
+    a deleted datasource leaves no read-model behind. Async-only; the
+    datasource delete route is the sole caller and already runs on a loop.
+    """
+
+    def __init__(self, pool: EnginePool) -> None:
+        self._pool = pool
+
+    @traced("runtime.store.erasure.erase")
+    @timed("runtime.store.erasure.erase")
+    async def aerase(self, tenant_id: str, datasource_id: str) -> dict[str, int]:
+        """Remove snapshot, signals, and samples. Counts per table, all committed."""
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            snapshot = await CatalogSnapshotRepository(session).delete(tenant_id, datasource_id)
+            signaled = await DatasourceSignalsRepository(session).delete(tenant_id, datasource_id)
+            samples = await TableStatsRepository(session).delete_for_source(
+                tenant_id, datasource_id
+            )
+            await session.commit()
+        removed = {
+            "snapshot": int(snapshot),
+            "signals": int(signaled),
+            "samples": samples,
+        }
+        logger.info(
+            "datasource erased tenant_id=%s datasource_id=%s snapshot=%d signals=%d samples=%d",
+            tenant_id,
+            datasource_id,
+            removed["snapshot"],
+            removed["signals"],
+            removed["samples"],
+        )
+        return removed
 
 
 class DbSignalsStore:
@@ -250,4 +308,10 @@ class DbQueryBankStore:
             return await QueryBankRepository(session).list(tenant_id, limit)
 
 
-__all__ = ["DbQueryBankStore", "DbCatalogStore", "DbSignalsStore", "DbTableStatsStore"]
+__all__ = [
+    "DbCatalogStore",
+    "DbDatasourceErasure",
+    "DbQueryBankStore",
+    "DbSignalsStore",
+    "DbTableStatsStore",
+]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol, runtime_checkable
 
 from fastapi import Request
 
@@ -12,6 +13,15 @@ from inquest.evidence.gateway import EvidenceGatewayPort
 from inquest.runtime.db import DatabaseCatalogPort
 from inquest.runtime.logs import LogSearchPort
 from inquest.runtime.signals import SignalsPublisher
+
+
+@runtime_checkable
+class DatasourceErasurePort(Protocol):
+    """One-transaction datasource teardown. Counts per table, all committed."""
+
+    async def aerase(self, tenant_id: str, datasource_id: str) -> dict[str, int]:
+        """Remove snapshot, signals, and samples. Absent rows count zero, never error."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -24,6 +34,7 @@ class EdgeServices:
     evidence: EvidenceGatewayPort
     checkout_root: Path
     signals: SignalsPublisher | None = None
+    erasure: DatasourceErasurePort | None = None
 
 
 def require_services(request: Request) -> EdgeServices:

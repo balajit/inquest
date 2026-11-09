@@ -157,6 +157,39 @@ def test_tenant_datasource_verify_stamps_signals() -> None:
     assert publisher.marks == [("Apple-billing", "billing-db", True)]
 
 
+def test_tenant_datasource_delete_cascades_runtime_rows() -> None:
+    """Definition delete erases snapshot plus signals plus samples via the erasure seam."""
+
+    class _ScriptedErasure:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        async def aerase(self, tenant_id: str, datasource_id: str) -> dict[str, int]:
+            self.calls.append((tenant_id, datasource_id))
+            return {"snapshot": 1, "signals": 1, "samples": 2}
+
+    client = _catalog_client()
+    base = "/v1/operator/op-1/tenants/Apple-billing/datasources"
+    eraser = _ScriptedErasure()
+    services = client.app.state.services
+    client.app.state.services = dataclasses.replace(services, erasure=eraser)
+    created = client.post(
+        base,
+        json={
+            "datasource_id": "billing-db",
+            "credential": "billing-ro",
+            "schemas": ["billing"],
+        },
+    )
+    assert created.status_code == 201, created.text
+    removed = client.delete(f"{base}/billing-db")
+    assert removed.json() == {"deleted": True}
+    assert eraser.calls == [("Apple-billing", "billing-db")]
+    again = client.delete(f"{base}/billing-db")
+    assert again.json() == {"deleted": False}
+    assert eraser.calls == [("Apple-billing", "billing-db")]
+
+
 def test_tenant_datasource_verify_maps_probe_failures() -> None:
     """A test connection never touches pooled snapshots; failures keep verified False."""
     import asyncio

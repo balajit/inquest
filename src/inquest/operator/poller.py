@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from inquest.foundation.http.core.blocking import run_blocking
 from inquest.foundation.logging import get_logger
+from inquest.foundation.resiliency import AuthFailedError
 from inquest.foundation.telemetry import timed, traced
 from inquest.operator.credentials import CredentialStorePort
 from inquest.operator.datasources import TenantDatasource
@@ -36,6 +37,7 @@ from inquest.runtime.db import (
     TableSample,
     countable_keys,
     fold_counts_into_snapshot,
+    map_db_error,
     qualified_key,
 )
 from inquest.runtime.oracle.reflect import reflect_oracle_sync
@@ -121,6 +123,17 @@ class DatasourceLister(Protocol):
 
 
 @runtime_checkable
+class DatasourceVerifier(Protocol):
+    """Verified-flag writes. The poller clears the flag on confirmed auth-death."""
+
+    async def set_verified(
+        self, tenant_id: str, datasource_id: str, verified: bool
+    ) -> TenantDatasource | None:
+        """Flip verified after auth proof or auth death. None when never defined."""
+        ...
+
+
+@runtime_checkable
 class SnapshotDualWriter(Protocol):
     """Snapshot reads plus the single-transaction sample/window write."""
 
@@ -154,6 +167,7 @@ class PollerDeps:
     snapshots: SnapshotDualWriter
     stats: StatsJanitor
     signals: SignalsPublisher
+    verifier: DatasourceVerifier
     runtime_config: RuntimeConfig = field(default_factory=RuntimeConfig)
     retention_days: int = 90
 
@@ -192,6 +206,39 @@ def _fold_tick(
             )
         )
     return updated, samples
+
+
+async def _clear_verified_on_auth_death(
+    deps: PollerDeps, target: PollTarget, now: datetime
+) -> None:
+    """Un-verify on confirmed auth-death. Timeouts and faults never reach here.
+
+    The closed classifier is map_db_error: only AuthFailedError lands on this
+    path. Flag first (source of truth), signals second (read-model lag heals
+    on the next tick); either write failing logs loud and the decision stays
+    failed:auth either way.
+    """
+    logger.warning(
+        "poll target auth death tenant_id=%s datasource_id=%s",
+        target.tenant_id,
+        target.datasource_id,
+    )
+    try:
+        await deps.verifier.set_verified(target.tenant_id, target.datasource_id, False)
+    except Exception:
+        logger.exception(
+            "poll unverified flip failed tenant_id=%s datasource_id=%s",
+            target.tenant_id,
+            target.datasource_id,
+        )
+    try:
+        await deps.signals.amark_verified(target.tenant_id, target.datasource_id, False, now)
+    except Exception:
+        logger.exception(
+            "poll signals unmark failed tenant_id=%s datasource_id=%s",
+            target.tenant_id,
+            target.datasource_id,
+        )
 
 
 async def _collect_targets(deps: PollerDeps) -> list[PollTarget]:
@@ -291,7 +338,15 @@ async def sample_target(deps: PollerDeps, target: PollTarget, now: datetime) -> 
             count_budget_s=deps.runtime_config.count_budget_s,
             partition_slice_limit=deps.runtime_config.count_partition_slices,
         )
-    except Exception:
+    except Exception as exc:
+        mapped = map_db_error(exc, target.source.datasource_id)
+        if isinstance(mapped, AuthFailedError):
+            await _clear_verified_on_auth_death(deps, target, now)
+            return PollTargetResult(
+                tenant_id=target.tenant_id,
+                datasource_id=target.datasource_id,
+                decision="failed:auth",
+            )
         logger.exception(
             "poll target failed tenant_id=%s datasource_id=%s",
             target.tenant_id,

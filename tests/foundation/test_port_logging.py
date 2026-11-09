@@ -164,6 +164,58 @@ def test_signals_reader_logs_request_and_landmark(
     )
 
 
+def test_erasure_logs_terminal_landmark_with_counts(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Datasource teardown logs one terminal INFO with per-table counts."""
+    import asyncio
+    from datetime import UTC, datetime
+
+    from inquest.foundation.persistence import DatabaseName, EnginePool, InvestigationsBase
+    from inquest.runtime.db import StoredCatalog
+    from inquest.runtime.persistence.stores import DbCatalogStore, DbDatasourceErasure
+
+    async def scenario() -> None:
+        pool = EnginePool(
+            metadata_dsn="sqlite+aiosqlite:///:memory:",
+            investigations_dsn="sqlite+aiosqlite:///:memory:",
+        )
+        async with pool.engine(DatabaseName.INVESTIGATIONS).begin() as conn:
+            await conn.run_sync(InvestigationsBase.metadata.create_all)
+        try:
+            now = datetime.now(UTC)
+            fields: dict[str, object] = {
+                "tenant_id": "t",
+                "datasource_id": "shop",
+                "dialect": "oracle",
+                "fingerprint": "fp",
+                "tables": (),
+                "counts": {},
+                "counts_at": None,
+                "outcomes": {},
+                "trend_outcomes": {},
+                "missing_fk_targets": (),
+                "windows": {},
+                "reflected_at": now,
+                "checked_at": now,
+            }
+            await DbCatalogStore(pool).aput(StoredCatalog(**fields))  # type: ignore[arg-type]
+            removed = await DbDatasourceErasure(pool).aerase("t", "shop")
+            assert removed == {"snapshot": 1, "signals": 0, "samples": 0}
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any(
+        "datasource erased" in line
+        and "tenant_id=t" in line
+        and "datasource_id=shop" in line
+        and "snapshot=1" in line
+        for line in infos
+    )
+
+
 def _messages(records: list[_stdlib_logging.LogRecord], level: int) -> list[str]:
     """Rendered messages at one level."""
     return [record.getMessage() for record in records if record.levelno == level]
@@ -1734,14 +1786,16 @@ def test_poller_tick_logs_request_and_landmark(
 
     tenants = FakeTenants()
     tenants.rows["t"] = Tenant(tenant_id="t", operator_id="op")
+    datasources = FakeDatasourceCatalog()
 
     deps = PollerDeps(
         tenants=tenants,
-        datasources=FakeDatasourceCatalog(),
+        datasources=datasources,
         credentials=_Credentials(),
         snapshots=_Snapshots(),
         stats=_Stats(),
         signals=ScriptedDatasourceSignals(),
+        verifier=datasources,
     )
     report = asyncio.run(run_poll_tick(deps, datetime.now()))
     assert report.targets == ()

@@ -209,3 +209,27 @@ def test_sse_rejects_unknown_session() -> None:
         json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
     )
     assert response.status_code == 404
+
+
+def test_call_tool_serves_signals_when_wired() -> None:
+    """A wired signals port answers hot/signals tools; unwired reads unavailable."""
+    from inquest.routing.model import DatasourceRouteSignals
+    from tests.doubles.routing_ports import ScriptedDatasourceSignals
+
+    wired_signals = ScriptedDatasourceSignals()
+    wired_signals.seed("checkout", DatasourceRouteSignals(verified=True, hot=True))
+    wired = RepoGraphMcpServer(_TenantInventory({"t": (_entry(),)}), signals=wired_signals)
+    known = json.loads(
+        _run(wired.call_tool("t", "datasources.signals", {"datasource_id": "checkout"}))
+    )
+    assert known == {
+        "datasource_id": "checkout",
+        "verified": True,
+        "hot": True,
+        "reasons": ["verified", "hot"],
+    }
+    hot = json.loads(_run(wired.call_tool("t", "datasources.hot", {})))
+    assert hot["total"] == 1 and hot["truncated"] is False
+    assert [row["datasource_id"] for row in hot["datasources"]] == ["checkout"]
+    bare = _run(_server().call_tool("t", "datasources.signals", {"datasource_id": "checkout"}))
+    assert json.loads(bare) == {"error": "signals unavailable"}
