@@ -26,7 +26,12 @@ class DbMappingKind(StrEnum):
 
     ENTITY_TABLE = "entity-table"
     ENTITY_COLUMN = "entity-column"
+    ENTITY_ID = "entity-id"
+    EMBEDDABLE = "embeddable"
     JOIN_COLUMN = "join-column"
+    JOIN_TABLE = "join-table"
+    SECONDARY_TABLE = "secondary-table"
+    INHERITANCE = "inheritance"
     REPOSITORY_TABLE = "repository-table"
     TEMPLATE_SQL = "template-sql"
     MANAGER_QUERY = "manager-query"
@@ -51,9 +56,36 @@ class DbMappingFinding(BaseModel):
     kind: DbMappingKind = Field(description="Framework signal that produced this.")
     table: str = Field(default="", description="Table name as declared, empty when unknown.")
     column: str = Field(default="", description="Column name as declared, empty when unmapped.")
+    schema_name: str = Field(
+        default="", description="Owning schema as declared, empty when absent."
+    )
+    catalog: str = Field(
+        default="", description="Catalog naming the datasource, empty when absent."
+    )
+    referenced_table: str = Field(
+        default="", description="Association or join target table, empty when none."
+    )
+    referenced_column: str = Field(
+        default="", description="Association target column, empty when default."
+    )
+    declared_type: str = Field(
+        default="", description="Declared field type as written, empty when unmapped."
+    )
+    strategy: str = Field(
+        default="", description="Inheritance or naming strategy marker, empty when none."
+    )
     symbol: str = Field(default="", description="Declaring class, interface, or function.")
     path: str = Field(min_length=1, description="Repo-relative source file.")
     line: int | None = Field(default=None, ge=1, description="1-based line, when known.")
+
+
+class CodeMappingDocument(BaseModel):
+    """One ORM mapping descriptor. Owned by the mapping-extract port."""
+
+    model_config = ConfigDict(frozen=True)
+
+    path: str = Field(min_length=1, description="Repo-relative descriptor file.")
+    text: str = Field(default="", description="Full descriptor text.")
 
 
 class DbTouchpointProposal(BaseModel):
@@ -129,6 +161,7 @@ def build_proposal(
 
 
 __all__ = [
+    "CodeMappingDocument",
     "DbMappingFinding",
     "DbMappingKind",
     "DbTouchpointProposal",

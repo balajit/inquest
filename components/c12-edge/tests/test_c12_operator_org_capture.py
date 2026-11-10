@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import shutil
+from pathlib import Path
 
+import pytest
 from operator_harness import (
     FakeClone,
     FakeGitHub,
@@ -17,8 +19,11 @@ from operator_harness import (
 )
 
 
-def test_org_capture_run_captures_mixed_case_roster() -> None:
+def test_org_capture_run_captures_mixed_case_roster(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """One shot clones the roster, lowercases anchors, flags provisional rows."""
+    monkeypatch.setenv("INQUEST_CLONE_BASE", str(tmp_path / "checkouts"))
     github = FakeGitHub(
         orgs=("acme",),
         repos={"acme": ("Acme/Shop", "acme/ledger")},
@@ -112,8 +117,11 @@ def test_org_capture_transfer_names_surviving_root() -> None:
     assert "acme/shop" in outcome["detail"]
 
 
-def test_org_capture_provisional_services_warn_at_validate() -> None:
+def test_org_capture_provisional_services_warn_at_validate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Mined-but-unadopted services warn; they never block review."""
+    monkeypatch.setenv("INQUEST_CLONE_BASE", str(tmp_path / "checkouts"))
     client = _cloned(
         _githubed(
             _seeded(),
@@ -151,7 +159,7 @@ def test_scan_branch_override_needs_credential() -> None:
     assert created.status_code == 201, created.text
     from inquest.runtime.git_clone import clone_base
 
-    dest = clone_base() / "Apple-billing" / "acme" / "shop"
+    dest = clone_base() / "op-1" / "Apple-billing" / "acme" / "shop"
     dest.mkdir(parents=True, exist_ok=True)
     try:
         response = client.post(

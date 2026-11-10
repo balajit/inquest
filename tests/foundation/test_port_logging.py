@@ -26,6 +26,7 @@ class _ListHandler(_stdlib_logging.Handler):
 _LOGGERS = [
     "inquest.code_intel.catalog",
     "inquest.code_intel.db_mapping",
+    "inquest.code_intel.java.entity_binding",
     "inquest.code_intel.search",
     "inquest.code_intel.facts",
     "inquest.code_intel.graph",
@@ -71,6 +72,7 @@ _LOGGERS = [
     "inquest.operator.poller",
     "inquest.operator.persistence.repositories",
     "inquest.operator.persistence.stores",
+    "inquest.operator.reconcile",
     "inquest.runtime.clone_lock",
     "inquest.foundation.resiliency.core.breaker",
     "inquest.foundation.resiliency.core.retry",
@@ -271,6 +273,37 @@ def test_db_mapping_proposal_logs_request_and_landmark(
     assert any("proposal build requested" in line and "billing-checkout" in line for line in debugs)
     assert sum("proposal built" in line for line in infos) == 1
     assert any("owned=" in line for line in infos)
+
+
+def test_entity_binding_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Entity binding logs one DEBUG plus one terminal INFO with identifiers."""
+    from inquest.code_intel.db_mapping import DbMappingFinding, DbMappingKind
+    from inquest.code_intel.java.entity_binding import EntityBindingRequest, bind_entity_tables
+
+    result = bind_entity_tables(
+        EntityBindingRequest(
+            findings=(
+                DbMappingFinding(
+                    kind=DbMappingKind.ENTITY_TABLE,
+                    table="orders",
+                    symbol="Order",
+                    path="model/Order.java",
+                    line=4,
+                ),
+            ),
+            datasource_id="shop",
+        )
+    )
+    assert [schema.table_ref.table_name for schema in result.tables] == ["orders"]
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any(
+        "entity binding requested" in line and "datasource_id=shop" in line for line in debugs
+    )
+    assert sum("entity binding bound" in line for line in infos) == 1
+    assert any("tables=1" in line for line in infos)
 
 
 def test_facts_logs_parse_summary_at_trace(
@@ -1369,7 +1402,7 @@ def test_registry_logs_debug_and_landmark(
 def test_registry_corrupt_row_warns_with_identity(
     _logs: list[_stdlib_logging.LogRecord],
 ) -> None:
-    """A legacy row warns once naming tenant and repo, then raises typed."""
+    """A corrupt row warns once naming tenant and repo, then raises typed."""
     from types import SimpleNamespace
 
     import pytest
@@ -1381,7 +1414,7 @@ def test_registry_corrupt_row_warns_with_identity(
         repo_root="shop/legacy",
         name="legacy",
         services=["legacy-service"],
-        external_services=[],
+        external_services=[{"bogus": "not-a-connection"}],
         datasources=[],
         owns=[],
         aliases=[],
@@ -1912,3 +1945,75 @@ def test_catalog_read_snapshot_logs_request_and_landmark(
         and "found=False" in line
         for line in debugs
     )
+
+
+def test_sweep_run_store_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Sweep run writes log DEBUG with ids; reconcile warns with counts."""
+    import asyncio
+
+    from inquest.foundation.persistence import DatabaseName, EnginePool, MetadataBase
+    from inquest.operator.persistence.stores import DbSweepRunStore
+    from inquest.operator.run_records import SweepRunRecord
+
+    async def scenario() -> None:
+        pool = EnginePool(
+            metadata_dsn="sqlite+aiosqlite:///:memory:",
+            investigations_dsn="sqlite+aiosqlite:///:memory:",
+        )
+        async with pool.engine(DatabaseName.METADATA).begin() as conn:
+            await conn.run_sync(MetadataBase.metadata.create_all)
+        try:
+            store = DbSweepRunStore(pool)
+            await store.put(SweepRunRecord(tenant_id="t", datasource_id="shop", run_id="run-1"))
+            assert await store.mark_interrupted("t") == 1
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    warnings = _messages(_logs, _stdlib_logging.WARNING)
+    assert any(
+        "sweep run stored" in line and "tenant_id=t" in line and "run_id=run-1" in line
+        for line in debugs
+    )
+    assert any("sweep runs interrupted" in line and "tenant_id=t" in line for line in warnings)
+
+
+def test_clone_run_store_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Clone run writes log DEBUG with ids; reconcile warns with counts."""
+    import asyncio
+
+    from inquest.foundation.persistence import DatabaseName, EnginePool, MetadataBase
+    from inquest.operator.persistence.stores import DbCloneRunStore
+    from inquest.operator.run_records import CloneRunRecord
+
+    async def scenario() -> None:
+        pool = EnginePool(
+            metadata_dsn="sqlite+aiosqlite:///:memory:",
+            investigations_dsn="sqlite+aiosqlite:///:memory:",
+        )
+        async with pool.engine(DatabaseName.METADATA).begin() as conn:
+            await conn.run_sync(MetadataBase.metadata.create_all)
+        try:
+            store = DbCloneRunStore(pool)
+            await store.put(
+                CloneRunRecord(
+                    tenant_id="t", repo_root="acme/shop", run_id="clone-1", state="cloning"
+                )
+            )
+            assert await store.requeue_cloning("t") == 1
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    warnings = _messages(_logs, _stdlib_logging.WARNING)
+    assert any(
+        "clone run stored" in line and "tenant_id=t" in line and "run_id=clone-1" in line
+        for line in debugs
+    )
+    assert any("clone runs requeued" in line and "tenant_id=t" in line for line in warnings)

@@ -10,7 +10,6 @@ from pydantic import ValidationError
 from inquest.foundation.persistence import DatabaseName, EnginePool, InvestigationsBase
 from inquest.registry.assembly import onboard_repository
 from inquest.registry.persistence.models import RepositoryRegistryRow
-from inquest.registry.persistence.repositories import RegistryRowError
 from inquest.registry.persistence.stores import DbRepositoryRegistryStore
 
 
@@ -106,8 +105,8 @@ def test_list_orders_by_repo_and_scopes_tenant() -> None:
     asyncio.run(scenario())
 
 
-def test_legacy_empty_scope_row_fails_closed_naming_the_row() -> None:
-    """A row predating the scope contract is skipped by lists, named by gets."""
+def test_legacy_row_without_kind_grandfathers_service() -> None:
+    """A row predating the kind column reads back service iff services are set."""
 
     async def scenario() -> None:
         pool = _pool()
@@ -130,9 +129,12 @@ def test_legacy_empty_scope_row_fails_closed_naming_the_row() -> None:
                 await session.commit()
             store = DbRepositoryRegistryStore(pool)
             rows = await store.list_for_tenant("t")
-            assert rows == []
-            with pytest.raises(RegistryRowError, match="tenant_id=t"):
-                await store.get("t", "shop/legacy")
+            assert [row.repo_root for row in rows] == ["shop/legacy"]
+            fetched = await store.get("t", "shop/legacy")
+            assert fetched is not None
+            assert fetched.kind == "service"
+            assert fetched.services == ("legacy-service",)
+            assert fetched.datasources == ()
         finally:
             await pool.dispose()
 

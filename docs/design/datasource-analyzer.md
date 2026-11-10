@@ -27,7 +27,7 @@ Goals:
 - Ranking fuses structure (fan-in, owns) with activity (velocity, freshness) and states every firing signal as a reason.
 - Routing consumes verified owns, per-schema hot lists, freshness, and grant-aware ordering through the existing ranker and tool seams.
 - Investigations consume the live join graph, partition-slice planning, velocity-as-evidence, and surfaced refusals; every activity claim carries its as-of timestamp.
-- Verify stays a fast probe that enqueues a background sweep and returns its handle; a failed sweep never un-verifies a proven connection.
+- Verify stays a fast probe and returns only the flag; the sweep is an explicit submit that returns its run key at once for polling; a failed sweep never un-verifies a proven connection.
 - A scheduled poller captures hourly count samples into a stats table and folds them into the snapshot windows in the same transaction; auto-enrolled on first successful sweep, one datasource at a time.
 
 Non-Goals:
@@ -89,9 +89,9 @@ Admission is evaluated against live grants and live table membership on every pu
 
 Every consumer of velocity, freshness, and hot lists obeys the routing R3/R4 law: signals change consult order and truncation survival, never the consulted set. A cold table is consulted later, never excluded; a refused table is ordered around, never scope-narrowed on (narrowing stays with grants and allowlists). Scope-hint reasons carry activity (`hot:+1.2k/d top-writer:FIN`) so the step-zero pull inherits the ordering. Rejected: activity-gated scope — rejected, it trades the hinted==unhinted guarantee for unmeasurable exclusions and collapses the benchmark story.
 
-### D13 — Hybrid verify: fast probe, background sweep, visible handle
+### D13 — Split verify and sweep: fast probe, explicit submit, polled handle
 
-`verify_tenant_datasource` keeps its throwaway-probe shape and returns `verified=true` plus a sweep handle (`sweep_state`, `run_id`, progress counters) in the same response. The sweep runs supervised in the background (run record, per-datasource single-flight — a second trigger returns the existing `run_id` — blocking reflection on the shared bridge/pool, never the event loop). `GET datasource` exposes `sweep_state` so the UI renders it on every visit; a new `GET .../sweeps/{run_id}` mirrors the org-capture status endpoint for polling. Completion reports `complete=false` and `truncated=true` when the catalog ceiling cuts the result, and never persists that partial reflection as the authoritative full snapshot. Configuration changes supersede and cancel the old run, and terminal handles are pruned opportunistically. Failure marks the run `failed` with a closed public reason and leaves `verified` untouched: the probe proved the connection, the sweep is enrichment, and a failed sweep must never un-verify. Rejected: eager inline sweep — rejected, full-estate reflection inside verify makes the endpoint feel broken on large estates; and silent background work with no handle — rejected, the admin must see "sweep in progress" without a second call.
+`verify_tenant_datasource` keeps its throwaway-probe shape and returns `verified=true` only. The sweep is an explicit submit: `POST .../datasources/{id}/sweep` requires a verified datasource, returns the run key at once with 202, and the UI polls `GET .../sweeps/{run_id}`. The sweep runs supervised in the background (run record, per-datasource single-flight — a resubmit while one runs returns the existing `run_id` — blocking reflection on the shared bridge/pool, never the event loop). `GET datasource` exposes `sweep_state` so the UI renders it on every visit; a new `GET .../sweeps/{run_id}` mirrors the org-capture status endpoint for polling. Completion reports `complete=false` and `truncated=true` when the catalog ceiling cuts the result, and never persists that partial reflection as the authoritative full snapshot. Configuration changes supersede and cancel the old run, and terminal handles are pruned opportunistically. Failure marks the run `failed` with a closed public reason and leaves `verified` untouched: the probe proved the connection, the sweep is enrichment, and a failed sweep must never un-verify. Rejected: eager inline sweep — rejected, full-estate reflection inside verify makes the endpoint feel broken on large estates; verify-enqueued background sweep — rejected, coupling the probe to the sweep hides the submit behind a connection check and leaves the UI polling a handle it never asked for; and silent background work with no handle — rejected, the admin must see "sweep in progress" without a second call.
 
 ### D14 — Count poller with write-time rollup and a stats table
 
@@ -211,7 +211,8 @@ New REST surfaces (sweep handles); changed surfaces otherwise:
 
 | Surface | Change | Errors |
 |---|---|---|
-| `POST .../datasources/verify` | returns `verified` plus sweep handle (`sweep_state`, `run_id`, progress) | unchanged codes; probe failure still refuses with no sweep |
+| `POST .../datasources/verify` | returns `verified` only; no sweep | unchanged codes; probe failure still refuses with no sweep |
+| `POST .../datasources/{id}/sweep` | 202 plus the run key at once; resubmit while running returns the existing key | 400 datasource not verified; 404 unknown datasource; 409 capture busy |
 | `GET .../datasources/{id}` | exposes `SweepState` | unchanged codes |
 | `GET .../datasources/sweeps/{run_id}` | run status for polling (tenant-scoped, mirrors org-capture status) | 404 on foreign/unknown run |
 

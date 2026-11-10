@@ -17,7 +17,8 @@ Conventions inherited unchanged: frozen Pydantic shapes, `runtime_checkable` por
 - [C08 vocabulary derivation](c08-vocabulary-derivation.md) — profile-frozen checkout terms, exact-then-normalized binding with a floor, and the proposal flow this design feeds with framework-declared names.
 - [Operator management](operator-management.md) — application profiles, review-gated activation, and the scan-proposes plus human-disposes rule reused below.
 - `src/inquest/code_intel/resources.py` — configuration reader, datasource detector, secret redaction, and placeholder resolution.
-- `src/inquest/code_intel/tables.py` — DDL catalog, operation linking, hub ranking, and link-table demotion.
+- `src/inquest/code_intel/tables.py` — DDL catalog merged with synthesized entity hubs under DDL precedence, operation linking, hub ranking, and link-table demotion.
+- `src/inquest/code_intel/java/entity_binding.py` — JPA/Hibernate findings folded into TableSchema hubs with the two-phase naming chain; see D7.
 - `src/inquest/code_intel/java/boundary.py` — current Java server, client, bean, and path extraction this design extends.
 - `src/inquest/code_intel/python/boundary.py` — current Python server and call-site extraction this design extends.
 
@@ -73,13 +74,19 @@ class DbMappingFinding(BaseModel):
 **Decision:** Findings use one closed vocabulary. Java kinds cover annotation-mapped entities, repository interfaces, template and manager call shapes, mapper XML, persistence descriptors, and migration changelogs. Python kinds cover declarative and Django models, manager and raw call shapes, engine and settings wiring, and migration mentions. Anything outside the vocabulary is unrepresentable by construction and lands as a visible gap, never as a guessed kind.
 
 ```text
-Java: entity-table, entity-column, join-column, repository-table,
+Java: entity-table, entity-column, entity-id, embeddable, join-column,
+  join-table, secondary-table, inheritance, repository-table,
   template-sql, manager-query, mapper-statement, persistence-unit,
   migration-table, config-datasource, jndi-name, ddl-table
 Python: model-table, model-column, manager-query, raw-sql,
   engine-url, settings-database, migration-table, config-datasource,
   ddl-table
 ```
+
+Findings carry the declared table plus, when declared, the owning schema,
+the catalog naming the datasource, the association target table and column,
+the inheritance or naming strategy marker, and the declared field type.
+Empty means undeclared, never unknown — unknowns ride the separate list.
 
 Supported-framework coverage, stated plainly:
 
@@ -132,7 +139,7 @@ class JavaDbMappingResult(BaseModel):
     unknown_tables: list[str] = Field(default_factory=list)
 ```
 
-Covered with reasons: explicit table and column names on annotations; repository type arguments naming the managed entity; mapper XML statements with namespace plus id; persistence descriptors naming the unit; changelog files naming tables. Skipped with reasons: annotation attributes that compute names at runtime; criteria-builder chains without literal field names; native queries built by concatenation across methods.
+Covered with reasons: explicit table, schema, and catalog names on annotations; bare persistent fields as implicit columns resolved later by the naming chain; identifiers and join columns with association targets; join, secondary, and collection tables with both sides; inheritance strategies; named queries; mapper XML statements with namespace plus id; orm.xml and hbm.xml entity mappings; persistence units with mapping-file entries; changelog files naming tables. Skipped with reasons: annotation attributes that compute names at runtime; criteria-builder chains without literal field names; native queries built by concatenation across methods; custom naming-strategy classes, recorded by name.
 
 **Alternative considered:** Full annotation semantic resolution through the type hierarchy. Rejected: it reintroduces the data-flow resolution the facts layer deliberately deferred, and review needs declared names, not inferred ones.
 
@@ -239,6 +246,14 @@ class DbTouchpointProposal(BaseModel):
 **Decision:** Redaction applies before any finding is constructed: secret-shaped keys mask values, connection strings contribute kind plus key only, and mapper or settings files contribute names only. Every extractor returns its unknowns separately from its findings, and the scan surfaces both. A checkout with no database touchpoints reports an explicit empty database section with zero counts, never an absent section, so reviewers distinguish scanned-clean from never-scanned.
 
 **Alternative considered:** Best-effort value parsing for richer proposals. Rejected: it trades the one invariant reviewers rely on (nothing secret-bearing leaves the checkout) for proposal convenience.
+
+### D7: Entity findings synthesize hubs; DDL wins every conflict
+
+**Decision:** A binding step folds JPA/Hibernate findings into TableSchema hubs so DDL-less estates rank on the same footing as SQL-backed ones. The linker merges synthesized hubs under a DDL catalog with DDL winning every same-table conflict (same name with an empty or agreeing schema supersedes; anything else stays a separate hub). Linked-versus-unlinked is provenance, never admission: ranking iterates the merged catalog, and only template-SQL orphans with no mapping stay in `unlinked_tables` as explicit unknown with reason.
+
+Naming follows the two-phase Hibernate contract. Implicit (logical) names resolve when the annotation is absent; physical naming always applies unless the identifier is quoted. Detection order is explicit `spring.jpa.hibernate.naming.*` / `hibernate.*` config, then the Spring Boot chain when the checkout smells like Spring, then the Hibernate defaults (JPA-compliant implicit, identity physical). The applied chain is recorded on the result; a bare `@Entity` without `@Table` resolves through it, `@Table(schema=...)` supplies the owning schema, and `@Table(catalog=...)` selects the datasource a hub binds to — hubs naming another catalog never enter this datasource. A custom strategy class resolves to the defaults plus an explicit unknown naming the class.
+
+**Alternative considered:** Ranking operation-touched tables without hubs. Rejected: hub topology (fan-in, FK edges, link-table demotion) is what separates key tables from passing mentions; a flat operation list cannot carry it.
 
 ## Data Storage
 

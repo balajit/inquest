@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
 from operator_harness import (
     FakeClone,
     FakeGitHub,
@@ -196,10 +199,21 @@ def test_candidate_member_reads_admin_writes() -> None:
     assert member.post(f"{base}/process", json={}).status_code == 403
 
 
-def test_process_claims_selected_and_records() -> None:
+def test_process_claims_selected_and_records(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Selected rows chain clone to record; profile repos union the roots."""
+    monkeypatch.setenv("INQUEST_CLONE_BASE", str(tmp_path / "checkouts"))
     client = _candidate_client()
     _candidate_app(client, orgs=["acme"])
+    dest = tmp_path / "checkouts" / "op-1" / "Apple-billing" / "acme" / "shop"
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "application.properties").write_text(
+        "spring.datasource.url=jdbc:oracle:thin:@db:1521/xe\n", encoding="utf-8"
+    )
+    (dest / "pom.xml").write_text(
+        "<project><artifactId>shop</artifactId></project>", encoding="utf-8"
+    )
     base = "/v1/operator/op-1/tenants/Apple-billing/applications/shop"
     selected = client.patch(
         f"{base}/candidates/select", json={"repo_roots": ["acme/shop"], "value": True}
@@ -220,9 +234,10 @@ def test_process_claims_selected_and_records() -> None:
     repos = client.get("/v1/operator/op-1/tenants/Apple-billing/repos")
     assert "acme/shop" in [row["repo_root"] for row in repos.json()]
     recorded = {row["repo_root"]: row for row in repos.json()}["acme/shop"]
-    assert recorded["evidence"]["provisional"] is True
+    assert recorded["evidence"]["provisional"] is False
     assert recorded["evidence"]["analyzed"] is True
     assert recorded["evidence"]["mined_services"] == ["shop"]
+    assert recorded["evidence"]["catalog_ensured"] == ["oracle"]
     profile = client.get("/v1/operator/op-1/tenants/Apple-billing/applications")
     shop = [row for row in profile.json() if row["name"] == "shop"][0]
     assert "acme/shop" in shop["repos"]

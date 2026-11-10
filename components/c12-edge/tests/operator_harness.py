@@ -338,14 +338,19 @@ _DSN = "postgresql+asyncpg://billing_ro:s3cret@db.internal:5432/billing"
 
 
 def _real_checkout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fixture: Path, repo_root: str = "acme/shop"
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture: Path,
+    repo_root: str = "acme/shop",
+    operator_id: str = "op-1",
+    tenant_id: str = "Apple-billing",
 ) -> Path:
     """Copy a fixture tree into the clone base as a committable checkout."""
     import shutil
     import subprocess
 
     org, _, repo = repo_root.partition("/")
-    dest = tmp_path / "Apple-billing" / org / repo
+    dest = tmp_path / operator_id / tenant_id / org / repo
     shutil.copytree(fixture, dest)
     subprocess.run(["git", "init"], cwd=dest, check=True, capture_output=True)
     subprocess.run(["git", "add", "-A"], cwd=dest, check=True, capture_output=True)
@@ -392,6 +397,7 @@ class FakeClone:
         seed_jndi: str | None = None,
     ) -> None:
         self.calls: list[str] = []
+        self.tokens: list[str | None] = []
         self._revision = revision
         self._broken = broken
         self._seed_jndi = seed_jndi
@@ -402,6 +408,7 @@ class FakeClone:
         from inquest.runtime.git_clone import CloneAuthFailed, CloneResult
 
         self.calls.append(remote_url)
+        self.tokens.append(token.get_secret_value() if token is not None else None)
         if self._broken == "auth":
             raise CloneAuthFailed("remote rejected the credential during clone")
         if self._seed_jndi is not None:
@@ -413,17 +420,60 @@ class FakeClone:
         return CloneResult(dest=_Path(dest), revision_sha=self._revision, branch=branch or "main")
 
 
+class HealingClone:
+    """Clone double that materializes a real git checkout at dest on clone."""
+
+    def __init__(self, revision: str = "b" * 40) -> None:
+        self.calls: list[str] = []
+        self.tokens: list[str | None] = []
+        self._revision = revision
+
+    def clone(self, remote_url: str, dest, branch, token, timeout_s: float):  # noqa: ANN001, ANN202
+        import subprocess
+        from pathlib import Path as _Path
+
+        from inquest.runtime.git_clone import CloneResult
+
+        self.calls.append(remote_url)
+        self.tokens.append(token.get_secret_value() if token is not None else None)
+        root = _Path(dest)
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "app.py").write_text("import os\n\nprint(os.getcwd())\n")
+        (root / "application.properties").write_text(
+            "spring.datasource.url=jdbc:oracle:thin:@db:1521/xe\n"
+        )
+        (root / "pom.xml").write_text("<project><artifactId>shop</artifactId></project>")
+        (root / "datasource.xml").write_text(
+            '<beans xmlns:jee="http://www.springframework.org/schema/jee">'
+            '<jee:jndi-lookup id="shopDs" jndi-name="acme.shop.DataSource" />'
+            "</beans>"
+        )
+        subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True)
+        subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+        # Tolerate re-clones over a persistent dest: identical content means
+        # nothing to commit, and the prior HEAD is the pinned revision.
+        subprocess.run(
+            ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "seed"],
+            cwd=root,
+            check=False,
+            capture_output=True,
+        )
+        return CloneResult(dest=root, revision_sha=self._revision, branch=branch or "main")
+
+
 def _cloned(client: TestClient, clone: FakeClone) -> TestClient:
     """Serve checkouts from the double instead of system git."""
     client.app.state.clone_port = clone
     return client
 
 
-def _scratch_checkout(base: Path, tenant_id: str = "Apple-billing") -> Path:
+def _scratch_checkout(
+    base: Path, tenant_id: str = "Apple-billing", operator_id: str = "op-1"
+) -> Path:
     """A real git checkout with one python file. Clone machinery not involved."""
     import subprocess
 
-    dest = base / tenant_id / "acme" / "shop"
+    dest = base / operator_id / tenant_id / "acme" / "shop"
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "app.py").write_text("import os\n\nprint(os.getcwd())\n")
     (dest / "application.properties").write_text(

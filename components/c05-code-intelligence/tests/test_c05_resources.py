@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from inquest.code_intel.resources import (
     CodeConfigDocument,
+    HostEndpoint,
+    kind_for_driver,
     merge_configs,
+    parse_jdbc_url,
     parse_properties,
     parse_yaml,
     redact_value,
@@ -76,3 +79,76 @@ def test_placeholder_resolves_key_then_default() -> None:
     assert (resolved, reason) == ("h:8080", "")
     resolved, reason = resolve_placeholder("${missing}", {})
     assert (resolved, reason) == ("${missing}", "unresolved:missing")
+
+
+def test_parse_jdbc_postgres_and_userinfo_stripped() -> None:
+    """Userinfo never survives parsing; host, port, and database split out."""
+    parsed = parse_jdbc_url("postgresql://app:s3cret@db.internal:5432/billing?ssl=true")
+    assert parsed.kind == "postgresql"
+    assert parsed.hosts == (HostEndpoint(host="db.internal", port="5432"),)
+    assert parsed.database == "billing"
+
+
+def test_parse_jdbc_thin_host_port_service() -> None:
+    """Classic thin form reads host, port, and service."""
+    parsed = parse_jdbc_url("jdbc:oracle:thin:@db.internal:1521/ORCL")
+    assert parsed.kind == "oracle"
+    assert parsed.hosts == (HostEndpoint(host="db.internal", port="1521"),)
+    assert parsed.database == "ORCL"
+    assert parsed.failover is False
+    assert parsed.load_balance is False
+
+
+def test_parse_jdbc_tns_description_list_reads_every_host() -> None:
+    """Failover descriptors keep all hosts plus flags and service name."""
+    url = (
+        "jdbc:oracle:thin:@(DESCRIPTION_LIST=(FAILOVER=on)(LOAD_BALANCE=off)"
+        "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db-scan-a.internal)(PORT=1555))"
+        "(CONNECT_DATA=(SERVICE_NAME=LEDGER_APP)))"
+        "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db-scan-b.internal)(PORT=1555))"
+        "(CONNECT_DATA=(SERVICE_NAME=LEDGER_APP))))"
+    )
+    parsed = parse_jdbc_url(url)
+    assert parsed.kind == "oracle"
+    assert parsed.hosts == (
+        HostEndpoint(host="db-scan-a.internal", port="1555", protocol="TCP"),
+        HostEndpoint(host="db-scan-b.internal", port="1555", protocol="TCP"),
+    )
+    assert parsed.database == "LEDGER_APP"
+    assert parsed.failover is True
+    assert parsed.load_balance is False
+
+
+def test_parse_jdbc_tns_sid_without_port() -> None:
+    """SID descriptors without ports read bare hosts."""
+    url = (
+        "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.internal))"
+        "(CONNECT_DATA=(SID=ORCL)))"
+    )
+    parsed = parse_jdbc_url(url)
+    assert parsed.hosts == (HostEndpoint(host="db.internal", protocol="TCP"),)
+    assert parsed.database == "ORCL"
+
+
+def test_parse_jdbc_tns_tcps_single_host() -> None:
+    """TCPS protocol is preserved: SSL-only estates must not lose it."""
+    url = (
+        "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)"
+        "(HOST=db-ssl.internal)(PORT=1575))(CONNECT_DATA=(SERVICE_NAME=LEDGER_RO)))"
+    )
+    parsed = parse_jdbc_url(url)
+    assert parsed.hosts == (HostEndpoint(host="db-ssl.internal", port="1575", protocol="TCPS"),)
+    assert parsed.database == "LEDGER_RO"
+
+
+def test_parse_jdbc_unknown_scheme_reads_other() -> None:
+    """Unrecognized schemes never guess."""
+    parsed = parse_jdbc_url("jdbc:totally-new://host/db")
+    assert (parsed.kind, parsed.hosts, parsed.database) == ("other", (), "")
+
+
+def test_kind_for_driver_matches_known_prefixes() -> None:
+    """Driver classes map by substring; unknown drivers read empty."""
+    assert kind_for_driver("oracle.jdbc.driver.OracleDriver") == "oracle"
+    assert kind_for_driver("org.postgresql.Driver") == "postgresql"
+    assert kind_for_driver("com.example.ShinyDriver") == ""

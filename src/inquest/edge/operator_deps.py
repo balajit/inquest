@@ -14,6 +14,7 @@ from inquest.operator.auth import LocalCredential
 from inquest.operator.credentials import CredentialStorePort
 from inquest.operator.datasources import TenantDatasource
 from inquest.operator.model import Membership, Operator, OperatorUser, Tenant
+from inquest.operator.run_records import CloneRunRecord, SweepRunRecord
 from inquest.operator.sso import JwksCache
 from inquest.registry.model import RepositoryDetails
 
@@ -291,6 +292,58 @@ class MembershipStorePort(Protocol):
         ...
 
 
+@runtime_checkable
+class SweepRunStorePort(Protocol):
+    """Durable sweep handles. Tenant predicate always on; no new RLS."""
+
+    async def put(self, record: SweepRunRecord) -> SweepRunRecord:
+        """Upsert one sweep run by run_id."""
+        ...
+
+    async def get(self, run_id: str) -> SweepRunRecord | None:
+        """Return one run by id, or None when never started."""
+        ...
+
+    async def latest_for_datasource(
+        self, tenant_id: str, datasource_id: str
+    ) -> SweepRunRecord | None:
+        """Latest run for one datasource, or None when never swept."""
+        ...
+
+    async def find_by_idempotency(
+        self, tenant_id: str, datasource_id: str, idempotency_key: str
+    ) -> SweepRunRecord | None:
+        """Replay key lookup. Empty keys never match."""
+        ...
+
+    async def mark_interrupted(self, tenant_id: str) -> int:
+        """Fail running rows after a restart. Returns the marked count."""
+        ...
+
+
+@runtime_checkable
+class CloneRunStorePort(Protocol):
+    """Durable clone handles. Tenant predicate always on; no new RLS."""
+
+    async def put(self, record: CloneRunRecord) -> CloneRunRecord:
+        """Upsert one clone run by run_id."""
+        ...
+
+    async def get(self, run_id: str) -> CloneRunRecord | None:
+        """Return one run by id, or None when never started."""
+        ...
+
+    async def latest_for_repo(
+        self, tenant_id: str, repo_root: str, branch: str = ""
+    ) -> CloneRunRecord | None:
+        """Latest run for one repo, or None when never captured."""
+        ...
+
+    async def requeue_cloning(self, tenant_id: str) -> int:
+        """Move cloning rows back to queued after a restart. Returns count."""
+        ...
+
+
 @dataclass(frozen=True)
 class OperatorServices:
     """One operator bundle. Built once per app variant, like EdgeServices."""
@@ -305,6 +358,8 @@ class OperatorServices:
     datasources: DatasourceCatalogStorePort
     credentials: CredentialStorePort
     registry: RepositoryRegistryStorePort
+    sweep_runs: SweepRunStorePort | None = None
+    clone_runs: CloneRunStorePort | None = None
 
 
 def require_operator_services(request: Request) -> OperatorServices:

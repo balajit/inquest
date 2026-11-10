@@ -100,6 +100,7 @@ def create_dev_app() -> FastAPI:
     from inquest.operator.sso import JwksCache
     from inquest.profiles.grants import Grant, GrantService
     from inquest.registry.persistence.stores import DbRepositoryRegistryStore
+    from inquest.routing.signals import DbDatasourceSignalsReader
     from inquest.runtime.checkout import read_checkout
     from inquest.runtime.elastic import build_caller
     from inquest.runtime.services import (
@@ -184,6 +185,8 @@ def create_dev_app() -> FastAPI:
         checkout_root=root / checkout,
         signals=DbSignalsStore(pool),
         erasure=DbDatasourceErasure(pool),
+        datasource_signals=DbDatasourceSignalsReader(DbSignalsStore(pool), DbCatalogStore(pool)),
+        grants=grants,
     )
     (
         tenant_store,
@@ -197,6 +200,8 @@ def create_dev_app() -> FastAPI:
         _datasource_store,
         _change_store,
     ) = build_operator_services(pool, bao=bao if bao_config.configured else None)
+    from inquest.operator.persistence.stores import DbCloneRunStore, DbSweepRunStore
+
     operator_services = OperatorServices(
         operators=operator_store,
         tenants=tenant_store,
@@ -208,17 +213,17 @@ def create_dev_app() -> FastAPI:
         credentials=_credential_store,
         registry=DbRepositoryRegistryStore(pool),
         operator_secrets=DbOperatorSecretStore(pool),
+        sweep_runs=DbSweepRunStore(pool),
+        clone_runs=DbCloneRunStore(pool),
     )
     operator_config = OperatorConfig()
     session_secret = operator_config.session_secret
     if session_secret is None:
-        logger.warning(
-            "no INQUEST_OPERATOR_SESSION_SECRET set; minting an ephemeral session key "
-            "(sessions die on restart)"
+        raise RuntimeError(
+            "missing INQUEST_OPERATOR_SESSION_SECRET: set it (or INV_ENV_FILE "
+            "pointing at a local env file) so sessions survive restarts"
         )
-        session_secret_bytes = os.urandom(32)
-    else:
-        session_secret_bytes = session_secret.get_secret_value().encode("utf-8")
+    session_secret_bytes = session_secret.get_secret_value().encode("utf-8")
     bff_services = BffServices(
         operators=operator_store,
         tenants=tenant_store,
@@ -240,11 +245,27 @@ def create_dev_app() -> FastAPI:
     from inquest.runtime.git_clone import GitCliCloner
 
     app.state.clone_port = GitCliCloner()
+    poller_deps = PollerDeps(
+        tenants=tenant_store,
+        datasources=_datasource_store,
+        credentials=_credential_store,
+        snapshots=DbCatalogStore(pool),
+        stats=DbTableStatsStore(pool),
+        signals=DbSignalsStore(pool),
+        verifier=_datasource_store,
+        retention_days=operator_config.stats_retention_days,
+    )
+    app.state.poller_deps = poller_deps
 
     @asynccontextmanager
     async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
         poller_task: asyncio.Task[None] | None = None
         try:
+            from inquest.foundation.persistence.migration import upgrade_chains_to_head
+
+            os.environ["INQUEST_PERSISTENCE_METADATA_DSN"] = metadata_dsn
+            os.environ["INQUEST_PERSISTENCE_INVESTIGATIONS_DSN"] = investigations_dsn
+            await asyncio.to_thread(upgrade_chains_to_head)
             for name, base in (
                 (DatabaseName.METADATA, MetadataBase),
                 (DatabaseName.INVESTIGATIONS, InvestigationsBase),
@@ -263,18 +284,15 @@ def create_dev_app() -> FastAPI:
         except Exception:
             logger.warning("ephemeral sweep at startup failed", exc_info=True)
         try:
+            from inquest.operator.reconcile import reconcile_all_tenants
+
+            await reconcile_all_tenants(operator_services)
+        except Exception:
+            logger.warning("run reconcile at startup failed", exc_info=True)
+        try:
             poller_task = asyncio.create_task(
                 poller_loop(
-                    PollerDeps(
-                        tenants=tenant_store,
-                        datasources=_datasource_store,
-                        credentials=_credential_store,
-                        snapshots=DbCatalogStore(pool),
-                        stats=DbTableStatsStore(pool),
-                        signals=DbSignalsStore(pool),
-                        verifier=_datasource_store,
-                        retention_days=operator_config.stats_retention_days,
-                    ),
+                    poller_deps,
                     operator_config.stats_tick_s,
                 )
             )

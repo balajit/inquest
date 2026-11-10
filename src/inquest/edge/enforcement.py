@@ -43,6 +43,9 @@ _PUBLIC_EXACT = frozenset(
         # chooser traffic reach its own checks. Same for the choice listing.
         "/bff/session/tenant",
         "/bff/session/choices",
+        # TEST-ONLY and deliberately unauthenticated: the agent chat shortcut
+        # for provider wiring checks. Remove before any shared deployment.
+        "/v1/agent/route",
     }
 )
 _PUBLIC_PREFIXES = ("/docs", "/redoc")

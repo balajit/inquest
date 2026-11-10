@@ -8,4 +8,25 @@ if [ "$HOST" != "127.0.0.1" ] && [ "$HOST" != "localhost" ] && [ "$HOST" != "::1
   echo "refusing non-local dev bind host=$HOST" >&2
   exit 1
 fi
-exec uv run uvicorn inquest.edge.serve:create_dev_app --factory --reload --host "$HOST" --port "${INQUEST_EDGE_PORT:-8080}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --env-file=*)
+      INV_ENV_FILE="${1#--env-file=}"
+      export INV_ENV_FILE
+      shift
+      ;;
+    --env-file)
+      if [ $# -lt 2 ]; then
+        echo "bin/dev-serve: --env-file needs a path" >&2
+        exit 2
+      fi
+      INV_ENV_FILE="$2"
+      export INV_ENV_FILE
+      shift 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+exec uv run uvicorn inquest.edge.serve:create_dev_app --factory --reload --host "$HOST" --port "${INQUEST_EDGE_PORT:-8080}" "$@"

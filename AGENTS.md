@@ -14,6 +14,23 @@ Markdown in all responses. Label every code block with its language (`python`, `
 
 Ask before deviating from the assigned task. If the task is ambiguous, clarify first. Do not guess intent on load-bearing decisions.
 
+Think every request through against the codebase before acting: check what already exists, review the frameworks and conventions in play, and respond with suggestions and alternatives grounded in the code. Never blindly follow a request — use intelligence to accept or counter-propose, and say so when the request duplicates or contradicts what is there.
+
+Before proposing or writing anything, exhaust the codebase. For every seam you intend to touch, find: all callers, all readers, all writers, the tests that pin its behavior, the migration that created its tables, and the test doubles that fake it. 
+If you cannot name all five from evidence, you have not finished searching — say what is still unknown instead of guessing.
+
+Then trace the full path end to end: from the edge route through services, ports, stores, and the database, back out to the API response or UI string.  Name the exact file and line where each transformation happens. 
+If any link in that chain is inferred rather than read, mark it as such.
+
+Shape the solution before writing it. Name the design pattern you are applying and why it fits: ports behind protocols with a single seam, state machines with forward-only transitions, idempotent units with a durable cursor, read-then-decide-then-write with no ambient state. Name the patterns you rejected and why — a pattern chosen without alternatives
+is a habit, not a decision.
+
+Choose data structures by access pattern, explicitly: what is keyed and by what, what is ordered and how ties break, what is merged and with what
+conflict rule, what is bounded and by which ceiling. State the time and space cost where it matters (per unit, per run, per table) — if you cannot state it, you have not understood the shape.  
+No ad-hoc dicts crossing a port; every shared shape is a frozen model with a closed vocabulary.
+
+Do not write code until the design accounts for: every failure mode of every step, restart behavior (what survives, what resumes, what is lost), existing data (migrations, backfill, or explicit no-migration with reason), and observability (log lines per the port checklist, typed errors).
+
 ## Shared responsibility
 
 Push back on destructive or nonsensical requests. Flag risks before they materialize. Never silently drive forward through confusion — partner for clarity.
@@ -85,7 +102,7 @@ Caches sit behind ports (`KnowledgeContextCachePort` pattern): dumb bytes in, by
 
 ### Logging
 
-Structured JSON via one logger per module (`logger = get_logger(__name__)` from `inquest.foundation.logging`, which also provides `TRACE`, `bounded`, and the abbreviated logger names). Every line carries tenant, investigation, and correlation IDs where in scope. Log decisions and misses with reasons (`miss_reason`, `limitation_code`); never log secrets, PII, tokens, or full payloads — log digests and counts. Every logger call inside an `except` block carries the traceback (`logger.exception` implicitly, `exc_info=True` otherwise — including bare-reraise chains, where inner and outer stacks form a chain, not a duplicate); levels stay as-is (warning for handled, exception for faults). The formatter renders `exc_type`, verbatim `exc_message` (tenant-scoped logs by explicit decision; the redaction decorator pre-scrubs its own paths), and `exc_stack` as `module:func:line` frames only — never source lines, locals, or home-dir paths — capped at 50 innermost with a dropped count, cause chains included. A contract test AST-scans `src/` and fails the build on any in-except log without the traceback. Debug logging behind config, off by default in prod.
+Structured JSON via one logger per module (`logger = get_logger(__name__)` from `inquest.foundation.logging`, which also provides `TRACE`, `bounded`, and the abbreviated logger names). Every line carries tenant, investigation, and correlation IDs where in scope. Log decisions and misses with reasons (`miss_reason`, `limitation_code`); never log secrets, PII, tokens, or full payloads — log digests and counts. Every logger call inside an `except` block carries the traceback (`logger.exception` implicitly, `exc_info=True` otherwise — including bare-reraise chains, where inner and outer stacks form a chain, not a duplicate); levels stay as-is (warning for handled, exception for faults). The formatter renders `exc_type`, verbatim `exc_message` (tenant-scoped logs by explicit decision; the redaction decorator pre-scrubs its own paths), and `exc_stack` as `module:func:line` frames only — never source lines, locals, or home-dir paths — capped at 50 innermost with a dropped count, cause chains included. Null carriers (`correlation_id`, `trace_id`, `span_id`), absent fault fields, empty stacks, and zero dropped counts are omitted, never rendered as null. A contract test AST-scans `src/` and fails the build on any in-except log without the traceback. Debug logging behind config, off by default in prod.
 
 ### Telemetry
 

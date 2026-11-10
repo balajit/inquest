@@ -47,7 +47,9 @@ def registry_content_digest(details: RepositoryDetails) -> str:
         {
             "repo_root": details.repo_root,
             "name": details.name,
+            "kind": details.kind,
             "services": sorted(details.services),
+            "provides": sorted(details.provides),
             "datasources": sorted(details.datasources),
             "owns": sorted(details.owns),
             "exposed_paths": sorted(details.exposed_paths),
@@ -67,7 +69,9 @@ def to_repo_entry(details: RepositoryDetails) -> RepoEntry:
     """Project registry details to the router-facing inventory row."""
     return RepoEntry(
         repo_root=details.repo_root,
+        kind=details.kind,
         service_names=details.services,
+        provides=details.provides,
         datasource_ids=details.datasources,
         owns=details.owns,
         exposed_paths=details.exposed_paths,

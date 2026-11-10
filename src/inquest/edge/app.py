@@ -13,6 +13,7 @@ from inquest.edge.deps import EdgeServices
 from inquest.edge.enforcement import EnforcementMiddleware
 from inquest.edge.errors import register_exception_handlers
 from inquest.edge.operator_deps import BffServices, OperatorServices
+from inquest.edge.routes_agent_chat import router as agent_chat_router
 from inquest.edge.routes_bff import router as bff_router
 from inquest.edge.routes_gateway import router
 from inquest.edge.routes_operator import router as operator_router
@@ -36,8 +37,9 @@ def create_app(
     app.include_router(router)
     app.include_router(operator_router)
     app.include_router(bff_router)
+    app.include_router(agent_chat_router)
     logger.info(
         "edge app built routes=healthz,code.search,logs.search,catalog.capture,"
-        "evidence.retrieve,operator,bff"
+        "evidence.retrieve,operator,bff,agent-test"
     )
     return app

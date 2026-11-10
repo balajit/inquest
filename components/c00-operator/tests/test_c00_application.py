@@ -53,6 +53,39 @@ def test_validate_accepts_covered_union() -> None:
     asyncio.run(scenario())
 
 
+def test_validate_matches_services_case_insensitively() -> None:
+    """offers-service is served by OffersService: spelling never invents."""
+    repos = _Repos({"shop/checkout": ("OffersService",)})
+
+    async def scenario() -> None:
+        findings = await validate_application(_profile(services=("offers-service",)), repos)
+        assert [finding.code for finding in findings] == []
+
+    asyncio.run(scenario())
+
+
+def test_validate_derives_services_from_repos() -> None:
+    """Mined repo services satisfy the profile: nothing to restate."""
+    repos = _Repos({"shop/checkout": ("OffersService",)})
+
+    async def scenario() -> None:
+        findings = await validate_application(_profile(services=()), repos)
+        assert [finding.code for finding in findings] == []
+
+    asyncio.run(scenario())
+
+
+def test_validate_still_fails_when_nothing_known() -> None:
+    """No asserted services and no mined union is still an error."""
+    repos = _Repos({"shop/checkout": ()})
+
+    async def scenario() -> None:
+        findings = await validate_application(_profile(services=()), repos)
+        assert [finding.code for finding in findings] == ["no-services"]
+
+    asyncio.run(scenario())
+
+
 def test_validate_fails_invention() -> None:
     """Unknown repos and unserved services are errors, never warnings."""
     repos = _Repos({"shop/checkout": ("checkout-handler",)})
@@ -141,13 +174,14 @@ def _repo_row(
     root: str = "shop/checkout",
     schemas: dict[str, list[str]] | None = None,
     ignored: tuple[str, ...] = (),
+    datasources: tuple[str, ...] = ("billing",),
 ) -> RepositoryDetails:
     return onboard_repository(
         "acme-shop",
         root,
         root.split("/")[-1],
         ("checkout-handler",),
-        ("checkout",),
+        datasources,
         "",
         datasource_schemas=schemas or {},
         ignored_findings=ignored,
@@ -196,4 +230,32 @@ def test_validate_repo_datasources_skips_bad_bindings() -> None:
     findings = validate_repo_datasources(
         [{"datasource_id": ""}], {"shop/a": _repo_row("shop/a", {"db": ["public"]})}
     )
-    assert [finding.code for finding in findings] == ["unbound-datasource"]
+    assert [finding.code for finding in findings] == [
+        "unbound-datasource",
+        "unbound-datasource",
+    ]
+
+
+def test_validate_repo_datasources_checks_association_without_schemas() -> None:
+    """Schemas stay optional: a bound association with no claims passes clean."""
+    findings = validate_repo_datasources([_binding()], {"shop/a": _repo_row("shop/a")})
+    assert findings == ()
+
+
+def test_validate_repo_datasources_rejects_unbound_association() -> None:
+    """An associated-but-unknown datasource fails even with no schema claims."""
+    findings = validate_repo_datasources(
+        [_binding()], {"shop/a": _repo_row("shop/a", datasources=("ghost-db",))}
+    )
+    assert [(finding.code, finding.severity) for finding in findings] == [
+        ("unbound-datasource", "error")
+    ]
+
+
+def test_validate_repo_datasources_accepts_multiple_datasources() -> None:
+    """One repo may associate to several bound datasources, schemas optional."""
+    findings = validate_repo_datasources(
+        [_binding(), _binding(datasource_id="ledger")],
+        {"shop/a": _repo_row("shop/a", datasources=("billing", "ledger"))},
+    )
+    assert findings == ()

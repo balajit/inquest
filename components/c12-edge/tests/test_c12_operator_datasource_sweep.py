@@ -37,12 +37,19 @@ def _define(client: object, datasource_id: str) -> str:
 
 
 def _verify(client: object, base: str, datasource_id: str) -> dict[str, object]:
-    """Verify one definition; returns the read body including the sweep handle."""
+    """Verify one definition; returns the read body. Sweep is a separate submit."""
     verified = client.post(  # type: ignore[union-attr]
         f"{base}/verify", json={"datasource_id": datasource_id}
     )
     assert verified.status_code == 200, verified.text
     return verified.json()  # type: ignore[no-any-return]
+
+
+def _sweep(client: object, base: str, datasource_id: str, expect: int = 202) -> dict[str, object]:
+    """Submit one estate sweep; returns the run key at once."""
+    submitted = client.post(f"{base}/{datasource_id}/sweep")  # type: ignore[union-attr]
+    assert submitted.status_code == expect, submitted.text
+    return submitted.json()  # type: ignore[no-any-return]
 
 
 def _poll_sweep(client: object, run_id: str, tries: int = 200) -> dict[str, object]:
@@ -59,17 +66,18 @@ def _poll_sweep(client: object, run_id: str, tries: int = 200) -> dict[str, obje
     raise AssertionError("sweep never reached a terminal state")
 
 
-def test_verify_returns_sweep_handle_and_poll_reaches_done() -> None:
-    """Verify flips the flag and encloses a sweep handle; the poll reaches done."""
+def test_verify_then_sweep_submit_polls_to_done() -> None:
+    """Verify proves the connection; the sweep submit returns the run key at once."""
     client, _ = _bound_client(
         tenant_id="acme-billing", credential_name="db-readonly", datasource_id="billing-db"
     )
     base = _define(client, "billing-db")
     body = _verify(client, base, "billing-db")
     assert body["verified"] is True
-    handle = body["sweep_state"]
-    assert handle["state"] in ("running", "done")
+    assert body["sweep_state"]["state"] == "idle"
+    handle = _sweep(client, base, "billing-db")
     assert handle["run_id"] != ""
+    assert handle["state"] in ("running", "done")
     final = _poll_sweep(client, handle["run_id"])
     assert final["state"] == "done"
     assert final["progress"] == {"done": 2, "total": 2}
@@ -101,7 +109,7 @@ class _SlowCatalog:
 
 
 def test_second_trigger_returns_same_run() -> None:
-    """A verify while the sweep runs returns the existing run; one capture total."""
+    """A sweep submit while one runs returns the existing run; one capture total."""
     client, _ = _bound_client(
         tenant_id="acme-billing", credential_name="db-readonly", datasource_id="billing-db"
     )
@@ -115,15 +123,16 @@ def test_second_trigger_returns_same_run() -> None:
         checkout_root=services.checkout_root,
     )
     base = _define(client, "slow-db")
-    first = _verify(client, base, "slow-db")
-    second = _verify(client, base, "slow-db")
-    assert first["sweep_state"]["run_id"] != ""
-    assert second["sweep_state"]["run_id"] == first["sweep_state"]["run_id"]
-    final = _poll_sweep(client, first["sweep_state"]["run_id"])
+    _verify(client, base, "slow-db")
+    first = _sweep(client, base, "slow-db")
+    second = _sweep(client, base, "slow-db")
+    assert first["run_id"] != ""
+    assert second["run_id"] == first["run_id"]
+    final = _poll_sweep(client, first["run_id"])
     assert final["state"] == "done"
-    third = _verify(client, base, "slow-db")
-    assert third["sweep_state"]["run_id"] != first["sweep_state"]["run_id"]
-    _poll_sweep(client, third["sweep_state"]["run_id"])
+    third = _sweep(client, base, "slow-db")
+    assert third["run_id"] != first["run_id"]
+    _poll_sweep(client, third["run_id"])
     assert slow.calls == 2
 
 
@@ -151,13 +160,35 @@ def test_failed_sweep_leaves_verified_true() -> None:
     base = _define(client, "brittle-db")
     body = _verify(client, base, "brittle-db")
     assert body["verified"] is True
-    final = _poll_sweep(client, body["sweep_state"]["run_id"])
+    handle = _sweep(client, base, "brittle-db")
+    final = _poll_sweep(client, handle["run_id"])
     assert final["state"] == "failed"
     assert final["detail"] == "catalog capture failed"
     fetched = client.get(f"{base}/brittle-db")
     assert fetched.status_code == 200, fetched.text
     assert fetched.json()["verified"] is True
     assert fetched.json()["sweep_state"]["state"] == "failed"
+
+
+def test_sweep_submit_refuses_unverified_datasource() -> None:
+    """Sweep without a passing verify refuses instead of burning a reflection."""
+    client, _ = _bound_client(
+        tenant_id="acme-billing", credential_name="db-readonly", datasource_id="billing-db"
+    )
+    base = _define(client, "fresh-db")
+    refused = client.post(f"{base}/fresh-db/sweep")
+    assert refused.status_code == 400
+    assert "not verified" in refused.json()["error"]
+
+
+def test_sweep_submit_unknown_datasource_is_404() -> None:
+    """Sweep of an undefined datasource 404s naming it."""
+    client, _ = _bound_client(
+        tenant_id="acme-billing", credential_name="db-readonly", datasource_id="billing-db"
+    )
+    base = _define(client, "billing-db")
+    ghost = client.post(f"{base}/ghost-db/sweep")
+    assert ghost.status_code == 404
 
 
 def test_sweep_poll_is_tenant_scoped() -> None:
@@ -170,8 +201,8 @@ def test_sweep_poll_is_tenant_scoped() -> None:
     assert idle.status_code == 200, idle.text
     assert idle.json()["sweep_state"]["state"] == "idle"
     assert idle.json()["sweep_state"]["run_id"] == ""
-    body = _verify(client, base, "scoped-db")
-    run_id = body["sweep_state"]["run_id"]
+    _verify(client, base, "scoped-db")
+    run_id = _sweep(client, base, "scoped-db")["run_id"]
     created = client.post(
         "/v1/operator/op-1/tenants", json={"entered": "other", "display_name": "Other"}
     )
@@ -287,6 +318,86 @@ def test_superseded_run_keeps_reason_on_late_completion() -> None:
     state, detail = asyncio.run(_drive())
     assert state == "failed"
     assert detail == "sweep superseded by datasource change"
+
+
+class _RecordingCatalog:
+    """Catalog double that keeps the last request and answers one table."""
+
+    def __init__(self) -> None:
+        self.request: DatabaseCatalogRequest | None = None
+
+    async def capture(self, request: DatabaseCatalogRequest) -> DatabaseCatalogResult:
+        """Record the request; answer one table in the requested namespace."""
+        self.request = request
+        schema = request.source.namespace or "billing"
+        table = TableSchema(
+            table_ref=TableRef(datasource_id="scoped-db", schema_name=schema, table_name="orders")
+        )
+        return DatabaseCatalogResult(
+            tables=(table,), dialect=request.source.dialect, reflected_at=datetime.now(UTC)
+        )
+
+
+def test_scoped_sweep_issues_grant_and_namespaces_capture() -> None:
+    """One approved schema becomes the capture namespace plus a lapsing grant."""
+    from tests.doubles import AllowAllGrants
+
+    client, _ = _bound_client(
+        tenant_id="acme-billing", credential_name="db-readonly", datasource_id="scoped-db"
+    )
+    issued = AllowAllGrants()
+    recording = _RecordingCatalog()
+    services = client.app.state.services
+    client.app.state.services = EdgeServices(
+        code_search=services.code_search,
+        log_search=services.log_search,
+        catalog=recording,
+        evidence=services.evidence,
+        checkout_root=services.checkout_root,
+        grants=issued,
+    )
+    base = _define(client, "scoped-db")
+    _verify(client, base, "scoped-db")
+    handle = _sweep(client, base, "scoped-db")
+    assert issued.issued != []
+    grant = issued.issued[0]
+    assert grant.capability == "db.read"
+    assert grant.datasource_id == "scoped-db"
+    assert grant.resource == "*"
+    assert grant.valid_until is not None
+    assert recording.request is not None
+    assert recording.request.source.namespace == "billing"
+    final = _poll_sweep(client, handle["run_id"])
+    assert final["state"] == "done"
+
+
+def test_unscoped_sweep_issues_no_grant() -> None:
+    """A row with no approved scope gets no grant; the gate decides as before."""
+    from tests.doubles import AllowAllGrants
+
+    client, _ = _bound_client(
+        tenant_id="acme-billing", credential_name="db-readonly", datasource_id="bare-db"
+    )
+    issued = AllowAllGrants()
+    services = client.app.state.services
+    client.app.state.services = EdgeServices(
+        code_search=services.code_search,
+        log_search=services.log_search,
+        catalog=services.catalog,
+        evidence=services.evidence,
+        checkout_root=services.checkout_root,
+        grants=issued,
+    )
+    created = client.post(
+        "/v1/operator/op-1/tenants/acme-billing/datasources",
+        json={"datasource_id": "bare-db", "credential": "db-readonly"},
+    )
+    assert created.status_code == 201, created.text
+    _verify(client, "/v1/operator/op-1/tenants/acme-billing/datasources", "bare-db")
+    handle = _sweep(client, "/v1/operator/op-1/tenants/acme-billing/datasources", "bare-db")
+    assert issued.issued == []
+    final = _poll_sweep(client, handle["run_id"])
+    assert final["state"] == "done"
 
 
 def test_completed_sweep_records_owners_and_outcomes() -> None:

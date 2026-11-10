@@ -15,7 +15,7 @@ Acceptance:
 - [ ] The propose surface lists visible tables plus refused tables with reasons; approved scopes stay bare names matched case-insensitively against qualified catalog names.
 - [ ] Read-hot and update-hot claims never derive from row counts; the design states the observable source for each hot type.
 - [ ] A banked template planned against an older structure still runs when every referenced table resolves under current grants; hash mismatch alone never refuses a pull, and every execution records the structure hash it ran against.
-- [ ] A passing verify returns `verified=true` plus a sweep handle in one response; a second trigger while the sweep runs returns the same run; a failed sweep leaves `verified` true with the run marked failed and reasoned.
+- [ ] A passing verify returns `verified=true` with no sweep started; a separate sweep submit returns the run key at once with 202 and a second submit while it runs returns the same run; a failed sweep leaves `verified` true with the run marked failed and reasoned.
 - [ ] The poller captures one raw sample per table per hourly tick into the stats table and folds the snapshot windows in the same transaction; unenrolled, disabled, and running-sweep datasources are skipped; samples older than the retention window are janitor-deleted.
 - [ ] Routing grounds frame references on live-verified table presence and flags repos whose claimed owns are absent from the sweep; activity breaks name-overlap ties, and cold tables are consulted later, never excluded.
 - [ ] A time-bounded question plans against recent partitions rather than full tables where a partition scheme exists.

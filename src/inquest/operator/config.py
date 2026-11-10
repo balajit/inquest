@@ -30,7 +30,7 @@ class OperatorConfig(InquestBaseSettings):
     )
     session_secret: SecretStr | None = Field(
         default=None,
-        description="HMAC key for session/pre-auth tickets. Ephemeral per boot when unset.",
+        description="HMAC key for session/pre-auth tickets. Required; serve fails fast when unset.",
     )
     session_ttl_s: int = Field(
         default=28800, ge=60, description="Session cookie lifetime in seconds."

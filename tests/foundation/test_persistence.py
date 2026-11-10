@@ -16,6 +16,13 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+import inquest.intake.persistence.models  # noqa: F401
+import inquest.operator.persistence.models  # noqa: F401
+import inquest.profiles.persistence.models  # noqa: F401
+import inquest.reasoning.persistence.models  # noqa: F401
+import inquest.registry.persistence.models  # noqa: F401
+import inquest.routing.persistence.models  # noqa: F401
+import inquest.runtime.persistence.models  # noqa: F401
 from inquest.foundation.persistence import (
     SET_TENANT_SQL,
     DatabaseName,
@@ -72,6 +79,8 @@ def test_bases_split_chains() -> None:
         "profile_change",
         "profile_repo_candidate",
         "tenant_datasource",
+        "datasource_sweep_run",
+        "repo_clone_run",
     }
     assert set(InvestigationsBase.metadata.tables) == {
         "outbox",
@@ -171,6 +180,21 @@ def _chain_config(chain: str, monkeypatch: pytest.MonkeyPatch) -> Config:
 
 
 @pytest.mark.parametrize("chain", ["metadata", "investigations"])
+def test_migration_chain_configs_resolve_both_roots(
+    chain: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both chains resolve to a script root with env plus versions."""
+    from inquest.foundation.persistence.migration import chain_config
+
+    cfg = chain_config(chain)
+    root = Path(cfg.get_main_option("script_location") or "")
+    assert (root / "env.py").is_file()
+    assert list((root / "versions").glob("*.py"))
+    with pytest.raises(ValueError, match="unknown migration chain"):
+        chain_config("ghost")
+
+
+@pytest.mark.parametrize("chain", ["metadata", "investigations"])
 def test_migration_chain_offline_round_trip(
     chain: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -205,8 +229,14 @@ def test_migration_chain_offline_round_trip(
         assert "ADD COLUMN WINDOWS" in upgrade_sql
         assert "ADD COLUMN TREND_OUTCOMES" in upgrade_sql
         assert "DROP TABLE DATASOURCE_TABLE_STATS" in downgrade_sql
+        assert "ADD COLUMN KIND" in upgrade_sql
+        assert "ADD COLUMN PROVIDES" in upgrade_sql
     if chain == "metadata":
         assert "ADD COLUMN STATS_POLLING_DISABLED" in upgrade_sql
+        assert "CREATE TABLE DATASOURCE_SWEEP_RUN" in upgrade_sql
+        assert "CREATE TABLE REPO_CLONE_RUN" in upgrade_sql
+        assert "DROP TABLE REPO_CLONE_RUN" in downgrade_sql
+        assert "DROP TABLE DATASOURCE_SWEEP_RUN" in downgrade_sql
 
 
 @pytest.mark.asyncio

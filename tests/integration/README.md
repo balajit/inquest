@@ -36,6 +36,7 @@ a finding to chase, not background noise.
 | `test_evidence_triage_shopboot.py` | real | bootable Spring Boot stack (own PG + ES + app) | shared staging state |
 | `test_evidence_triage_shopboot_mcp.py` | real | shopboot stack + Crystal postgres-mcp sidecars (stdio and SSE) | shared staging state |
 | `test_reasoning_turn_live.py` | real | shopboot stack + Crystal stdio, loop drives six scripted turns | shared staging state |
+| `test_operator_onboarding.py` | real | scratch PG databases (meta/inv/ds, created + dropped) plus real git checkout via clone double | db credential backend (in-memory Bao double), GitHub (clone double) |
 | `test_failure_paths.py` | real | unreachable ports, denied grants, malformed bodies | — |
 
 Rules that keep this suite honest as it grows:

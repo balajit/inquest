@@ -126,10 +126,15 @@ def test_entity_table_and_columns_bind() -> None:
 
 
 def test_bare_entity_uses_class_name() -> None:
-    """@Entity without @Table binds the JPA default: the entity name."""
+    """@Entity without @Table binds the JPA default: the entity name.
+
+    Bare persistent fields emit implicit columns resolved later by the
+    naming chain, so the table finding is joined by an empty-column one.
+    """
     result = _extract({"model/Ledger.java": _BARE_ENTITY})
-    assert [(item.kind, item.table) for item in result.findings] == [
-        (DbMappingKind.ENTITY_TABLE, "Ledger")
+    assert [(item.kind, item.table, item.column) for item in result.findings] == [
+        (DbMappingKind.ENTITY_TABLE, "Ledger", ""),
+        (DbMappingKind.ENTITY_COLUMN, "Ledger", ""),
     ]
 
 

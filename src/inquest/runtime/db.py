@@ -17,6 +17,7 @@ ports, capture orchestration, and the shared error taxonomy.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from collections.abc import Callable, Sequence
@@ -24,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from datetime import UTC, datetime
 from enum import StrEnum
+from time import monotonic
 from typing import Protocol, runtime_checkable
 from urllib.parse import parse_qsl, urlparse
 
@@ -405,7 +407,7 @@ class DatabaseCatalogRequest(BaseModel):
             "selects every same-name schema, case-insensitively."
         ),
     )
-    max_tables: int = Field(default=500, ge=1, description="Ceiling on returned tables.")
+    max_tables: int = Field(default=2000, ge=1, description="Ceiling on returned tables.")
     max_age_s: float | None = Field(
         default=None, description="Reuse a snapshot newer than this. None always rescans."
     )
@@ -1064,6 +1066,104 @@ async def _reflect_postgres(
         await engine.dispose()
 
 
+def _quote_ident(value: str) -> str:
+    """Quote one Postgres identifier. Embedded quotes double, never dropped."""
+    return '"' + value.replace('"', '""') + '"'
+
+
+@traced("runtime.db.postgres_counts")
+@timed("runtime.db.postgres_counts")
+async def reflect_postgres_counts(
+    source: DatasourceRef,
+    keys: Sequence[str],
+    *,
+    count_timeout_s: float,
+    count_budget_s: float,
+    connect_timeout_s: float = 30.0,
+) -> list[ReflectedTable]:
+    """Count Postgres tables with per-table and global budgets. Engine per call.
+
+    Each key is a qualified ``schema.table`` or bare table name. A table that
+    exhausts its slice reports TIMEOUT with no count; later tables report
+    TIMEOUT once the global budget is spent. Auth and connectivity failures
+    raise through map_db_error at the caller, never as per-table outcomes.
+    """
+    logger.debug(
+        "postgres counts requested datasource_id=%s tables=%d",
+        source.datasource_id,
+        len(keys),
+    )
+    engine = create_async_engine(
+        source.dsn.get_secret_value(),
+        poolclass=NullPool,
+        connect_args={"timeout": connect_timeout_s},
+    )
+    reflected: list[ReflectedTable] = []
+    deadline = monotonic() + count_budget_s
+    try:
+        async with engine.connect() as conn:
+            for key in keys:
+                schema, name = split_table_name(key)
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    reflected.append(
+                        ReflectedTable(
+                            name=name,
+                            schema_name=schema,
+                            row_count=None,
+                            outcome=TableOutcome.TIMEOUT,
+                        )
+                    )
+                    continue
+                table_sql = (
+                    f"{_quote_ident(schema)}.{_quote_ident(name)}" if schema else _quote_ident(name)
+                )
+                eff = min(count_timeout_s, remaining)
+                try:
+                    value = await asyncio.wait_for(
+                        conn.scalar(text(f"SELECT COUNT(*) FROM {table_sql}")),
+                        timeout=eff,
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        "postgres count timed out datasource_id=%s table=%s",
+                        source.datasource_id,
+                        key,
+                        exc_info=True,
+                    )
+                    reflected.append(
+                        ReflectedTable(
+                            name=name,
+                            schema_name=schema,
+                            row_count=None,
+                            outcome=TableOutcome.TIMEOUT,
+                        )
+                    )
+                    continue
+                if value is None:
+                    reflected.append(
+                        ReflectedTable(
+                            name=name,
+                            schema_name=schema,
+                            row_count=None,
+                            outcome=TableOutcome.TIMEOUT,
+                        )
+                    )
+                    continue
+                reflected.append(
+                    ReflectedTable(name=name, schema_name=schema, row_count=int(value))
+                )
+    finally:
+        await engine.dispose()
+    logger.info(
+        "postgres counts completed datasource_id=%s tables=%d counted=%d",
+        source.datasource_id,
+        len(reflected),
+        sum(1 for table in reflected if table.row_count is not None),
+    )
+    return reflected
+
+
 class InMemoryCatalogStore:
     """Snapshot seam over a map. Unit tests and fakes; no I/O."""
 
@@ -1578,6 +1678,7 @@ __all__ = [
     "fingerprint_tables",
     "map_db_error",
     "qualified_key",
+    "reflect_postgres_counts",
     "reflect_to_tables",
     "resolve_datasource_ref",
     "run_select_one",

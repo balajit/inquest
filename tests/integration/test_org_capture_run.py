@@ -121,7 +121,7 @@ def test_org_run_clones_records_and_transfers(
 
     async def scenario() -> tuple[object, ...]:
         await applications.put(ApplicationProfile(tenant_id="it-org", name="shop", orgs=("acme",)))
-        run = start_run_record("it-org", "shop", "acme", "")
+        run = start_run_record("it-org", "shop", "acme", "", "it-op")
         # Local paths are not clonable as https URLs, so clone by path here
         # while the route layer keeps building https remotes for the provider.
         from inquest.operator import org_capture as capture_mod
@@ -171,4 +171,4 @@ def test_org_run_clones_records_and_transfers(
     assert stored.evidence["provisional"] is True
     assert stored.evidence["remote_id"] == "8"
     assert stored.evidence["display_root"] == "acme/ledger"
-    assert (tmp_path / "checkouts" / "it-org" / "acme" / "ledger").is_dir()
+    assert (tmp_path / "checkouts" / "it-op" / "it-org" / "acme" / "ledger").is_dir()

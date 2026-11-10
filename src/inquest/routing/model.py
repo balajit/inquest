@@ -27,11 +27,17 @@ class RepoEntry(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     repo_root: str = Field(min_length=1, description="Checkout anchor.")
+    kind: Literal["service", "library"] = Field(
+        default="library", description="Library unless a hosted service is proven."
+    )
     service_names: tuple[str, ...] = Field(
-        min_length=1, description="Services hosted here; usually one."
+        default=(), description="Services hosted here; empty is proven-empty, never missing."
+    )
+    provides: tuple[str, ...] = Field(
+        default=(), description="Library coordinates (group:artifact, npm name, module path)."
     )
     datasource_ids: tuple[str, ...] = Field(
-        min_length=1, description="Gateway scope keys for those services."
+        default=(), description="Gateway scope keys for those services; empty is proven-empty."
     )
     owns: tuple[str, ...] = Field(
         default=(), description="Owned nouns: tables, queues, API prefixes."

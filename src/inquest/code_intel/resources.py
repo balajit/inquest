@@ -70,6 +70,153 @@ _JNDI_ATTR_RE = re.compile(r'jndi-name\s*=\s*"([^"]+)"')
 """jee:jndi-lookup attributes in Spring XML. Names only, never credentials."""
 
 
+def _strip_userinfo(url: str) -> str:
+    """Drop user:pass@ from a URL. Credentials never leave this module."""
+    lowered = url.strip()
+    scheme, separator, rest = lowered.partition("://")
+    if not separator or "@" not in rest.split("?", 1)[0].split("/", 1)[0]:
+        return lowered
+    hostpart, _, _ = rest.partition("@")
+    return f"{scheme}://{rest[len(hostpart) + 1 :]}"
+
+
+class HostEndpoint(BaseModel):
+    """One declared host. TCPS vs TCP decides whether the connection works."""
+
+    model_config = ConfigDict(frozen=True)
+
+    host: str = Field(description="Hostname or IP; never a credential.")
+    port: str = Field(default="", description="Declared port; empty when absent.")
+    protocol: str = Field(default="", description="Uppercase TNS protocol; empty when unknown.")
+
+
+class JdbcUrl(BaseModel):
+    """One parsed JDBC URL. Multi-host descriptors keep every host.
+
+    hosts preserve declaration order with their protocols; failover and
+    load_balance mirror the TNS flags (False when absent).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: str = Field(description="Datasource kind; other when unrecognized.")
+    hosts: tuple[HostEndpoint, ...] = Field(default=(), description="Declared endpoints.")
+    database: str = Field(default="", description="Service name, SID, or path database.")
+    failover: bool = Field(default=False, description="TNS FAILOVER flag.")
+    load_balance: bool = Field(default=False, description="TNS LOAD_BALANCE flag.")
+
+
+def _endpoint(host: str, port: str, protocol: str = "") -> HostEndpoint | None:
+    """One endpoint, or None when the host is blank."""
+    name = (host or "").strip()
+    if not name:
+        return None
+    return HostEndpoint(
+        host=name, port=(port or "").strip(), protocol=(protocol or "").strip().upper()
+    )
+
+
+_ADDRESS_RE = re.compile(
+    r"\(\s*ADDRESS\s*=\s*\(\s*PROTOCOL\s*=\s*([^)]+?)\s*\)"
+    r"\(\s*HOST\s*=\s*([^)]+?)\s*\)"
+    r"(?:\(\s*PORT\s*=\s*([^)]+?)\s*\))?",
+    re.IGNORECASE,
+)
+_SERVICE_RE = re.compile(r"\(\s*SERVICE_NAME\s*=\s*([^)]+?)\s*\)", re.IGNORECASE)
+_SID_RE = re.compile(r"(?<!\w)\(\s*SID\s*=\s*([^)]+?)\s*\)", re.IGNORECASE)
+_FLAG_RE_TEMPLATE = r"\(\s*{name}\s*=\s*(on|true|yes)\s*\)"
+
+
+def _tns_flag(descriptor: str, name: str) -> bool:
+    """True when the TNS flag is explicitly enabled."""
+    return re.search(_FLAG_RE_TEMPLATE.format(name=name), descriptor, re.IGNORECASE) is not None
+
+
+def _parse_oracle_descriptor(descriptor: str) -> JdbcUrl:
+    """Full TNS descriptor: every ADDRESS, service name or SID, both flags."""
+    parsed: list[HostEndpoint] = []
+    for match in _ADDRESS_RE.findall(descriptor):
+        protocol = match[0] if len(match) > 0 else ""
+        host = match[1] if len(match) > 1 else ""
+        port = match[2] if len(match) > 2 else ""
+        endpoint = _endpoint(host, port, protocol)
+        if endpoint is not None:
+            parsed.append(endpoint)
+    service = _SERVICE_RE.search(descriptor)
+    database = service.group(1).strip() if service else ""
+    if not database:
+        sid = _SID_RE.search(descriptor)
+        database = sid.group(1).strip() if sid else ""
+    return JdbcUrl(
+        kind="oracle",
+        hosts=tuple(parsed),
+        database=database,
+        failover=_tns_flag(descriptor, "FAILOVER"),
+        load_balance=_tns_flag(descriptor, "LOAD_BALANCE"),
+    )
+
+
+def parse_jdbc_url(url: str) -> JdbcUrl:
+    """Split a JDBC URL into kind, hosts, database, and TNS flags.
+
+    Credentials are stripped before parsing and never returned. TNS-style
+    Oracle descriptors (single DESCRIPTION or DESCRIPTION_LIST) keep every
+    declared host; anything unrecognized reads as kind other with no hosts.
+    """
+    text = _strip_userinfo(url or "")
+    lowered = text.lower()
+    if lowered.startswith("jdbc:oracle:thin:@"):
+        descriptor = text[len("jdbc:oracle:thin:@") :].strip()
+        descriptor = descriptor[descriptor.find("(") :] if "(" in descriptor else descriptor
+        if descriptor.startswith("("):
+            return _parse_oracle_descriptor(descriptor)
+        tail = descriptor[descriptor.find("@") + 1 :] if "@" in descriptor else descriptor
+        tail = tail.split("?", 1)[0]
+        if "//" in tail:
+            tail = tail.split("//", 1)[1]
+        host, _, database = tail.partition("/")
+        database, _, _ = database.partition(":")
+        parts = host.split(":", 1)
+        name = parts[0].strip()
+        port = parts[1].strip() if len(parts) > 1 else ""
+        endpoint = _endpoint(name, port)
+        return JdbcUrl(
+            kind="oracle",
+            hosts=(endpoint,) if endpoint is not None else (),
+            database=database.strip(),
+        )
+    for prefix, kind in _DATASOURCE_SCHEMES:
+        if lowered.startswith(prefix):
+            rest = text[len(prefix) :].lstrip("/")
+            host, _, path = rest.partition("/")
+            segments = path.split(";")
+            database = segments[0].split("?", 1)[0]
+            for segment in segments[1:]:
+                key, _, value = segment.partition("=")
+                if key.strip().lower() == "databasename" and value.strip():
+                    database = value.strip()
+                    break
+            parts = host.split(";", 1)[0].split(":", 1)
+            name = parts[0].strip()
+            port = parts[1].strip() if len(parts) > 1 else ""
+            endpoint = _endpoint(name, port)
+            return JdbcUrl(
+                kind=kind,
+                hosts=(endpoint,) if endpoint is not None else (),
+                database=database.split("?", 1)[0].strip(),
+            )
+    return JdbcUrl(kind="other")
+
+
+def kind_for_driver(class_name: str) -> str:
+    """Datasource kind for a driver class. Empty when unknown."""
+    lowered = (class_name or "").lower()
+    for needle, kind in _DATASOURCE_DRIVERS:
+        if needle in lowered:
+            return kind
+    return ""
+
+
 def find_jndi_lookups(text: str) -> tuple[str, ...]:
     """JNDI names from Spring XML. Sorted, deduped, bounded by the caller."""
     return tuple(sorted({name.strip() for name in _JNDI_ATTR_RE.findall(text) if name.strip()}))
@@ -295,10 +442,15 @@ __all__ = [
     "CodeConfigDocument",
     "ConfigEntry",
     "DatasourceFinding",
+    "HostEndpoint",
+    "JdbcUrl",
     "SUPPORTS",
     "detect_datasources",
+    "find_jndi_lookups",
+    "kind_for_driver",
     "merge_configs",
     "order_configs",
+    "parse_jdbc_url",
     "parse_properties",
     "parse_yaml",
     "redact_value",

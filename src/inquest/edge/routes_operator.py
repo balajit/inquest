@@ -10,7 +10,8 @@ key stay global; writes and listings are operator-scoped.
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -25,16 +26,20 @@ from inquest.code_intel.java.db_mapping import (
     JavaDbMappingRequest,
     extract_java_mappings,
 )
+from inquest.code_intel.java.entity_binding import EntityBindingRequest, bind_entity_tables
 from inquest.code_intel.model import RevisionScope
 from inquest.code_intel.python.db_mapping import (
     PythonDbMappingDocument,
     PythonDbMappingRequest,
     extract_python_mappings,
 )
+from inquest.code_intel.route_signals import has_route_signal
 from inquest.code_intel.service_names import extract_service_names
+from inquest.code_intel.spring.datasources import extract_named_datasources
 from inquest.code_intel.tables import (
     CodeTableLinkRequest,
     CodeTableLinkService,
+    KeyTableRank,
     rank_key_tables,
 )
 from inquest.edge.deps import require_services
@@ -50,6 +55,9 @@ from inquest.edge.models_bff import (
     SetLocalDisabledBody,
 )
 from inquest.edge.models_operator import (
+    AdoptBlock,
+    AdoptBody,
+    AdoptReport,
     ApplicationSaveResult,
     ApproveDatasourceBody,
     CandidateRead,
@@ -59,6 +67,8 @@ from inquest.edge.models_operator import (
     CreateTenantBody,
     CreateUserBody,
     CredentialSummary,
+    DatasourceSignalRead,
+    DatasourceSignalsReport,
     EnsureOperatorBody,
     GrantMembershipBody,
     InventoryOrg,
@@ -80,8 +90,10 @@ from inquest.edge.models_operator import (
     PatchUserBody,
     ProcessBody,
     ProposeDatasourceBody,
+    RecomputeReport,
     ResolveSessionBody,
     RevokeMembershipBody,
+    SampleResult,
     ScanRepoBody,
     ScanReport,
     SchemaMapProposal,
@@ -120,7 +132,13 @@ from inquest.operator.credentials import (
     receive_database_credential,
     receive_token,
 )
-from inquest.operator.datasources import TenantDatasource
+from inquest.operator.datasources import (
+    TenantDatasource,
+    ensure_catalog_entries,
+    ensure_named_entries,
+    resolve_connection,
+    resolve_dsn,
+)
 from inquest.operator.github import GitHubClient, GitHubError
 from inquest.operator.model import (
     AccessReason,
@@ -144,8 +162,10 @@ from inquest.operator.org_capture import (
     start_run_record,
     sweep_ephemeral_checkouts,
 )
+from inquest.operator.poller import PollerDeps, PollTarget, sample_target
 from inquest.operator.sso import check_sso_config
 from inquest.operator.sweep import (
+    DatasourceSweepRun,
     cancel_sweep,
     configuration_key,
     get_sweep_run,
@@ -154,9 +174,17 @@ from inquest.operator.sweep import (
     start_sweep_record,
     sweep_summary_for,
 )
+from inquest.profiles.grants import Grant
 from inquest.profiles.probes import ProbeStatus
 from inquest.registry.assembly import onboard_repository
 from inquest.registry.model import RepositoryDetails
+from inquest.registry.resolve import (
+    mark_adopted,
+    partition_adoptable,
+    refresh_kind,
+    refresh_provisional_row,
+    resolve_registry,
+)
 from inquest.runtime.checkout import read_checkout
 from inquest.runtime.clone_lock import CloneBusy, hold_clone_lock
 from inquest.runtime.db import (
@@ -164,13 +192,13 @@ from inquest.runtime.db import (
     DatabaseDialect,
     DatasourceRef,
     StoredCatalog,
-    dsn_connection_metadata,
 )
 from inquest.runtime.git_clone import (
     CloneAuthFailed,
     CloneFailed,
     ClonePort,
     CloneTimeout,
+    checkout_dir,
     clone_base,
     read_revision,
 )
@@ -609,6 +637,10 @@ _DSN_DIALECTS = {
     "oracle+oracledb": DatabaseDialect.ORACLE,
 }
 """Closed DSN scheme vocabulary. Bare schemes refuse: the driver must be explicit."""
+
+_SWEEP_GRANT_TTL_HOURS = 24
+"""Sweep grant lifespan. The submit-time db.read grant lapses on its own; the
+DB user's own privileges stay the outer boundary while it lives."""
 
 
 async def _probe_database_dsn(
@@ -1098,7 +1130,9 @@ async def process_candidates(
     if not claimed:
         raise HTTPException(status_code=400, detail="nothing selected to process")
     orgs = sorted({row.org for row in claimed})
-    run = start_run_record(tenant_id, name, orgs[0] if len(orgs) == 1 else "", profile.credential)
+    run = start_run_record(
+        tenant_id, name, orgs[0] if len(orgs) == 1 else "", profile.credential, operator_id
+    )
     known: dict[str, list[str]] = {}
     for catalog_row in await services.datasources.list_for_tenant(tenant_id):
         known.setdefault(catalog_row.datasource_id, list(catalog_row.schemas))
@@ -1120,6 +1154,7 @@ async def process_candidates(
                 candidates=services.candidates,
                 applications=services.applications,
                 known_datasources=known,
+                catalog=services.datasources,
             )
         except asyncio.CancelledError:
             run.state = "refused"
@@ -1184,6 +1219,54 @@ async def list_tenant_datasources(
     return [_datasource_read(row) for row in await services.datasources.list_for_tenant(tenant_id)]
 
 
+@router.get(
+    "/{operator_id}/tenants/{tenant_id}/datasources/signals",
+    response_model=DatasourceSignalsReport,
+)
+@traced("edge.operator.datasource.signals")
+@timed("edge.operator.datasource.signals")
+async def datasource_signals(
+    request: Request, operator_id: str, tenant_id: str
+) -> DatasourceSignalsReport:
+    """Live liveness per datasource for the operator display. Members read.
+
+    The same shared reader the agent loop consumes, over the same knowledge
+    base — the display and the consult order cannot disagree. Absent rows
+    read unsigned; an unwired reader degrades to empty with a loud log.
+    """
+    await _may_use_tenant(request, operator_id, tenant_id, admin=False)
+    services = require_operator_services(request)
+    tenant = await services.tenants.get(tenant_id)
+    if tenant is None or tenant.operator_id != operator_id:
+        raise HTTPException(status_code=404, detail=f"unknown tenant: {tenant_id}")
+    reader = require_services(request).datasource_signals
+    if reader is None:
+        logger.warning(
+            "datasource signals unread tenant_id=%s reason=%s",
+            tenant_id,
+            "no-datasource-signals-reader",
+        )
+        return DatasourceSignalsReport(tenant_id=tenant_id, signals=[])
+    known = await reader.signals_for_tenant(tenant_id)
+    rows = []
+    for datasource_id, signals in sorted(known.items()):
+        reasons = []
+        if signals.verified:
+            reasons.append("verified")
+        if signals.hot:
+            reasons.append("hot")
+        rows.append(
+            DatasourceSignalRead(
+                datasource_id=datasource_id,
+                verified=signals.verified,
+                hot=signals.hot,
+                reasons=reasons,
+            )
+        )
+    logger.info("tenant datasource signals read tenant_id=%s datasources=%d", tenant_id, len(rows))
+    return DatasourceSignalsReport(tenant_id=tenant_id, signals=rows)
+
+
 @router.post(
     "/{operator_id}/tenants/{tenant_id}/datasources",
     response_model=TenantDatasourceRead,
@@ -1215,6 +1298,10 @@ async def create_tenant_datasource(
             datasource_id=datasource_id,
             dialect=dialect.value,
             credential=credential,
+            host=(body.host or "").strip(),
+            port=(body.port or "").strip(),
+            database=(body.database or "").strip(),
+            tcps=bool(body.tcps),
             schemas=tuple(sorted({item.strip() for item in (body.schemas or []) if item.strip()})),
             tables=tuple(sorted({item.strip() for item in (body.tables or []) if item.strip()})),
             verified=False,
@@ -1277,7 +1364,7 @@ async def get_tenant_datasource_connection(
     plaintext = await services.credentials.fetch_plaintext(tenant_id, stored.credential)
     if plaintext is None:
         raise HTTPException(status_code=404, detail=f"unknown credential: {stored.credential}")
-    metadata = dsn_connection_metadata(plaintext.decode("utf-8", errors="replace"))
+    metadata = resolve_connection(stored, plaintext)
     if metadata is None:
         raise HTTPException(status_code=422, detail="stored connection string is unreadable")
     host, port, database, tcps = metadata
@@ -1325,6 +1412,10 @@ async def patch_tenant_datasource(
                         None if body.dialect is None else _datasource_dialect(body.dialect).value
                     ),
                     "credential": (None if body.credential is None else body.credential.strip()),
+                    "host": None if body.host is None else body.host.strip(),
+                    "port": None if body.port is None else body.port.strip(),
+                    "database": None if body.database is None else body.database.strip(),
+                    "tcps": body.tcps,
                     "schemas": (
                         None
                         if body.schemas is None
@@ -1417,9 +1508,9 @@ async def verify_tenant_datasource(
 
     A test connection opens a direct, throwaway connection: no pooled
     checkout, no snapshot read or write. Only a PASS flips the flag. The
-    estate sweep follows in the background: unscoped reflection over every
-    visible owner, supervised with a visible handle. A failed sweep never
-    un-verifies the proven connection.
+    estate sweep is a separate submit: POST the sweep route to start
+    reflection and poll its run key. A failed sweep never un-verifies the
+    proven connection.
     """
     await _may_use_tenant(request, operator_id, tenant_id, admin=True)
     services = require_operator_services(request)
@@ -1434,7 +1525,13 @@ async def verify_tenant_datasource(
     plaintext = await services.credentials.fetch_plaintext(tenant_id, stored.credential)
     if plaintext is None:
         raise HTTPException(status_code=404, detail=f"unknown credential: {stored.credential}")
-    dsn = SecretStr(plaintext.decode("utf-8", errors="replace"))
+    resolved = resolve_dsn(stored, plaintext)
+    if resolved is None:
+        raise HTTPException(
+            status_code=400,
+            detail="datasource endpoint needs a host and a credential login",
+        )
+    dsn = SecretStr(resolved.decode("utf-8", errors="replace"))
     try:
         await require_db_probe(request)(
             dsn,
@@ -1465,62 +1562,16 @@ async def verify_tenant_datasource(
             tenant_id,
             stored.datasource_id,
         )
-    catalog = require_services(request).catalog
-    sweep_request = DatabaseCatalogRequest(
-        tenant_id=tenant_id,
-        source=DatasourceRef(
-            datasource_id=stored.datasource_id,
-            dialect=DatabaseDialect(stored.dialect),
-            dsn=dsn,
-        ),
-        force_refresh=True,
-        include_counts=True,
-    )
-    sweep_key = configuration_key(sweep_request)
-    run, fresh = start_sweep_record(tenant_id, stored.datasource_id, sweep_key)
-
-    async def _supervised() -> None:
-        try:
-            await run_datasource_sweep(run=run, catalog=catalog, request=sweep_request)
-        except Exception:
-            logger.exception(
-                "datasource sweep task failed tenant_id=%s datasource_id=%s run_id=%s",
-                tenant_id,
-                stored.datasource_id,
-                run.run_id,
-            )
-
-    if fresh:
-        task = asyncio.create_task(_supervised())
-        register_sweep_task(run.run_id, task)
-        task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
     logger.info(
-        "tenant datasource verified tenant_id=%s datasource_id=%s run_id=%s",
+        "tenant datasource verified tenant_id=%s datasource_id=%s",
         tenant_id,
         stored.datasource_id,
-        run.run_id,
     )
     return _datasource_read(verified)
 
 
-@router.get(
-    "/{operator_id}/tenants/{tenant_id}/datasources/sweeps/{run_id}",
-    response_model=SweepRunRead,
-)
-@traced("edge.operator.datasource.sweep.status")
-@timed("edge.operator.datasource.sweep.status")
-async def datasource_sweep_status(
-    request: Request, operator_id: str, tenant_id: str, run_id: str
-) -> SweepRunRead:
-    """Polled sweep state. Members read; foreign or unknown runs 404."""
-    await _may_use_tenant(request, operator_id, tenant_id, admin=False)
-    run = get_sweep_run(run_id.strip())
-    if run is None or run.tenant_id != tenant_id:
-        raise HTTPException(status_code=404, detail=f"unknown run: {run_id}")
-    services = require_operator_services(request)
-    tenant = await services.tenants.get(tenant_id)
-    if tenant is None or tenant.operator_id != operator_id:
-        raise HTTPException(status_code=404, detail=f"unknown tenant: {tenant_id}")
+def _sweep_read(run: DatasourceSweepRun) -> SweepRunRead:
+    """One sweep run for polling. Progress is done/total of swept tables."""
     return SweepRunRead(
         run_id=run.run_id,
         tenant_id=run.tenant_id,
@@ -1532,6 +1583,300 @@ async def datasource_sweep_status(
         truncated=run.truncated,
         updated_at=run.updated_at.isoformat(),
     )
+
+
+@router.post(
+    "/{operator_id}/tenants/{tenant_id}/datasources/{datasource_id}/sweep",
+    response_model=SweepRunRead,
+    status_code=202,
+)
+@traced("edge.operator.datasource.sweep.submit")
+@timed("edge.operator.datasource.sweep.submit")
+async def sweep_tenant_datasource(
+    request: Request, operator_id: str, tenant_id: str, datasource_id: str
+) -> SweepRunRead:
+    """Submit one estate sweep. Returns the run key at once; poll it for changes.
+
+    Verify first: an unverified datasource refuses here instead of burning a
+    full-estate reflection against a dead credential. Single-flight per
+    datasource — resubmitting while one runs returns the existing run key.
+
+    The sweep reads only the approved schemas: one approved schema becomes
+    the capture namespace, so reflection never leaves it. Several approved
+    schemas cannot ride one capture, so that case stays unscoped and logs
+    loud. Submitting also issues the time-boxed db.read grant the capture
+    gate checks — a real grant for the datasource, lapsing after a day —
+    instead of failing closed on no_match. Rows with no approved scope get
+    no grant; the gate decides those as before.
+    """
+    await _may_use_tenant(request, operator_id, tenant_id, admin=True)
+    services = require_operator_services(request)
+    tenant = await services.tenants.get(tenant_id)
+    if tenant is None or tenant.operator_id != operator_id:
+        raise HTTPException(status_code=404, detail=f"unknown tenant: {tenant_id}")
+    stored = await services.datasources.get(tenant_id, datasource_id.strip())
+    if stored is None:
+        raise HTTPException(status_code=404, detail=f"unknown datasource: {datasource_id}")
+    if not stored.verified:
+        raise HTTPException(
+            status_code=400, detail=f"datasource not verified: {stored.datasource_id}"
+        )
+    if not stored.credential:
+        raise HTTPException(status_code=400, detail="datasource has no credential to sweep with")
+    plaintext = await services.credentials.fetch_plaintext(tenant_id, stored.credential)
+    if plaintext is None:
+        raise HTTPException(status_code=404, detail=f"unknown credential: {stored.credential}")
+    resolved = resolve_dsn(stored, plaintext)
+    if resolved is None:
+        raise HTTPException(
+            status_code=400,
+            detail="datasource endpoint needs a host and a credential login",
+        )
+    dsn = SecretStr(resolved.decode("utf-8", errors="replace"))
+    catalog = require_services(request).catalog
+    scope_schemas = tuple(stored.schemas)
+    namespace: str | None = None
+    if len(scope_schemas) == 1:
+        namespace = scope_schemas[0]
+    elif len(scope_schemas) > 1:
+        logger.warning(
+            "sweep scope has several schemas tenant_id=%s datasource_id=%s "
+            "schemas=%d; one capture takes one namespace, so reflection stays unscoped",
+            tenant_id,
+            stored.datasource_id,
+            len(scope_schemas),
+        )
+    grants_port = require_services(request).grants
+    if grants_port is not None and scope_schemas:
+        grants_port.issue(
+            Grant(
+                tenant_id=tenant_id,
+                capability="db.read",
+                datasource_id=stored.datasource_id,
+                resource="*",
+                valid_until=datetime.now(UTC) + timedelta(hours=_SWEEP_GRANT_TTL_HOURS),
+            )
+        )
+        logger.info(
+            "sweep grant issued tenant_id=%s datasource_id=%s scope_schemas=%d",
+            tenant_id,
+            stored.datasource_id,
+            len(scope_schemas),
+        )
+    sweep_request = DatabaseCatalogRequest(
+        tenant_id=tenant_id,
+        source=DatasourceRef(
+            datasource_id=stored.datasource_id,
+            dialect=DatabaseDialect(stored.dialect),
+            namespace=namespace,
+            dsn=dsn,
+        ),
+        force_refresh=True,
+        include_counts=True,
+    )
+    sweep_key = configuration_key(sweep_request)
+    idempotency_key = (request.headers.get("idempotency-key", "") or "").strip()
+    if idempotency_key and services.sweep_runs is not None:
+        replay = await services.sweep_runs.find_by_idempotency(
+            tenant_id, stored.datasource_id, idempotency_key
+        )
+        if replay is not None:
+            logger.info(
+                "tenant datasource sweep replayed tenant_id=%s datasource_id=%s run_id=%s",
+                tenant_id,
+                stored.datasource_id,
+                replay.run_id,
+            )
+            existing = get_sweep_run(replay.run_id)
+            if existing is not None:
+                return _sweep_read(existing)
+            return SweepRunRead(
+                run_id=replay.run_id,
+                tenant_id=replay.tenant_id,
+                datasource_id=replay.datasource_id,
+                state=replay.state,  # type: ignore[arg-type]
+                detail=replay.detail,
+                progress=SweepProgress(done=replay.tables_swept, total=replay.tables_swept),
+                complete=replay.complete,
+                truncated=replay.truncated,
+                updated_at=datetime.now(UTC).isoformat(),
+            )
+    run, fresh = start_sweep_record(tenant_id, stored.datasource_id, sweep_key)
+    if services.sweep_runs is not None:
+        from inquest.operator.run_records import SweepRunRecord
+
+        await services.sweep_runs.put(
+            SweepRunRecord(
+                tenant_id=run.tenant_id,
+                datasource_id=run.datasource_id,
+                run_id=run.run_id,
+                configuration_key=run.configuration_key,
+                state=run.state,
+                detail=run.detail,
+                owners_done=run.owners_done,
+                owners_total=run.owners_total,
+                tables_swept=run.tables_swept,
+                tables_refused=run.tables_refused,
+                complete=run.complete,
+                truncated=run.truncated,
+                idempotency_key=idempotency_key,
+            )
+        )
+
+    async def _supervised() -> None:
+        try:
+            await run_datasource_sweep(run=run, catalog=catalog, request=sweep_request)
+        except Exception:
+            logger.exception(
+                "datasource sweep task failed tenant_id=%s datasource_id=%s run_id=%s",
+                tenant_id,
+                stored.datasource_id,
+                run.run_id,
+            )
+        if services.sweep_runs is not None:
+            from inquest.operator.run_records import SweepRunRecord
+
+            await services.sweep_runs.put(
+                SweepRunRecord(
+                    tenant_id=run.tenant_id,
+                    datasource_id=run.datasource_id,
+                    run_id=run.run_id,
+                    configuration_key=run.configuration_key,
+                    state=run.state,
+                    detail=run.detail,
+                    owners_done=run.owners_done,
+                    owners_total=run.owners_total,
+                    tables_swept=run.tables_swept,
+                    tables_refused=run.tables_refused,
+                    complete=run.complete,
+                    truncated=run.truncated,
+                    idempotency_key=idempotency_key,
+                )
+            )
+
+    if fresh:
+        task = asyncio.create_task(_supervised())
+        register_sweep_task(run.run_id, task)
+        task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+    logger.info(
+        "tenant datasource sweep submitted tenant_id=%s datasource_id=%s run_id=%s fresh=%s",
+        tenant_id,
+        stored.datasource_id,
+        run.run_id,
+        fresh,
+    )
+    return _sweep_read(run)
+
+
+def _require_poller_deps(request: Request) -> PollerDeps:
+    """Sample-now wiring. 503 when the app variant omits the poller bundle."""
+    deps: PollerDeps | None = getattr(request.app.state, "poller_deps", None)
+    if not isinstance(deps, PollerDeps):
+        raise HTTPException(status_code=503, detail="sample-now not configured")
+    return deps
+
+
+@router.post(
+    "/{operator_id}/tenants/{tenant_id}/datasources/{datasource_id}/sample",
+    response_model=SampleResult,
+)
+@traced("edge.operator.datasource.sample")
+@timed("edge.operator.datasource.sample")
+async def sample_tenant_datasource(
+    request: Request, operator_id: str, tenant_id: str, datasource_id: str
+) -> SampleResult:
+    """Sample one datasource on demand. Admins only; the poller's own read.
+
+    Reuses the poll tick's sample_target outright over the serve-wired
+    stores: same per-table timeouts, same count budget, no second path.
+    The closed decision rides verbatim: sampled, skipped:<reason>, or
+    failed:<reason>. Only a PASS-free auth death un-verifies; timeouts and
+    faults never flip the flag.
+    """
+    await _may_use_tenant(request, operator_id, tenant_id, admin=True)
+    services = require_operator_services(request)
+    tenant = await services.tenants.get(tenant_id)
+    if tenant is None or tenant.operator_id != operator_id:
+        raise HTTPException(status_code=404, detail=f"unknown tenant: {tenant_id}")
+    stored = await services.datasources.get(tenant_id, datasource_id.strip())
+    if stored is None:
+        raise HTTPException(status_code=404, detail=f"unknown datasource: {datasource_id}")
+    if not stored.credential:
+        raise HTTPException(status_code=400, detail="datasource has no credential to sample with")
+    plaintext = await services.credentials.fetch_plaintext(tenant_id, stored.credential)
+    if plaintext is None:
+        raise HTTPException(status_code=404, detail=f"unknown credential: {stored.credential}")
+    resolved = resolve_dsn(stored, plaintext)
+    if resolved is None:
+        raise HTTPException(
+            status_code=400,
+            detail="datasource endpoint needs a host and a credential login",
+        )
+    target = PollTarget(
+        tenant_id=tenant_id,
+        datasource_id=stored.datasource_id,
+        source=DatasourceRef(
+            datasource_id=stored.datasource_id,
+            dialect=DatabaseDialect(stored.dialect),
+            dsn=SecretStr(resolved.decode("utf-8", errors="replace")),
+        ),
+    )
+    result = await sample_target(_require_poller_deps(request), target, datetime.now(UTC))
+    logger.info(
+        "tenant datasource sampled tenant_id=%s datasource_id=%s decision=%s samples=%d",
+        tenant_id,
+        stored.datasource_id,
+        result.decision,
+        result.samples,
+    )
+    return SampleResult(
+        tenant_id=result.tenant_id,
+        datasource_id=result.datasource_id,
+        decision=result.decision,
+        samples=result.samples,
+    )
+
+
+@router.get(
+    "/{operator_id}/tenants/{tenant_id}/datasources/sweeps/{run_id}",
+    response_model=SweepRunRead,
+)
+@traced("edge.operator.datasource.sweep.status")
+@timed("edge.operator.datasource.sweep.status")
+async def datasource_sweep_status(
+    request: Request, operator_id: str, tenant_id: str, run_id: str
+) -> SweepRunRead:
+    """Polled sweep state. Members read; foreign or unknown runs 404.
+
+    Falls back to the durable row when the in-memory handle is gone
+    after a restart, so polling survives the process boundary.
+    """
+    await _may_use_tenant(request, operator_id, tenant_id, admin=False)
+    services = require_operator_services(request)
+    run = get_sweep_run(run_id.strip())
+    if run is not None and run.tenant_id == tenant_id:
+        tenant = await services.tenants.get(tenant_id)
+        if tenant is None or tenant.operator_id != operator_id:
+            raise HTTPException(status_code=404, detail=f"unknown tenant: {tenant_id}")
+        return _sweep_read(run)
+    if services.sweep_runs is not None:
+        stored = await services.sweep_runs.get(run_id.strip())
+        if stored is not None and stored.tenant_id == tenant_id:
+            tenant = await services.tenants.get(tenant_id)
+            if tenant is None or tenant.operator_id != operator_id:
+                raise HTTPException(status_code=404, detail=f"unknown tenant: {tenant_id}")
+            return SweepRunRead(
+                run_id=stored.run_id,
+                tenant_id=stored.tenant_id,
+                datasource_id=stored.datasource_id,
+                state=stored.state,  # type: ignore[arg-type]
+                detail=stored.detail,
+                progress=SweepProgress(done=stored.tables_swept, total=stored.tables_swept),
+                complete=stored.complete,
+                truncated=stored.truncated,
+                updated_at=datetime.now(UTC).isoformat(),
+            )
+    raise HTTPException(status_code=404, detail=f"unknown run: {run_id}")
 
 
 def _canonical_root(entry: str) -> str:
@@ -1951,6 +2296,48 @@ def _remote_url(entry: str) -> str | None:
 _SAFE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
 
 
+def _safe_scope(value: str) -> bool:
+    """True when an operator or tenant scope segment is safe to join."""
+    return bool(value) and ".." not in value and set(value) <= _SAFE_CHARS
+
+
+async def _inherited_capture_token(
+    services: OperatorServices, tenant_id: str, canonical: str
+) -> tuple[SecretStr | None, str]:
+    """Profile credential for an already-enumerated repo. Explicit wins; this is fallback only.
+
+    Credentials are captured once at definition: the first profile (by name)
+    binding this repo supplies the token. No binding, or only bindings whose
+    stored credential is gone, resolves to anonymous — public remotes keep
+    working, private ones fail at clone with the existing typed error.
+    """
+    missing: str = ""
+    for profile in await services.applications.list_for_tenant(tenant_id):
+        bound = canonical in {root.strip().lower() for root in profile.repos}
+        if not bound:
+            for row in await services.candidates.list_for_profile(tenant_id, profile.name):
+                if row.repo_root == canonical:
+                    bound = True
+                    break
+        if not bound or not profile.credential:
+            continue
+        plaintext = await services.credentials.fetch_plaintext(tenant_id, profile.credential)
+        if plaintext is None:
+            missing = missing or profile.credential
+            continue
+        return SecretStr(plaintext.decode("utf-8", errors="replace")), profile.name
+    if missing:
+        logger.warning(
+            "repo capture refused tenant_id=%s repo_root=%s "
+            "reason=unknown-credential credential=%s",
+            tenant_id,
+            canonical,
+            missing,
+        )
+        raise HTTPException(status_code=400, detail=f"unknown credential: {missing}")
+    return None, ""
+
+
 @router.post(
     "/{operator_id}/tenants/{tenant_id}/repos/capture",
     response_model=RepositoryDetails,
@@ -1961,11 +2348,30 @@ _SAFE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012
 async def capture_repo(
     request: Request, operator_id: str, tenant_id: str, body: CaptureRepoBody
 ) -> RepositoryDetails:
-    """Clone one repo for evidence and record it. Curated services asserted."""
+    """Clone one repo for evidence and record it. Curated services asserted.
+
+    The credential is captured once at definition, not per click: an
+    explicit body credential wins, an empty one inherits the bound
+    profile's stored token, and no binding means anonymous (public
+    remotes only).
+    """
     await _may_use_tenant(request, operator_id, tenant_id, admin=True)
     services = require_operator_services(request)
+    logger.debug(
+        "repo capture requested tenant_id=%s remote=%s branch=%s has_credential=%s",
+        tenant_id,
+        body.remote,
+        body.branch or "",
+        bool(body.credential),
+    )
     tenant = await services.tenants.get(tenant_id)
     if tenant is None or tenant.operator_id != operator_id:
+        logger.warning(
+            "repo capture refused tenant_id=%s remote=%s reason=unknown-tenant operator_id=%s",
+            tenant_id,
+            body.remote,
+            operator_id,
+        )
         raise HTTPException(status_code=404, detail=f"unknown tenant: {tenant_id}")
     canonical = _canonical_root(body.remote)
     remote_url = _remote_url(body.remote)
@@ -1975,28 +2381,85 @@ async def capture_repo(
         or len(segments) != 2
         or not all(part and set(part) <= _SAFE_CHARS and ".." not in part for part in segments)
     ):
+        logger.warning(
+            "repo capture refused tenant_id=%s remote=%s reason=not-clonable",
+            tenant_id,
+            body.remote,
+        )
         raise HTTPException(status_code=400, detail="not a clonable remote")
     token: SecretStr | None = None
     if body.credential:
         plaintext = await services.credentials.fetch_plaintext(tenant_id, body.credential.strip())
         if plaintext is None:
+            logger.warning(
+                "repo capture refused tenant_id=%s repo_root=%s "
+                "reason=unknown-credential credential=%s",
+                tenant_id,
+                canonical,
+                body.credential,
+            )
             raise HTTPException(status_code=400, detail=f"unknown credential: {body.credential}")
         token = SecretStr(plaintext.decode("utf-8", errors="replace"))
+        logger.debug(
+            "repo capture token tenant_id=%s repo_root=%s source=%s",
+            tenant_id,
+            canonical,
+            "explicit",
+        )
+    else:
+        token, source = await _inherited_capture_token(services, tenant_id, canonical)
+        logger.debug(
+            "repo capture token tenant_id=%s repo_root=%s source=%s",
+            tenant_id,
+            canonical,
+            f"profile:{source}" if source else "anonymous",
+        )
     if body.remote_id.strip():
         for row in await services.registry.list_for_tenant(tenant_id):
             if (
                 str((row.evidence or {}).get("remote_id", "")) == body.remote_id.strip()
                 and row.repo_root != canonical
             ):
+                logger.warning(
+                    "repo capture refused tenant_id=%s repo_root=%s reason=already-recorded as=%s",
+                    tenant_id,
+                    canonical,
+                    row.repo_root,
+                )
                 raise HTTPException(
                     status_code=409,
                     detail=f"already recorded as {row.repo_root}",
                 )
-    dest = clone_base() / tenant_id / segments[0] / segments[1]
+    dest = _checkout_dir(operator_id, tenant_id, canonical)
+    if dest is None:
+        logger.warning(
+            "repo capture refused tenant_id=%s repo_root=%s reason=unsafe-scope",
+            tenant_id,
+            canonical,
+        )
+        raise HTTPException(status_code=400, detail="not a clonable remote")
     try:
         sweep_ephemeral_checkouts(clone_base())
     except Exception:
         logger.warning("ephemeral sweep failed tenant_id=%s", tenant_id, exc_info=True)
+    branch_name = body.branch.strip()
+    clone_idempotency = (request.headers.get("idempotency-key", "") or "").strip()
+    clone_run_id = uuid.uuid4().hex
+    clone_store = services.clone_runs
+    if clone_store is not None:
+        from inquest.operator.run_records import CloneRunRecord
+
+        await clone_store.put(
+            CloneRunRecord(
+                tenant_id=tenant_id,
+                repo_root=canonical,
+                branch=branch_name,
+                run_id=clone_run_id,
+                remote_url=remote_url,
+                state="cloning",
+                idempotency_key=clone_idempotency,
+            )
+        )
     try:
         with hold_clone_lock(dest):
             result = await run_blocking(
@@ -2008,31 +2471,125 @@ async def capture_repo(
                 120.0,
             )
     except CloneBusy as exc:
+        logger.warning(
+            "repo capture failed tenant_id=%s repo_root=%s reason=clone-busy",
+            tenant_id,
+            canonical,
+            exc_info=True,
+        )
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except CloneAuthFailed as exc:
+        logger.warning(
+            "repo capture failed tenant_id=%s repo_root=%s reason=clone-auth-failed",
+            tenant_id,
+            canonical,
+            exc_info=True,
+        )
         raise HTTPException(status_code=400, detail="stored token is no longer valid") from exc
     except CloneTimeout as exc:
+        logger.warning(
+            "repo capture failed tenant_id=%s repo_root=%s reason=clone-timeout",
+            tenant_id,
+            canonical,
+            exc_info=True,
+        )
         raise HTTPException(status_code=504, detail="clone exceeded its deadline") from exc
     except CloneFailed as exc:
+        logger.warning(
+            "repo capture failed tenant_id=%s repo_root=%s reason=clone-failed",
+            tenant_id,
+            canonical,
+            exc_info=True,
+        )
+        if clone_store is not None:
+            from inquest.operator.run_records import CloneRunRecord
+
+            await clone_store.put(
+                CloneRunRecord(
+                    tenant_id=tenant_id,
+                    repo_root=canonical,
+                    branch=branch_name,
+                    run_id=clone_run_id,
+                    remote_url=remote_url,
+                    state="failed",
+                    detail=str(exc)[:500],
+                    idempotency_key=clone_idempotency,
+                )
+            )
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    asserted_services = tuple(part for part in (item.strip() for item in body.services) if part)
-    asserted_datasources = tuple(
-        part for part in (item.strip() for item in body.datasources) if part
+    asserted_services = (
+        None
+        if body.services is None
+        else tuple(part for part in (item.strip() for item in body.services) if part)
+    )
+    asserted_datasources = (
+        None
+        if body.datasources is None
+        else tuple(part for part in (item.strip() for item in body.datasources) if part)
+    )
+    asserted_provides = (
+        None
+        if body.provides is None
+        else tuple(part for part in (item.strip() for item in body.provides) if part)
     )
     mined_services: tuple[str, ...] = ()
     mined_datasources: tuple[str, ...] = ()
-    if not asserted_services or not asserted_datasources:
-        mined_services, mined_datasources = await run_blocking(mine_provisional, dest, canonical)
-    services_final = asserted_services or mined_services
-    datasources_final = asserted_datasources or mined_datasources
+    mined_provides: tuple[str, ...] = ()
+    if body.services is None or body.datasources is None or body.provides is None:
+        mined_services, mined_datasources, mined_provides = await run_blocking(
+            mine_provisional, dest, canonical
+        )
+    services_final = mined_services if body.services is None else asserted_services or ()
+    datasources_final = (
+        mined_datasources if body.datasources is None else asserted_datasources or ()
+    )
+    provides_final = mined_provides if body.provides is None else asserted_provides or ()
+    kind_final = body.kind or "library"
+    kind_source = "asserted" if body.kind else "default"
+    ensured, skipped_kinds = await ensure_catalog_entries(
+        services.datasources, tenant_id, mined_datasources
+    )
+    named = await run_blocking(extract_named_datasources, dest)
+    ensured_named, skipped_named = await ensure_named_entries(
+        services.datasources,
+        tenant_id,
+        tuple((entry.name, entry.kind, entry.database) for entry in named),
+    )
+    jndi_claims: dict[str, list[str]] = {
+        entry.name: [] for entry in named if "jndi-lookup" in entry.source
+    }
     evidence: dict[str, object] = {
         "branch": result.branch,
         "remote_id": body.remote_id.strip(),
         "display_root": body.remote.strip().removesuffix(".git").strip("/"),
+        "kind_source": kind_source,
     }
-    if not asserted_services or not asserted_datasources:
+    if body.services is None or body.datasources is None:
         evidence["provisional"] = True
         evidence["mined_services"] = list(mined_services)
+        evidence["mined_datasources"] = list(mined_datasources)
+        evidence["mined_provides"] = list(mined_provides)
+    if ensured:
+        evidence["catalog_ensured"] = ensured
+    if skipped_kinds:
+        evidence["catalog_skipped_unsupported"] = skipped_kinds
+    if ensured_named:
+        evidence["catalog_named_ensured"] = ensured_named
+    if skipped_named:
+        evidence["catalog_named_skipped"] = skipped_named
+    if named:
+        evidence["named_datasources"] = [
+            {
+                "name": entry.name,
+                "kind": entry.kind,
+                "hosts": [host.model_dump() for host in entry.hosts],
+                "database": entry.database,
+                "failover": entry.failover,
+                "load_balance": entry.load_balance,
+                "source": entry.source,
+            }
+            for entry in named
+        ]
     details = onboard_repository(
         tenant_id,
         canonical,
@@ -2040,10 +2597,50 @@ async def capture_repo(
         services_final,
         datasources_final,
         body.summary,
+        kind=kind_final,
+        provides=provides_final,
+        datasource_schemas=jndi_claims or None,
         source_revision=result.revision_sha,
         evidence=evidence,
     )
     stored = await services.registry.record(details)
+    await _recompute_registry_resolution(services, tenant_id, canonical)
+    try:
+        catalog_ids = {
+            row.datasource_id for row in await services.datasources.list_for_tenant(tenant_id)
+        }
+        fresh = await services.registry.get(tenant_id, canonical)
+        if fresh is not None:
+            adoptable, _ = partition_adoptable((fresh,), catalog_ids)
+            if adoptable:
+                stored = await services.registry.record(mark_adopted(adoptable[0]))
+                logger.info(
+                    "repo capture auto-adopted tenant_id=%s repo_root=%s",
+                    tenant_id,
+                    canonical,
+                )
+    except Exception:
+        logger.warning(
+            "repo capture auto-adopt failed tenant_id=%s repo_root=%s",
+            tenant_id,
+            canonical,
+            exc_info=True,
+        )
+    if clone_store is not None:
+        from inquest.operator.run_records import CloneRunRecord
+
+        await clone_store.put(
+            CloneRunRecord(
+                tenant_id=tenant_id,
+                repo_root=canonical,
+                branch=branch_name,
+                run_id=clone_run_id,
+                remote_url=remote_url,
+                state="done",
+                revision_sha=result.revision_sha,
+                idempotency_key=clone_idempotency,
+            )
+        )
     logger.info(
         "repo captured tenant_id=%s repo_root=%s revision=%s",
         tenant_id,
@@ -2051,6 +2648,27 @@ async def capture_repo(
         result.revision_sha[:12],
     )
     return stored
+
+
+async def _recompute_registry_resolution(
+    services: OperatorServices, tenant_id: str, repo_root: str
+) -> None:
+    """Re-resolve every tenant row after a capture and persist flips.
+
+    New arrivals are the only way UNRESOLVED edges gain targets, so the
+    whole tenant index recomputes and only digest-changed rows rewrite.
+    """
+    rows = await services.registry.list_for_tenant(tenant_id)
+    before = {row.repo_root: row.registry_digest for row in rows}
+    for row in resolve_registry(tuple(rows)):
+        if row.registry_digest != before.get(row.repo_root):
+            await services.registry.record(row)
+    logger.debug(
+        "registry resolution recomputed tenant_id=%s repo_root=%s rows=%d",
+        tenant_id,
+        repo_root,
+        len(rows),
+    )
 
 
 async def _run_status(services: OperatorServices, run: OrgCaptureRun) -> OrgRunStatus:
@@ -2117,7 +2735,7 @@ async def capture_org(
         if plaintext is None:
             raise HTTPException(status_code=400, detail=f"unknown credential: {body.credential}")
         token = SecretStr(plaintext.decode("utf-8", errors="replace"))
-    run = start_run_record(tenant_id, name, org, body.credential.strip())
+    run = start_run_record(tenant_id, name, org, body.credential.strip(), operator_id)
 
     async def _supervised() -> None:
         try:
@@ -2129,6 +2747,7 @@ async def capture_org(
                 clone=require_clone_port(request),
                 registry=services.registry,
                 applications=services.applications,
+                catalog=services.datasources,
             )
         except Exception:
             run.state = "refused"
@@ -2168,14 +2787,98 @@ async def org_capture_status(
     return await _run_status(services, run)
 
 
-def _checkout_dir(tenant_id: str, canonical: str) -> Path | None:
-    """Checkout path for a canonical root. None when the anchor is not safe."""
-    segments = canonical.split("/")
-    if len(segments) != 2 or not all(
-        part and set(part) <= _SAFE_CHARS and ".." not in part for part in segments
-    ):
+def _checkout_dir(operator_id: str, tenant_id: str, canonical: str) -> Path | None:
+    """Persistent checkout path. None when any scope segment is unsafe."""
+    if not _safe_scope(operator_id):
         return None
-    return clone_base() / tenant_id / segments[0] / segments[1]
+    return checkout_dir(operator_id, tenant_id, canonical)
+
+
+async def _is_admin(request: Request, operator_id: str, tenant_id: str) -> bool:
+    """True when the caller may administer the tenant. Root passes outright."""
+    try:
+        await _may_use_tenant(request, operator_id, tenant_id, admin=True)
+    except OperatorAccessError:
+        return False
+    return True
+
+
+async def _heal_checkout(
+    request: Request, operator_id: str, tenant_id: str, canonical: str
+) -> Path | None:
+    """Re-clone a registered repo whose checkout is gone. Admin-only self-heal.
+
+    Returns the dest when present or healed; None when the caller must
+    capture. Members never trigger clones (the clone act stays admin-only) —
+    they get None and the caller keeps its 404 next=capture. Auth failures
+    raise 400 naming the credential situation instead of a misleading 404.
+    """
+    services = require_operator_services(request)
+    dest = _checkout_dir(operator_id, tenant_id, canonical)
+    if dest is not None and dest.is_dir():
+        return dest
+    stored = await services.registry.get(tenant_id, canonical)
+    if stored is None or dest is None:
+        return None
+    if not await _is_admin(request, operator_id, tenant_id):
+        logger.debug(
+            "repo checkout heal skipped tenant_id=%s repo_root=%s reason=member",
+            tenant_id,
+            canonical,
+        )
+        return None
+    display = str((stored.evidence or {}).get("display_root", "") or canonical)
+    remote_url = _remote_url(display) or f"https://github.com/{canonical}"
+    token, source = await _inherited_capture_token(services, tenant_id, canonical)
+    logger.debug(
+        "repo checkout heal requested tenant_id=%s repo_root=%s source=%s",
+        tenant_id,
+        canonical,
+        f"profile:{source}" if source else "anonymous",
+    )
+    try:
+        with hold_clone_lock(dest):
+            result = await run_blocking(
+                require_clone_port(request).clone,
+                remote_url,
+                dest,
+                None,
+                token,
+                120.0,
+            )
+    except CloneBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except CloneAuthFailed as exc:
+        logger.warning(
+            "repo checkout heal failed tenant_id=%s repo_root=%s reason=clone-auth-failed",
+            tenant_id,
+            canonical,
+            exc_info=True,
+        )
+        raise HTTPException(status_code=400, detail="stored token is no longer valid") from exc
+    except CloneTimeout as exc:
+        logger.warning(
+            "repo checkout heal failed tenant_id=%s repo_root=%s reason=clone-timeout",
+            tenant_id,
+            canonical,
+            exc_info=True,
+        )
+        raise HTTPException(status_code=504, detail="clone exceeded its deadline") from exc
+    except CloneFailed as exc:
+        logger.warning(
+            "repo checkout heal failed tenant_id=%s repo_root=%s reason=clone-failed",
+            tenant_id,
+            canonical,
+            exc_info=True,
+        )
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    logger.info(
+        "repo checkout healed tenant_id=%s repo_root=%s revision=%s",
+        tenant_id,
+        canonical,
+        result.revision_sha[:12] if result.revision_sha else "",
+    )
+    return dest
 
 
 _MAX_SCAN_XML_FILES = 32
@@ -2280,12 +2983,36 @@ async def scan_repo(
     """Scan one captured checkout and propose capture content. Reads only."""
     await _may_use_tenant(request, operator_id, tenant_id, admin=False)
     services = require_operator_services(request)
+    logger.debug(
+        "repo scan requested tenant_id=%s remote=%s branch=%s has_credential=%s",
+        tenant_id,
+        body.remote,
+        body.branch or "",
+        bool(body.credential),
+    )
     tenant = await services.tenants.get(tenant_id)
     if tenant is None or tenant.operator_id != operator_id:
+        logger.warning(
+            "repo scan refused tenant_id=%s remote=%s reason=unknown-tenant operator_id=%s",
+            tenant_id,
+            body.remote,
+            operator_id,
+        )
         raise HTTPException(status_code=404, detail=f"unknown tenant: {tenant_id}")
     canonical = _canonical_root(body.remote)
-    dest = _checkout_dir(tenant_id, canonical)
-    if dest is None or not dest.is_dir():
+    dest = await _heal_checkout(request, operator_id, tenant_id, canonical)
+    if dest is None:
+        stored = await services.registry.get(tenant_id, canonical)
+        raw = _checkout_dir(operator_id, tenant_id, canonical)
+        logger.warning(
+            "repo scan refused tenant_id=%s repo_root=%s "
+            "reason=checkout-missing dest=%s exists=%s registered=%s next=capture",
+            tenant_id,
+            canonical,
+            str(raw) if raw is not None else "",
+            False,
+            stored is not None,
+        )
         raise HTTPException(status_code=404, detail=f"repo never captured: {canonical}")
     branch = body.branch.strip()
     if branch:
@@ -2295,14 +3022,30 @@ async def scan_repo(
             branch = ""
     if branch:
         if not body.credential.strip():
+            logger.warning(
+                "repo scan refused tenant_id=%s repo_root=%s "
+                "reason=branch-override-no-credential branch=%s",
+                tenant_id,
+                canonical,
+                branch,
+            )
             raise HTTPException(
                 status_code=400,
                 detail="branch override needs a credential for the on-demand clone",
             )
         plaintext = await services.credentials.fetch_plaintext(tenant_id, body.credential.strip())
         if plaintext is None:
+            logger.warning(
+                "repo scan refused tenant_id=%s repo_root=%s "
+                "reason=unknown-credential credential=%s",
+                tenant_id,
+                canonical,
+                body.credential,
+            )
             raise HTTPException(status_code=400, detail=f"unknown credential: {body.credential}")
-        dest = ephemeral_branch_dir(clone_base(), tenant_id, canonical, branch)
+        dest = ephemeral_branch_dir(
+            clone_base(), tenant_id, canonical, branch, operator_id=operator_id
+        )
         if not dest.is_dir():
             remote_url = f"https://github.com/{canonical}"
             try:
@@ -2316,14 +3059,42 @@ async def scan_repo(
                         120.0,
                     )
             except CloneBusy as exc:
+                logger.warning(
+                    "repo scan failed tenant_id=%s repo_root=%s reason=clone-busy branch=%s",
+                    tenant_id,
+                    canonical,
+                    branch,
+                    exc_info=True,
+                )
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             except CloneAuthFailed as exc:
+                logger.warning(
+                    "repo scan failed tenant_id=%s repo_root=%s reason=clone-auth-failed branch=%s",
+                    tenant_id,
+                    canonical,
+                    branch,
+                    exc_info=True,
+                )
                 raise HTTPException(
                     status_code=400, detail="stored token is no longer valid"
                 ) from exc
             except CloneTimeout as exc:
+                logger.warning(
+                    "repo scan failed tenant_id=%s repo_root=%s reason=clone-timeout branch=%s",
+                    tenant_id,
+                    canonical,
+                    branch,
+                    exc_info=True,
+                )
                 raise HTTPException(status_code=504, detail="clone exceeded its deadline") from exc
             except CloneFailed as exc:
+                logger.warning(
+                    "repo scan failed tenant_id=%s repo_root=%s reason=clone-failed branch=%s",
+                    tenant_id,
+                    canonical,
+                    branch,
+                    exc_info=True,
+                )
                 raise HTTPException(status_code=502, detail=str(exc)) from exc
         else:
             try:
@@ -2331,9 +3102,24 @@ async def scan_repo(
             except OSError:
                 pass
     try:
-        return await run_blocking(_scan_checkout, tenant_id, canonical, dest)
+        report = await run_blocking(_scan_checkout, tenant_id, canonical, dest)
     except (NotADirectoryError, CloneFailed) as exc:
+        logger.warning(
+            "repo scan failed tenant_id=%s repo_root=%s reason=checkout-unreadable dest=%s",
+            tenant_id,
+            canonical,
+            str(dest),
+            exc_info=True,
+        )
         raise HTTPException(status_code=502, detail=f"checkout unreadable: {canonical}") from exc
+    logger.info(
+        "repo scanned tenant_id=%s repo_root=%s revision=%s files_seen=%d",
+        tenant_id,
+        canonical,
+        report.revision[:12] if report.revision else "",
+        report.files_seen,
+    )
+    return report
 
 
 @traced("operator.repo.key_tables.rank")
@@ -2346,11 +3132,16 @@ def _key_tables(
     limit: int,
     snapshot: StoredCatalog | None = None,
 ) -> KeyTablesReport:
-    """Static DDL plus mined operations plus recorded owns, ranked with reasons.
+    """Static DDL plus synthesized entity hubs plus mined operations, ranked.
 
-    A stored snapshot adds the advisory activity branch: folded velocity and
-    freshness promote, trend words explain, and structural order still wins
-    ties. Absent snapshot means today's static path, unchanged.
+    Entity bindings cover DDL-less estates with DDL winning every conflict,
+    so linked-or-not is immaterial to ranking. When static yields zero tables
+    but the connected datasource's snapshot identifies some, the snapshot's
+    tables rank instead with an estate reason: tables are always identified
+    datasource-side, and the repo connection is the link. A stored snapshot
+    adds the advisory activity branch: folded velocity and freshness promote,
+    trend words explain, and structural order still wins ties. Absent snapshot
+    means today's static path, unchanged.
     """
     logger.debug(
         "key tables requested repo_root=%s datasource_id=%s limit=%d",
@@ -2368,22 +3159,73 @@ def _key_tables(
             datasource_id=datasource_id,
         )
     )
+    java_mappings = extract_java_mappings(
+        JavaDbMappingRequest(
+            documents=[
+                JavaDbMappingDocument(path=doc.path, text=doc.text)
+                for doc in corpus.facts_docs
+                if doc.path.endswith(".java")
+            ]
+            + [JavaDbMappingDocument(path=doc.path, text=doc.text) for doc in corpus.mapping_docs],
+        )
+    )
+    bindings = bind_entity_tables(
+        EntityBindingRequest(
+            findings=list(java_mappings.findings),
+            configs=list(corpus.configs),
+            datasource_id=datasource_id,
+        )
+    )
     linked = CodeTableLinkService().link(
         CodeTableLinkRequest(
             scope=scope,
             ddl_documents=list(corpus.ddl_docs),
             operations=list(facts.db_operations),
             datasource_id=datasource_id,
+            bindings=list(bindings.tables),
         )
     )
+    rank_source = list(linked.tables)
+    estate_fallback = False
+    if not rank_source and snapshot is not None and snapshot.tables:
+        claimed = {
+            item.casefold() for item in dict(stored.datasource_schemas or {}).get(datasource_id, [])
+        }
+        if claimed:
+            rank_source = [
+                table
+                for table in snapshot.tables
+                if (table.table_ref.schema_name or "").casefold() in claimed
+                or (
+                    not table.table_ref.schema_name
+                    and table.table_ref.table_name.casefold() in claimed
+                )
+            ]
+        else:
+            rank_source = list(snapshot.tables)
+        estate_fallback = True
+        logger.info(
+            "key tables estate fallback repo_root=%s datasource_id=%s tables=%d claimed=%d",
+            canonical,
+            datasource_id,
+            len(rank_source),
+            len(claimed),
+        )
     activity = activity_from_snapshot(snapshot) if snapshot is not None else {}
     ranked = rank_key_tables(
-        list(linked.tables),
+        rank_source,
         list(facts.db_operations),
         owns=tuple(stored.owns),
         activity=activity,
         at=datetime.now(UTC),
     )
+    if estate_fallback:
+        ranked = [
+            entry
+            if entry.reasons
+            else KeyTableRank(table=entry.table, score=entry.score, reasons=("estate",))
+            for entry in ranked
+        ]
     entries = [
         KeyTableEntry(
             table_name=entry.table.table_name,
@@ -2419,15 +3261,42 @@ async def key_tables(
     """Rank the key tables of one captured checkout. Reads only, members welcome."""
     await _may_use_tenant(request, operator_id, tenant_id, admin=False)
     services = require_operator_services(request)
+    logger.debug(
+        "key tables requested tenant_id=%s repo_path=%s datasource_id=%s limit=%d",
+        tenant_id,
+        repo_path,
+        body.datasource_id,
+        body.limit,
+    )
     tenant = await services.tenants.get(tenant_id)
     if tenant is None or tenant.operator_id != operator_id:
+        logger.warning(
+            "key tables refused tenant_id=%s repo_path=%s reason=unknown-tenant operator_id=%s",
+            tenant_id,
+            repo_path,
+            operator_id,
+        )
         raise HTTPException(status_code=404, detail=f"unknown tenant: {tenant_id}")
     canonical = _canonical_root(repo_path)
     stored = await services.registry.get(tenant_id, canonical)
     if stored is None:
+        logger.warning(
+            "key tables refused tenant_id=%s repo_root=%s reason=repo-never-captured next=capture",
+            tenant_id,
+            canonical,
+        )
         raise HTTPException(status_code=404, detail=f"repo never captured: {canonical}")
-    dest = _checkout_dir(tenant_id, canonical)
-    if dest is None or not dest.is_dir():
+    dest = await _heal_checkout(request, operator_id, tenant_id, canonical)
+    if dest is None:
+        raw = _checkout_dir(operator_id, tenant_id, canonical)
+        logger.warning(
+            "key tables refused tenant_id=%s repo_root=%s "
+            "reason=checkout-missing dest=%s exists=%s next=capture",
+            tenant_id,
+            canonical,
+            str(raw) if raw is not None else "",
+            False,
+        )
         raise HTTPException(status_code=404, detail=f"checkout missing: {canonical}")
     datasource_id = body.datasource_id.strip() or "default"
     snapshot = await require_services(request).catalog.read_snapshot(tenant_id, datasource_id)
@@ -2442,6 +3311,12 @@ async def key_tables(
             snapshot,
         )
     except (NotADirectoryError, CloneFailed) as exc:
+        logger.warning(
+            "key tables failed tenant_id=%s repo_root=%s reason=checkout-unreadable",
+            tenant_id,
+            canonical,
+            exc_info=True,
+        )
         raise HTTPException(status_code=502, detail=f"checkout unreadable: {canonical}") from exc
 
 
@@ -2504,10 +3379,11 @@ async def patch_repo(
             update={
                 field: value
                 for field, value in {
-                    # Empty services/datasources can never be written (min_length=1),
-                    # so an empty list means "leave unchanged", never "clear".
-                    "services": None if not body.services else tuple(body.services),
-                    "datasources": None if not body.datasources else tuple(body.datasources),
+                    # Present keys are authoritative: [] clears, omitted leaves unchanged.
+                    "kind": body.kind,
+                    "services": None if body.services is None else tuple(body.services),
+                    "provides": None if body.provides is None else tuple(body.provides),
+                    "datasources": None if body.datasources is None else tuple(body.datasources),
                     "summary": body.summary,
                     "owns": None if body.owns is None else tuple(body.owns),
                     "datasource_schemas": schemas,
@@ -2521,11 +3397,164 @@ async def patch_repo(
     return updated
 
 
+@router.post(
+    "/{operator_id}/tenants/{tenant_id}/repos/recompute",
+    response_model=RecomputeReport,
+)
+@traced("edge.operator.repo.recompute")
+@timed("edge.operator.repo.recompute")
+async def recompute_repos(request: Request, operator_id: str, tenant_id: str) -> RecomputeReport:
+    """Re-mine provisional rows from their checkouts. Curator edits survive.
+
+    Only rows captured as provisional (mined, never asserted) refresh, and
+    only fields still matching their recorded mined values — a curator who
+    adopted or corrected a field keeps it. Kind follows route evidence
+    (promoted on served endpoints, default library); asserted kinds never
+    move. Rows without a checkout on disk report no-checkout; nothing
+    re-clones here.
+    """
+    await _may_use_tenant(request, operator_id, tenant_id, admin=True)
+    services = require_operator_services(request)
+    tenant = await services.tenants.get(tenant_id)
+    if tenant is None or tenant.operator_id != operator_id:
+        raise HTTPException(status_code=404, detail=f"unknown tenant: {tenant_id}")
+    logger.debug("repo recompute requested tenant_id=%s", tenant_id)
+    recomputed: list[str] = []
+    skipped_asserted: list[str] = []
+    skipped_no_checkout: list[str] = []
+    failed: list[str] = []
+    for stored in await services.registry.list_for_tenant(tenant_id):
+        evidence = dict(stored.evidence or {})
+        if evidence.get("provisional") is not True:
+            skipped_asserted.append(stored.repo_root)
+            continue
+        dest = _checkout_dir(operator_id, tenant_id, stored.repo_root)
+        if dest is None or not dest.is_dir():
+            skipped_no_checkout.append(stored.repo_root)
+            continue
+        try:
+            mined_services, mined_datasources, mined_provides = await run_blocking(
+                mine_provisional, dest, stored.repo_root
+            )
+            refreshed = refresh_provisional_row(
+                stored, mined_services, mined_datasources, mined_provides
+            )
+            current = refreshed or stored
+            kinded = refresh_kind(current, await run_blocking(has_route_signal, dest))
+            final = kinded or refreshed
+            if final is not None:
+                await services.registry.record(final)
+                recomputed.append(stored.repo_root)
+        except Exception:
+            logger.warning(
+                "repo recompute failed tenant_id=%s repo_root=%s",
+                tenant_id,
+                stored.repo_root,
+                exc_info=True,
+            )
+            failed.append(stored.repo_root)
+    await _recompute_registry_resolution(services, tenant_id, "")
+    logger.info(
+        "repo recompute finished tenant_id=%s recomputed=%d asserted=%d no_checkout=%d failed=%d",
+        tenant_id,
+        len(recomputed),
+        len(skipped_asserted),
+        len(skipped_no_checkout),
+        len(failed),
+    )
+    return RecomputeReport(
+        tenant_id=tenant_id,
+        recomputed=sorted(recomputed),
+        skipped_asserted=sorted(skipped_asserted),
+        skipped_no_checkout=sorted(skipped_no_checkout),
+        failed=sorted(failed),
+    )
+
+
+@router.post(
+    "/{operator_id}/tenants/{tenant_id}/repos/adopt",
+    response_model=AdoptReport,
+)
+@traced("edge.operator.repo.adopt")
+@timed("edge.operator.repo.adopt")
+async def adopt_repos(
+    request: Request, operator_id: str, tenant_id: str, body: AdoptBody
+) -> AdoptReport:
+    """Adopt high-confidence provisional rows. Dry run unless asked.
+
+    Eligible means provisional plus services or provides present, no
+    UNRESOLVED edges, and every associated datasource bound in the tenant
+    catalog (or the row ignores unbound-datasource). Apply flips provisional
+    to False and re-stamps; everything else reports its reasons untouched.
+    """
+    await _may_use_tenant(request, operator_id, tenant_id, admin=True)
+    services = require_operator_services(request)
+    tenant = await services.tenants.get(tenant_id)
+    if tenant is None or tenant.operator_id != operator_id:
+        raise HTTPException(status_code=404, detail=f"unknown tenant: {tenant_id}")
+    catalog_ids = {
+        row.datasource_id for row in await services.datasources.list_for_tenant(tenant_id)
+    }
+    logger.debug("repo adopt requested tenant_id=%s dry_run=%s", tenant_id, body.dry_run)
+    adopted: list[str] = []
+    ineligible: list[AdoptBlock] = []
+    adoptable, blocked = partition_adoptable(
+        tuple(await services.registry.list_for_tenant(tenant_id)), catalog_ids
+    )
+    for repo_root, reasons in blocked:
+        ineligible.append(AdoptBlock(repo_root=repo_root, reasons=reasons))
+    if body.dry_run:
+        adopted.extend(row.repo_root for row in adoptable)
+    else:
+        for stored in adoptable:
+            try:
+                await services.registry.record(mark_adopted(stored))
+                adopted.append(stored.repo_root)
+            except Exception:
+                logger.warning(
+                    "repo adopt failed tenant_id=%s repo_root=%s",
+                    tenant_id,
+                    stored.repo_root,
+                    exc_info=True,
+                )
+                ineligible.append(AdoptBlock(repo_root=stored.repo_root, reasons=["record-failed"]))
+    logger.info(
+        "repo adopt finished tenant_id=%s dry_run=%s adopted=%d ineligible=%d",
+        tenant_id,
+        body.dry_run,
+        len(adopted),
+        len(ineligible),
+    )
+    return AdoptReport(
+        tenant_id=tenant_id,
+        dry_run=body.dry_run,
+        adopted=sorted(adopted),
+        ineligible=sorted(ineligible, key=lambda block: block.repo_root),
+    )
+
+
 @router.post("/memberships", response_model=Membership, status_code=201)
 @traced("edge.operator.membership.grant")
 @timed("edge.operator.membership.grant")
 async def grant_membership(request: Request, body: GrantMembershipBody) -> Membership:
     """Record one membership grant. Granter must be tenant admin or root."""
+    return await _grant_membership(request, "", body)
+
+
+@router.post("/{operator_id}/memberships", response_model=Membership, status_code=201)
+@traced("edge.operator.membership.grant.scoped")
+@timed("edge.operator.membership.grant.scoped")
+async def grant_membership_scoped(
+    request: Request, operator_id: str, body: GrantMembershipBody
+) -> Membership:
+    """Operator-scoped grant alias. Path operator must own the tenant."""
+    return await _grant_membership(request, operator_id, body)
+
+
+async def _grant_membership(
+    request: Request, operator_id: str, body: GrantMembershipBody
+) -> Membership:
+    """Shared grant flow for both the bare and operator-scoped paths."""
     require_actor(request, body.granted_by)
     services = require_operator_services(request)
     logger.debug(
@@ -2535,6 +3564,8 @@ async def grant_membership(request: Request, body: GrantMembershipBody) -> Membe
     )
     tenant = await services.tenants.get(body.tenant_id)
     if tenant is None:
+        raise HTTPException(status_code=404, detail=f"unknown tenant: {body.tenant_id}")
+    if operator_id and tenant.operator_id != operator_id:
         raise HTTPException(status_code=404, detail=f"unknown tenant: {body.tenant_id}")
     user = await services.users.get(body.user_id)
     if user is None:
@@ -2953,6 +3984,7 @@ __all__ = [
     "get_tenant",
     "get_user",
     "grant_membership",
+    "grant_membership_scoped",
     "list_memberships",
     "patch_operator",
     "resolve_session_route",

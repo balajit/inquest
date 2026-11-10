@@ -129,9 +129,12 @@ class ScanRepoBody(BaseModel):
 class CaptureRepoBody(BaseModel):
     """Capture one repo: clone for evidence, record asserted services.
 
-    Empty services or datasources are mined from the finished checkout and
+    Omitted services/datasources are mined from the finished checkout and
     recorded provisional, mirroring the chained org path — the author adopts
-    them later through scan plus PATCH.
+    them later through scan plus PATCH. An explicit empty list asserts
+    proven-empty and skips mining for that field. kind defaults
+    server-side (service iff services are known, else library) unless the
+    curator overrides it; provides carries library coordinates.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -142,15 +145,24 @@ class CaptureRepoBody(BaseModel):
         default="", max_length=64, description="Provider repo id for transfer checks."
     )
     name: str = Field(default="", max_length=128, description="Display name override.")
-    services: list[str] = Field(
-        default_factory=list, description="Asserted hosted services; mined when empty."
+    services: list[str] | None = Field(
+        default=None, description="Asserted hosted services; omitted means mine, [] asserts empty."
     )
-    datasources: list[str] = Field(
-        default_factory=list, description="Gateway scope keys; mined when empty."
+    datasources: list[str] | None = Field(
+        default=None, description="Gateway scope keys; omitted means mine, [] asserts empty."
+    )
+    kind: Literal["service", "library"] | None = Field(
+        default=None, description="Curator override; omitted starts library, routes promote."
+    )
+    provides: list[str] | None = Field(
+        default=None, description="Library coordinates; omitted means none asserted."
     )
     summary: str = Field(default="", max_length=2000)
     credential: str = Field(
-        default="", max_length=128, description="Stored token for private remotes."
+        default="",
+        max_length=128,
+        description="Stored token for private remotes. Empty inherits the bound "
+        "profile's credential, else anonymous.",
     )
 
 
@@ -263,11 +275,17 @@ class KeyTablesReport(BaseModel):
 
 
 class PatchRepoBody(BaseModel):
-    """Apply curated capture content. Repo anchor never changes."""
+    """Apply curated capture content. Repo anchor never changes.
+
+    Present keys are authoritative: an explicit empty list clears the
+    field. Omitted keys leave the field unchanged.
+    """
 
     model_config = ConfigDict(frozen=True)
 
+    kind: Literal["service", "library"] | None = Field(default=None)
     services: list[str] | None = Field(default=None)
+    provides: list[str] | None = Field(default=None)
     datasources: list[str] | None = Field(default=None)
     summary: str | None = Field(default=None, max_length=2000)
     owns: list[str] | None = Field(default=None)
@@ -277,6 +295,55 @@ class PatchRepoBody(BaseModel):
     ignored_findings: list[str] | None = Field(
         default=None, description="Finding codes the author explicitly ignored."
     )
+
+
+class RecomputeReport(BaseModel):
+    """Provisional-row refresh outcome. Repo roots per bucket, never payloads."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tenant_id: str = Field(description="Owning tenant, always enforced.")
+    recomputed: list[str] = Field(
+        default_factory=list, description="Roots re-mined from their checkout."
+    )
+    skipped_asserted: list[str] = Field(
+        default_factory=list, description="Non-provisional rows, curator-owned."
+    )
+    skipped_no_checkout: list[str] = Field(
+        default_factory=list, description="Provisional rows with no checkout on disk."
+    )
+    failed: list[str] = Field(default_factory=list, description="Roots that errored mid-refresh.")
+
+
+class AdoptBody(BaseModel):
+    """Adopt provisional rows. Dry run by default; nothing flips unreviewed."""
+
+    model_config = ConfigDict(frozen=True)
+
+    dry_run: bool = Field(default=True, description="True reports eligibility only.")
+
+
+class AdoptBlock(BaseModel):
+    """One ineligible row with its machine-readable reasons."""
+
+    model_config = ConfigDict(frozen=True)
+
+    repo_root: str = Field(description="Canonical repo anchor.")
+    reasons: list[str] = Field(
+        default_factory=list,
+        description="already-adopted, no-services, unresolved-edges:N, unbound-datasources:ids.",
+    )
+
+
+class AdoptReport(BaseModel):
+    """Adoption outcome. Adopted roots plus per-row ineligibility reasons."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tenant_id: str = Field(description="Owning tenant, always enforced.")
+    dry_run: bool = Field(description="True when nothing was flipped.")
+    adopted: list[str] = Field(default_factory=list, description="Roots adopted this call.")
+    ineligible: list[AdoptBlock] = Field(default_factory=list)
 
 
 class SubmitCredentialBody(BaseModel):
@@ -489,6 +556,10 @@ class TenantDatasourceRead(BaseModel):
     datasource_id: str = Field(description="Shared name repos claim.")
     dialect: str = Field(default="postgresql", description="Catalog adapter.")
     credential: str = Field(default="", description="Credential-store name, not the secret.")
+    host: str = Field(default="", description="Database host; empty defers to the credential.")
+    port: str = Field(default="", description="Database port; empty defers to the credential.")
+    database: str = Field(default="", description="Database or service name; empty defers.")
+    tcps: bool = Field(default=False, description="True when the endpoint requires TLS.")
     schemas: list[str] = Field(default_factory=list, description="Approved schemas.")
     tables: list[str] = Field(default_factory=list, description="Approved tables.")
     verified: bool = Field(default=False, description="True after a passing probe.")
@@ -516,6 +587,10 @@ class TenantDatasourceBody(BaseModel):
     )
     dialect: str | None = Field(default=None, max_length=16)
     credential: str | None = Field(default=None, max_length=128)
+    host: str | None = Field(default=None, max_length=256)
+    port: str | None = Field(default=None, max_length=16)
+    database: str | None = Field(default=None, max_length=256)
+    tcps: bool | None = Field(default=None)
     schemas: list[str] | None = Field(default=None, description="Approved schemas.")
     tables: list[str] | None = Field(default=None, description="Approved tables.")
     stats_polling_disabled: bool | None = Field(
@@ -529,6 +604,52 @@ class VerifyTenantDatasourceBody(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     datasource_id: str = Field(min_length=1, max_length=128)
+
+
+class DatasourceSignalRead(BaseModel):
+    """Live liveness for one datasource. Advisory ordering input, never admission.
+
+    Reasons carry the firing signals in consult order: verified leads, hot
+    breaks ties. Unknown ids read unsigned with empty reasons, never an error.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    datasource_id: str = Field(description="Shared name repos claim.")
+    verified: bool = Field(default=False, description="Probe-proven connection.")
+    hot: bool = Field(default=False, description="Folded activity says write-hot.")
+    reasons: list[str] = Field(
+        default_factory=list, description="Firing signals: verified leads, hot follows."
+    )
+
+
+class DatasourceSignalsReport(BaseModel):
+    """Tenant liveness over the shared knowledge base. Members read."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tenant_id: str = Field(description="Owning tenant, always enforced.")
+    signals: list[DatasourceSignalRead] = Field(default_factory=list)
+
+
+class SampleResult(BaseModel):
+    """One on-demand sample-now outcome. The closed decision vocabulary, verbatim.
+
+    sampled means counts folded this call; skipped:<reason> names the
+    enrollment rule that excluded the target (no-snapshot means verify first,
+    the sweep writes the snapshot); failed:auth means confirmed auth-death
+    (the flag was un-verified); failed:reflect and failed:tick are transient
+    faults that never flip the flag.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    tenant_id: str = Field(description="Owning tenant, always enforced.")
+    datasource_id: str = Field(description="Sampled datasource.")
+    decision: str = Field(
+        description="Closed decision: sampled, skipped:<reason>, or failed:<reason>."
+    )
+    samples: int = Field(default=0, ge=0, description="Tables folded this call.")
 
 
 class TenantDatasourceConnectionRead(BaseModel):
@@ -673,6 +794,8 @@ __all__ = [
     "CredentialSummary",
     "CreateTenantBody",
     "CreateUserBody",
+    "DatasourceSignalRead",
+    "DatasourceSignalsReport",
     "EnsureOperatorBody",
     "GrantMembershipBody",
     "InventoryOrg",
@@ -687,6 +810,9 @@ __all__ = [
     "OrgRepoOutcome",
     "OrgRunStatus",
     "CaptureRepoBody",
+    "AdoptBody",
+    "AdoptBlock",
+    "AdoptReport",
     "PatchApplicationBody",
     "PatchRepoBody",
     "PatchTenantBody",
@@ -697,4 +823,6 @@ __all__ = [
     "SubmitCredentialBody",
     "ResolveSessionBody",
     "RevokeMembershipBody",
+    "RecomputeReport",
+    "SampleResult",
 ]

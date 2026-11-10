@@ -267,6 +267,10 @@ class TenantDatasourceRow(MetadataBase):
     datasource_id: Mapped[str] = mapped_column(String(128), nullable=False)
     dialect: Mapped[str] = mapped_column(String(16), nullable=False, default="postgresql")
     credential: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    host: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    port: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    database: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    tcps: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     schemas: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     tables: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -330,6 +334,83 @@ class ProfileChangeRow(MetadataBase):
     )
 
 
+class DatasourceSweepRunRow(MetadataBase):
+    """One datasource sweep run. Durable handle for resume across restarts.
+
+    Re-run resumes from what was already started: the latest row per
+    (tenant, datasource) is the single-flight key, and a restart marks
+    running rows interrupted so the next trigger starts fresh. No RLS;
+    tenant isolation rides the tenant_id predicate like candidates.
+    """
+
+    __tablename__ = "datasource_sweep_run"
+    __table_args__ = (
+        UniqueConstraint("run_id", name="uq_sweep_run_id"),
+        Index("ix_sweep_run_tenant_datasource", "tenant_id", "datasource_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    datasource_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    configuration_key: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="running")
+    detail: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    owners_done: Mapped[int] = mapped_column(nullable=False, default=0)
+    owners_total: Mapped[int] = mapped_column(nullable=False, default=0)
+    tables_swept: Mapped[int] = mapped_column(nullable=False, default=0)
+    tables_refused: Mapped[int] = mapped_column(nullable=False, default=0)
+    complete: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class RepoCloneRunRow(MetadataBase):
+    """One repo clone run. Durable handle for resume across restarts.
+
+    Re-run resumes from what was already started: the latest row per
+    (tenant, repo_root, branch) names the checkout being built, and a
+    restart marks cloning rows queued so the next capture retries. No RLS;
+    tenant isolation rides the tenant_id predicate like candidates.
+    """
+
+    __tablename__ = "repo_clone_run"
+    __table_args__ = (
+        UniqueConstraint("run_id", name="uq_clone_run_id"),
+        Index("ix_clone_run_tenant_repo", "tenant_id", "repo_root"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    repo_root: Mapped[str] = mapped_column(String(320), nullable=False, index=True)
+    branch: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    remote_url: Mapped[str] = mapped_column(String(1024), nullable=False, default="")
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    revision_sha: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    detail: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    attempt: Mapped[int] = mapped_column(nullable=False, default=1)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
 class ProfileRepoCandidateRow(MetadataBase):
     """One enumerated org repo under a profile. Selection and stage persist.
 
@@ -371,12 +452,14 @@ class ProfileRepoCandidateRow(MetadataBase):
 
 __all__ = [
     "ApplicationProfileRow",
+    "DatasourceSweepRunRow",
     "InquestUserRow",
     "MembershipRow",
     "OperatorRecordRow",
     "OperatorRow",
     "ProfileChangeRow",
     "ProfileRepoCandidateRow",
+    "RepoCloneRunRow",
     "TenantDatasourceRow",
     "TenantCredentialRow",
     "TenantKeyRow",

@@ -5,10 +5,9 @@ the datasource is verified and not opted out), skips running sweeps, and per
 table takes a guarded count read within the shared count timeout and budget.
 One transaction per target dual-writes raw samples plus folded windows; the
 poller never flips verified and never touches structure. Dead credentials
-surface as loud failures on the tick report, not silent skips.
+surface as loud failures on the tick report, never silent skips.
 
-Oracle only for now: other dialects have no count primitive, so the poller
-logs the skip and moves on.
+Oracle and Postgres count; other dialects log the skip and move on.
 """
 
 from __future__ import annotations
@@ -25,7 +24,7 @@ from inquest.foundation.logging import get_logger
 from inquest.foundation.resiliency import AuthFailedError
 from inquest.foundation.telemetry import timed, traced
 from inquest.operator.credentials import CredentialStorePort
-from inquest.operator.datasources import TenantDatasource
+from inquest.operator.datasources import TenantDatasource, resolve_dsn
 from inquest.operator.model import Tenant
 from inquest.operator.sweep import sweep_summary_for
 from inquest.runtime.config import RuntimeConfig
@@ -82,12 +81,20 @@ class PollTickReport(BaseModel):
     targets: tuple[PollTargetResult, ...] = Field(default=())
 
 
-def plan_poll(*, disabled: bool, sweep_running: bool, snapshot_present: bool, oracle: bool) -> str:
+def plan_poll(
+    *,
+    disabled: bool,
+    sweep_running: bool,
+    snapshot_present: bool,
+    oracle: bool,
+    postgres: bool = False,
+) -> str:
     """Pure skip-rule planner. Returns sampled or skipped:<reason>.
 
     Order matters: an explicit opt-out wins over every other state, then the
     running sweep (sampling under a rescan double-reads the estate), then
     missing snapshots (nothing to fold against), then dialect support.
+    Oracle and Postgres count; every other dialect skips.
     """
     if disabled:
         return f"skipped:{_SKIP_DISABLED}"
@@ -95,7 +102,7 @@ def plan_poll(*, disabled: bool, sweep_running: bool, snapshot_present: bool, or
         return f"skipped:{_SKIP_SWEEP_RUNNING}"
     if not snapshot_present:
         return f"skipped:{_SKIP_NO_SNAPSHOT}"
-    if not oracle:
+    if not (oracle or postgres):
         return f"skipped:{_SKIP_UNSUPPORTED_DIALECT}"
     return "sampled"
 
@@ -273,13 +280,21 @@ async def _to_target(deps: PollerDeps, entry: TenantDatasource) -> PollTarget | 
             entry.datasource_id,
         )
         return None
+    resolved = resolve_dsn(entry, plaintext)
+    if resolved is None:
+        logger.warning(
+            "poll target unbuildable DSN tenant_id=%s datasource_id=%s",
+            entry.tenant_id,
+            entry.datasource_id,
+        )
+        return None
     return PollTarget(
         tenant_id=entry.tenant_id,
         datasource_id=entry.datasource_id,
         source=DatasourceRef(
             datasource_id=entry.datasource_id,
             dialect=DatabaseDialect(entry.dialect),
-            dsn=SecretStr(plaintext.decode("utf-8", errors="replace")),
+            dsn=SecretStr(resolved.decode("utf-8", errors="replace")),
         ),
     )
 
@@ -313,6 +328,7 @@ async def sample_target(deps: PollerDeps, target: PollTarget, now: datetime) -> 
         sweep_running=run is not None and run.state == "running",
         snapshot_present=snapshot is not None,
         oracle=target.source.dialect is DatabaseDialect.ORACLE,
+        postgres=target.source.dialect is DatabaseDialect.POSTGRESQL,
     )
     if decision != "sampled" or snapshot is None:
         logger.debug(
@@ -330,14 +346,24 @@ async def sample_target(deps: PollerDeps, target: PollTarget, now: datetime) -> 
             tenant_id=target.tenant_id, datasource_id=target.datasource_id, decision=decision
         )
     try:
-        reflected = await run_blocking(
-            reflect_oracle_sync,
-            target.source,
-            keys,
-            count_timeout_s=deps.runtime_config.count_timeout_s,
-            count_budget_s=deps.runtime_config.count_budget_s,
-            partition_slice_limit=deps.runtime_config.count_partition_slices,
-        )
+        if target.source.dialect is DatabaseDialect.POSTGRESQL:
+            from inquest.runtime.db import reflect_postgres_counts
+
+            reflected = await reflect_postgres_counts(
+                target.source,
+                keys,
+                count_timeout_s=deps.runtime_config.count_timeout_s,
+                count_budget_s=deps.runtime_config.count_budget_s,
+            )
+        else:
+            reflected = await run_blocking(
+                reflect_oracle_sync,
+                target.source,
+                keys,
+                count_timeout_s=deps.runtime_config.count_timeout_s,
+                count_budget_s=deps.runtime_config.count_budget_s,
+                partition_slice_limit=deps.runtime_config.count_partition_slices,
+            )
     except Exception as exc:
         mapped = map_db_error(exc, target.source.datasource_id)
         if isinstance(mapped, AuthFailedError):

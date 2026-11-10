@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,11 +23,18 @@ def _row_to_domain(row: RepositoryRegistryRow) -> RepositoryDetails:
     """Rebuild the recorded capture. Legacy rows predate the contract, so a
     violation fails closed naming tenant and repo instead of a bare 500."""
     try:
+        # Null kind marks pre-kind rows: service iff services were recorded.
+        stored_kind = getattr(row, "kind", None) or ""
+        kind: Literal["service", "library"] = "service" if row.services else "library"
+        if stored_kind in ("service", "library"):
+            kind = stored_kind  # type: ignore[assignment]
         return RepositoryDetails(
             tenant_id=row.tenant_id,
             repo_root=row.repo_root,
             name=row.name,
+            kind=kind,
             services=tuple(row.services),
+            provides=tuple(getattr(row, "provides", None) or []),
             external_services=tuple(
                 ServiceConnection.model_validate(item) for item in row.external_services
             ),
@@ -76,7 +85,9 @@ class RepositoryRegistryRepository:
                     tenant_id=entry.tenant_id,
                     repo_root=entry.repo_root,
                     name=entry.name,
+                    kind=entry.kind,
                     services=list(entry.services),
+                    provides=list(entry.provides),
                     external_services=[
                         item.model_dump(mode="json") for item in entry.external_services
                     ],
@@ -105,7 +116,9 @@ class RepositoryRegistryRepository:
             )
             return entry
         row.name = entry.name
+        row.kind = entry.kind
         row.services = list(entry.services)
+        row.provides = list(entry.provides)
         row.external_services = [item.model_dump(mode="json") for item in entry.external_services]
         row.datasources = list(entry.datasources)
         row.datasource_schemas = {

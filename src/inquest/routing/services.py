@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Mapping, Sequence
 
 from inquest.code_intel.tables import TableActivity
@@ -56,7 +57,9 @@ def inventory_digest(inventory: Sequence[RepoEntry]) -> str:
         [
             {
                 "repo_root": entry.repo_root,
+                "kind": entry.kind,
                 "service_names": sorted(entry.service_names),
+                "provides": sorted(entry.provides),
                 "datasource_ids": sorted(entry.datasource_ids),
                 "owns": sorted(entry.owns),
                 "exposed_paths": sorted(entry.exposed_paths),
@@ -290,8 +293,21 @@ class RepoGuidingAgent:
         graph_allowed = True
         model_name = ""
         graph_names = set(graph_tool_names())
-        for _ in range(_MAX_TURNS):
+        for turn in range(_MAX_TURNS):
             tools = full_routing_tools() if graph_allowed else (SUBMIT_TOOL,)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "routing llm request tenant_id=%s frame_id=%s turn=%d payload=%s",
+                    request.tenant_id,
+                    request.frame_id,
+                    turn,
+                    json.dumps(
+                        {
+                            "tools": [tool.name for tool in tools],
+                            "messages": [message.model_dump(mode="json") for message in messages],
+                        }
+                    ),
+                )
             try:
                 completion = await self._llm.complete(
                     CompletionRequest(messages=tuple(messages), tools=tools, tool_choice="required")
@@ -305,6 +321,14 @@ class RepoGuidingAgent:
                     request.frame_id,
                 )
                 raise
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "routing llm response tenant_id=%s frame_id=%s turn=%d payload=%s",
+                    request.tenant_id,
+                    request.frame_id,
+                    turn,
+                    json.dumps(completion.model_dump(mode="json")),
+                )
             model_name = completion.model or model_name
             if not completion.tool_calls:
                 hints = _parse_hints(completion.text, entries)

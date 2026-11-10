@@ -1,4 +1,4 @@
-"""C00 checkout analysis: mined services, datasources, owns, fallbacks."""
+"""C00 checkout analysis: mined services, datasources, owns, and empty results."""
 
 from __future__ import annotations
 
@@ -13,22 +13,23 @@ from inquest.runtime.checkout import read_checkout
 _FIXTURES = Path(__file__).resolve().parents[3] / "tests" / "fixtures" / "c05"
 
 
-def test_analyze_missing_checkout_falls_back() -> None:
-    """Doubles and odd trees mine nothing; fallbacks keep the contract."""
+def test_analyze_missing_checkout_mines_nothing() -> None:
+    """Doubles and odd trees mine nothing; empty stays empty, never fallback."""
     analysis = analyze_checkout(Path("/nonexistent-checkout"), "acme/shop", [], [])
-    assert analysis.services, "miner or slug fallback keeps services non-empty"
-    assert analysis.datasources == ("acme/shop",)
+    assert analysis.services == ()
+    assert analysis.datasources == ()
+    assert analysis.provides == ()
     assert analysis.owns == ()
     assert analysis.languages == ()
 
 
-def test_analyze_sample_python_mines_services() -> None:
-    """Real checkouts mine real names; fallbacks never appear alongside."""
+def test_analyze_sample_python_without_manifests_mines_nothing() -> None:
+    """No manifests means no service proposals; the directory slug is never mined."""
     dest = _FIXTURES / "sample-python"
     corpus = read_checkout(dest)
     analysis = analyze_checkout(dest, "acme/shop", list(corpus.facts_docs), [])
-    assert analysis.services, "sample-python must mine at least one service"
-    assert analysis.datasources, "datasource fallback keeps the contract"
+    assert analysis.services == ()
+    assert analysis.datasources == ()
     assert isinstance(analysis.owns, tuple)
     assert analysis.languages, "python suffix must classify a language"
 
@@ -47,15 +48,12 @@ def test_collect_xml_documents_bounds_reads(tmp_path: Path) -> None:
 
 
 def _java_entity(dest: Path) -> None:
-    (dest / "Order.java").write_text(
-        "@Entity\n@Table(name = \"orders\")\npublic class Order {\n}\n"
-    )
+    (dest / "Order.java").write_text('@Entity\n@Table(name = "orders")\npublic class Order {\n}\n')
 
 
 def _spring_jndi(dest: Path, *names: str) -> None:
     lookups = "".join(
-        f'<jee:jndi-lookup id="ds{index}" jndi-name="{name}" />'
-        for index, name in enumerate(names)
+        f'<jee:jndi-lookup id="ds{index}" jndi-name="{name}" />' for index, name in enumerate(names)
     )
     (dest / "datasource.xml").write_text(f"<beans>{lookups}</beans>")
 

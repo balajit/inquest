@@ -13,7 +13,7 @@ Status: phases 1–5 built and committed; what follows runs under explicit go pe
 
 ### Phase 1 — Sweep runner and handles
 
-- Sweep run records, per-datasource single-flight, verify-handle plus `GET datasource` state plus `GET .../sweeps/{run_id}` status endpoint, UI poll rendering.
+- Sweep run records, per-datasource single-flight, explicit sweep-submit (202 plus run key) plus `GET datasource` state plus `GET .../sweeps/{run_id}` status endpoint, UI poll rendering; verify returns the flag only.
 - Rules pinned by tests: second trigger returns the same `run_id`; failed sweep leaves `verified` true; blocking reflection on bridge/pool, never the event loop.
 - Gates: `ruff`, `mypy` strict on touched files, new c12 route tests green, existing suites green.
 

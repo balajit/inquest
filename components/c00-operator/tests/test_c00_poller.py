@@ -177,6 +177,12 @@ def test_plan_poll_orders_skip_rules() -> None:
         "sampled"
     )
     assert (
+        plan_poll(
+            disabled=False, sweep_running=False, snapshot_present=True, oracle=False, postgres=True
+        )
+        == "sampled"
+    )
+    assert (
         plan_poll(disabled=True, sweep_running=True, snapshot_present=False, oracle=False)
         == "skipped:disabled"
     )
@@ -333,19 +339,31 @@ def test_sample_target_skips_running_sweep(
     assert snapshots.writes == []
 
 
-def test_sample_target_skips_missing_snapshot_and_dialect() -> None:
-    """No snapshot means nothing to fold; Postgres has no count primitive yet."""
+def test_sample_target_skips_missing_snapshot_and_dialect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No snapshot means nothing to fold; Postgres counts through its own path."""
+    import inquest.runtime.db as db
+
     deps, snapshots, _ = _deps(snapshots=[])
     result = asyncio.run(sample_target(deps, _target(), datetime.now(UTC)))
     assert result.decision == "skipped:no-snapshot"
     assert snapshots.writes == []
 
-    deps, snapshots, _ = _deps(snapshots=[_snapshot()])
+    async def _counts(source: object, keys: object, **kwargs: object) -> list[ReflectedTable]:
+        return [
+            ReflectedTable(name="orders", schema_name="billing", row_count=9),
+        ]
+
+    monkeypatch.setattr(db, "reflect_postgres_counts", _counts)
+    pg_snapshot = _snapshot(dialect=DatabaseDialect.POSTGRESQL)
+    deps, snapshots, _ = _deps(snapshots=[pg_snapshot])
     result = asyncio.run(
         sample_target(deps, _target(DatabaseDialect.POSTGRESQL), datetime.now(UTC))
     )
-    assert result.decision == "skipped:unsupported-dialect"
-    assert snapshots.writes == []
+    assert result.decision == "sampled"
+    assert result.samples == 1
+    assert len(snapshots.writes) == 1
 
 
 def test_sample_target_failure_is_loud_and_keeps_verified(

@@ -10,6 +10,8 @@ from fastapi import Request
 
 from inquest.code_intel.search import CodeSearchPort
 from inquest.evidence.gateway import EvidenceGatewayPort
+from inquest.profiles.grants import GrantPort
+from inquest.routing.model import DatasourceSignalsPort
 from inquest.runtime.db import DatabaseCatalogPort
 from inquest.runtime.logs import LogSearchPort
 from inquest.runtime.signals import SignalsPublisher
@@ -35,6 +37,8 @@ class EdgeServices:
     checkout_root: Path
     signals: SignalsPublisher | None = None
     erasure: DatasourceErasurePort | None = None
+    datasource_signals: DatasourceSignalsPort | None = None
+    grants: GrantPort | None = None
 
 
 def require_services(request: Request) -> EdgeServices:

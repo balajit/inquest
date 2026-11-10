@@ -25,7 +25,10 @@ class RepositoryRegistryRow(InvestigationsBase):
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     repo_root: Mapped[str] = mapped_column(String(512), nullable=False)
     name: Mapped[str] = mapped_column(String(256), nullable=False)
+    kind: Mapped[str | None] = mapped_column(String(16), nullable=True, default=None)
+    """Null only on pre-kind rows, which derive via the grandfather rule."""
     services: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    provides: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     external_services: Mapped[list[dict[str, object]]] = mapped_column(
         JSON, nullable=False, default=list
     )

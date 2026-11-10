@@ -464,6 +464,10 @@ class CodeTableLinkRequest(BaseModel):
     datasource_id: str = Field(
         default="default", min_length=1, description="Datasource owning catalog tables."
     )
+    bindings: list[TableSchema] = Field(
+        default_factory=list,
+        description="Synthesized mapping hubs merged under DDL precedence.",
+    )
 
 
 class CodeTableLinkResult(BaseModel):
@@ -509,6 +513,26 @@ def is_link_table(schema: TableSchema) -> bool:
     for foreign in schema.foreign_keys:
         keyed.update(foreign.columns)
     return all(column.name in keyed for column in schema.columns)
+
+
+def _binding_host_key(
+    catalog: dict[tuple[str, str], TableSchema], bound: TableSchema
+) -> tuple[str, str] | None:
+    """DDL hub a schema-flexible binding folds into. None means a new hub.
+
+    Same table name (case-insensitive) where either side leaves the schema
+    empty or both schemas agree: the synthesized hub names the same table
+    the DDL row already describes, so it merges instead of shadowing it.
+    """
+    wanted = bound.table_ref.table_name.casefold()
+    bound_schema = bound.schema_name.casefold()
+    for key, hub in catalog.items():
+        if hub.table_ref.table_name.casefold() != wanted:
+            continue
+        hub_schema = hub.schema_name.casefold()
+        if not bound_schema or not hub_schema or hub_schema == bound_schema:
+            return key
+    return None
 
 
 def rank_hubs(tables: list[TableSchema], operations: list[DbOperationRef]) -> list[CodeHubScore]:
@@ -565,16 +589,28 @@ def rank_hubs(tables: list[TableSchema], operations: list[DbOperationRef]) -> li
 @traced("code.link_tables")
 @timed("code.link_tables")
 def link_tables(request: CodeTableLinkRequest) -> CodeTableLinkResult:
-    """Parse DDL documents, then split operations by catalog membership."""
+    """Parse DDL documents, merge synthesized hubs, split operations by membership."""
     logger.debug(
-        "tables request received ddl_docs=%d operations=%d datasource_id=%s",
+        "tables request received ddl_docs=%d bindings=%d operations=%d datasource_id=%s",
         len(request.ddl_documents),
+        len(request.bindings),
         len(request.operations),
         request.datasource_id,
     )
     catalog: dict[tuple[str, str], TableSchema] = {}
     for document in request.ddl_documents:
         _parse_into(document.text, catalog, request.datasource_id)
+    for bound in request.bindings:
+        key = _table_key(bound.schema_name, bound.table_ref.table_name)
+        if key in catalog or _binding_host_key(catalog, bound) is not None:
+            logger.debug(
+                "binding hub superseded by DDL schema=%s table=%s datasource_id=%s",
+                bound.schema_name,
+                bound.table_ref.table_name,
+                request.datasource_id,
+            )
+            continue
+        catalog[key] = bound
     tables = list(catalog.values())
     linked: list[DbOperationRef] = []
     unlinked: set[str] = set()

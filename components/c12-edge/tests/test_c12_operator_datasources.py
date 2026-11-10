@@ -246,7 +246,7 @@ def test_validate_prefers_catalog_over_profile_bindings() -> None:
         json={
             "remote": "https://github.com/acme/shop",
             "services": ["api"],
-            "datasources": ["db"],
+            "datasources": ["billing"],
         },
     )
     assert captured.status_code == 201, captured.text

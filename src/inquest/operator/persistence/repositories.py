@@ -29,6 +29,7 @@ from inquest.operator.model import (
 from inquest.operator.onboarding import OperatorRecord, RecordTransitionError, transition_record
 from inquest.operator.persistence.models import (
     ApplicationProfileRow,
+    DatasourceSweepRunRow,
     InquestUserRow,
     MembershipRow,
     OperatorKeyRow,
@@ -37,11 +38,13 @@ from inquest.operator.persistence.models import (
     OperatorSecretRow,
     ProfileChangeRow,
     ProfileRepoCandidateRow,
+    RepoCloneRunRow,
     TenantCredentialRow,
     TenantDatasourceRow,
     TenantKeyRow,
     TenantRow,
 )
+from inquest.operator.run_records import CloneRunRecord, SweepRunRecord
 
 logger = get_logger(__name__)
 
@@ -1269,6 +1272,10 @@ class DatasourceCatalogRepository:
             datasource_id=row.datasource_id,
             dialect=row.dialect,  # type: ignore[arg-type]
             credential=row.credential,
+            host=getattr(row, "host", None) or "",
+            port=getattr(row, "port", None) or "",
+            database=getattr(row, "database", None) or "",
+            tcps=bool(getattr(row, "tcps", False)),
             schemas=tuple(row.schemas),
             tables=tuple(row.tables),
             verified=row.verified,
@@ -1283,6 +1290,10 @@ class DatasourceCatalogRepository:
             self._session.add(row)
         row.dialect = entry.dialect
         row.credential = entry.credential
+        row.host = entry.host
+        row.port = entry.port
+        row.database = entry.database
+        row.tcps = entry.tcps
         row.schemas = list(entry.schemas)
         row.tables = list(entry.tables)
         row.verified = entry.verified
@@ -1443,3 +1454,211 @@ class OperatorRecordRepository:
         result = await self._session.execute(statement)
         rows = result.scalars().all()
         return [(str(row.id), _record_to_domain(row)) for row in rows]
+
+
+def _sweep_to_domain(row: DatasourceSweepRunRow) -> SweepRunRecord:
+    """Rebuild the sweep row. Stored rows were validated at write time."""
+    return SweepRunRecord(
+        tenant_id=row.tenant_id,
+        datasource_id=row.datasource_id,
+        run_id=row.run_id,
+        configuration_key=row.configuration_key,
+        state=row.state,
+        detail=row.detail,
+        owners_done=row.owners_done,
+        owners_total=row.owners_total,
+        tables_swept=row.tables_swept,
+        tables_refused=row.tables_refused,
+        complete=row.complete,
+        truncated=row.truncated,
+        idempotency_key=row.idempotency_key,
+    )
+
+
+def _clone_to_domain(row: RepoCloneRunRow) -> CloneRunRecord:
+    """Rebuild the clone row. Stored rows were validated at write time."""
+    return CloneRunRecord(
+        tenant_id=row.tenant_id,
+        repo_root=row.repo_root,
+        branch=row.branch,
+        run_id=row.run_id,
+        remote_url=row.remote_url,
+        state=row.state,
+        revision_sha=row.revision_sha,
+        detail=row.detail,
+        attempt=row.attempt,
+        idempotency_key=row.idempotency_key,
+    )
+
+
+class SweepRunRepository:
+    """Durable sweep handles. Tenant predicate always on; no new RLS."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def put(self, record: SweepRunRecord) -> SweepRunRecord:
+        """Upsert one sweep run by run_id. Replays return the recorded row."""
+        result = await self._session.execute(
+            select(DatasourceSweepRunRow).where(
+                DatasourceSweepRunRow.run_id == record.run_id,
+            )
+        )
+        row = result.scalars().first()
+        if row is None:
+            row = DatasourceSweepRunRow(
+                tenant_id=record.tenant_id,
+                datasource_id=record.datasource_id,
+                run_id=record.run_id,
+            )
+            self._session.add(row)
+        row.configuration_key = record.configuration_key
+        row.state = record.state
+        row.detail = record.detail
+        row.owners_done = record.owners_done
+        row.owners_total = record.owners_total
+        row.tables_swept = record.tables_swept
+        row.tables_refused = record.tables_refused
+        row.complete = record.complete
+        row.truncated = record.truncated
+        row.idempotency_key = record.idempotency_key
+        await self._session.flush()
+        logger.debug(
+            "sweep run stored tenant_id=%s datasource_id=%s run_id=%s state=%s",
+            record.tenant_id,
+            record.datasource_id,
+            record.run_id,
+            record.state,
+        )
+        return _sweep_to_domain(row)
+
+    async def get(self, run_id: str) -> SweepRunRecord | None:
+        """Return one run by id, or None when never started."""
+        result = await self._session.execute(
+            select(DatasourceSweepRunRow).where(DatasourceSweepRunRow.run_id == run_id)
+        )
+        row = result.scalars().first()
+        return _sweep_to_domain(row) if row is not None else None
+
+    async def latest_for_datasource(
+        self, tenant_id: str, datasource_id: str
+    ) -> SweepRunRecord | None:
+        """Latest run for one datasource, or None when never swept."""
+        result = await self._session.execute(
+            select(DatasourceSweepRunRow)
+            .where(
+                DatasourceSweepRunRow.tenant_id == tenant_id,
+                DatasourceSweepRunRow.datasource_id == datasource_id,
+            )
+            .order_by(DatasourceSweepRunRow.created_at.desc())
+        )
+        row = result.scalars().first()
+        return _sweep_to_domain(row) if row is not None else None
+
+    async def find_by_idempotency(
+        self, tenant_id: str, datasource_id: str, idempotency_key: str
+    ) -> SweepRunRecord | None:
+        """Replay key lookup. Empty keys never match, so retries stay explicit."""
+        if not idempotency_key:
+            return None
+        result = await self._session.execute(
+            select(DatasourceSweepRunRow).where(
+                DatasourceSweepRunRow.tenant_id == tenant_id,
+                DatasourceSweepRunRow.datasource_id == datasource_id,
+                DatasourceSweepRunRow.idempotency_key == idempotency_key,
+            )
+        )
+        row = result.scalars().first()
+        return _sweep_to_domain(row) if row is not None else None
+
+    async def mark_interrupted(self, tenant_id: str) -> int:
+        """Fail running rows after a restart. Returns the marked count."""
+        result = await self._session.execute(
+            select(DatasourceSweepRunRow).where(
+                DatasourceSweepRunRow.tenant_id == tenant_id,
+                DatasourceSweepRunRow.state == "running",
+            )
+        )
+        rows = result.scalars().all()
+        for row in rows:
+            row.state = "failed"
+            row.detail = "interrupted by restart"
+        await self._session.flush()
+        return len(rows)
+
+
+class CloneRunRepository:
+    """Durable clone handles. Tenant predicate always on; no new RLS."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def put(self, record: CloneRunRecord) -> CloneRunRecord:
+        """Upsert one clone run by run_id. Replays return the recorded row."""
+        result = await self._session.execute(
+            select(RepoCloneRunRow).where(RepoCloneRunRow.run_id == record.run_id)
+        )
+        row = result.scalars().first()
+        if row is None:
+            row = RepoCloneRunRow(
+                tenant_id=record.tenant_id,
+                repo_root=record.repo_root,
+                branch=record.branch,
+                run_id=record.run_id,
+            )
+            self._session.add(row)
+        row.remote_url = record.remote_url
+        row.state = record.state
+        row.revision_sha = record.revision_sha
+        row.detail = record.detail
+        row.attempt = record.attempt
+        row.idempotency_key = record.idempotency_key
+        await self._session.flush()
+        logger.debug(
+            "clone run stored tenant_id=%s repo_root=%s run_id=%s state=%s",
+            record.tenant_id,
+            record.repo_root,
+            record.run_id,
+            record.state,
+        )
+        return _clone_to_domain(row)
+
+    async def get(self, run_id: str) -> CloneRunRecord | None:
+        """Return one run by id, or None when never started."""
+        result = await self._session.execute(
+            select(RepoCloneRunRow).where(RepoCloneRunRow.run_id == run_id)
+        )
+        row = result.scalars().first()
+        return _clone_to_domain(row) if row is not None else None
+
+    async def latest_for_repo(
+        self, tenant_id: str, repo_root: str, branch: str = ""
+    ) -> CloneRunRecord | None:
+        """Latest run for one repo, or None when never captured."""
+        result = await self._session.execute(
+            select(RepoCloneRunRow)
+            .where(
+                RepoCloneRunRow.tenant_id == tenant_id,
+                RepoCloneRunRow.repo_root == repo_root,
+                RepoCloneRunRow.branch == branch,
+            )
+            .order_by(RepoCloneRunRow.created_at.desc())
+        )
+        row = result.scalars().first()
+        return _clone_to_domain(row) if row is not None else None
+
+    async def requeue_cloning(self, tenant_id: str) -> int:
+        """Move cloning rows back to queued after a restart. Returns count."""
+        result = await self._session.execute(
+            select(RepoCloneRunRow).where(
+                RepoCloneRunRow.tenant_id == tenant_id,
+                RepoCloneRunRow.state == "cloning",
+            )
+        )
+        rows = result.scalars().all()
+        for row in rows:
+            row.state = "queued"
+            row.detail = "interrupted by restart"
+            row.attempt = row.attempt + 1
+        await self._session.flush()
+        return len(rows)

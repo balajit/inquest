@@ -30,25 +30,46 @@ def _record(
 
 def test_formatter_key_fields_lead_the_record() -> None:
     """Scope carriers sort first: timestamp, level, tenant, investigation,
-    correlation, then message; provenance and fault detail follow."""
+    then message; provenance follows. Null carriers, trace ids, and fault
+    fields are omitted, never rendered as null."""
     payload = json.loads(StructuredJsonFormatter().format(_record()))
     assert list(payload) == [
         "timestamp",
         "level",
         "tenant_id",
         "investigation_id",
-        "correlation_id",
         "message",
         "logger",
         "function",
         "line",
+    ]
+
+
+def test_formatter_optional_keys_join_when_set() -> None:
+    """Correlation, trace, and fault keys appear only when set."""
+    with scoped(tenant="t-1", investigation="i-1", correlation="c-1"):
+        from inquest.foundation.logging.core.context_filter import ContextFilter
+
+        record = _record()
+        assert ContextFilter().filter(record)
+        record.trace_id = "trace-1"
+        record.span_id = "span-1"
+        line = StructuredJsonFormatter().format(record)
+    payload = json.loads(line)
+    assert list(payload) == [
+        "timestamp",
+        "level",
+        "tenant_id",
+        "investigation_id",
+        "message",
+        "logger",
+        "function",
+        "line",
+        "correlation_id",
         "trace_id",
         "span_id",
-        "exc_type",
-        "exc_message",
-        "exc_stack",
-        "exc_frames_dropped",
     ]
+    assert payload["correlation_id"] == "c-1"
 
 
 def test_formatter_renders_fixed_schema_with_carriers() -> None:
@@ -67,7 +88,8 @@ def test_formatter_renders_fixed_schema_with_carriers() -> None:
     )
     assert payload["message"] == "hello"
     assert "secret_value" not in payload
-    assert payload["trace_id"] is None
+    assert "trace_id" not in payload
+    assert "span_id" not in payload
 
 
 def test_formatter_renders_exception_type_message_and_stack() -> None:
@@ -92,7 +114,7 @@ def test_formatter_renders_exception_type_message_and_stack() -> None:
     assert isinstance(payload["exc_stack"], list)
     assert payload["exc_stack"]
     assert all("4111" not in frame for frame in payload["exc_stack"])
-    assert payload["exc_frames_dropped"] == 0
+    assert "exc_frames_dropped" not in payload
 
 
 def _raise_nested(depth: int) -> None:
@@ -137,13 +159,13 @@ def test_formatter_stack_has_no_paths_or_source() -> None:
         assert len(parts) == 3 and parts[2].isdigit()
 
 
-def test_formatter_no_exception_means_nulls() -> None:
-    """Records without exc_info keep null type/message and empty stack."""
+def test_formatter_no_exception_omits_fault_fields() -> None:
+    """Records without exc_info omit fault keys instead of nulling them."""
     payload = json.loads(StructuredJsonFormatter().format(_record()))
-    assert payload["exc_type"] is None
-    assert payload["exc_message"] is None
-    assert payload["exc_stack"] == []
-    assert payload["exc_frames_dropped"] == 0
+    assert "exc_type" not in payload
+    assert "exc_message" not in payload
+    assert "exc_stack" not in payload
+    assert "exc_frames_dropped" not in payload
 
 
 def test_formatter_message_capped() -> None:

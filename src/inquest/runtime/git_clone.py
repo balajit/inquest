@@ -68,11 +68,60 @@ class ClonePort(Protocol):
 
 
 def clone_base() -> Path:
-    """Tenant checkout root. Outside the repo; env-overridable for prod."""
+    """Persistent checkout root. Outside the repo; env-configured for prod."""
     configured = os.environ.get("INQUEST_CLONE_BASE", "").strip()
     if configured:
         return Path(configured)
     return Path(tempfile.gettempdir()) / "inquest-checkouts"
+
+
+_SAFE_SEGMENT = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+"""Filesystem-safe scope segments. Mirrors the edge anchor vocabulary."""
+
+
+def _safe_scope(value: str) -> bool:
+    """True when a path scope segment is safe to join under the git home."""
+    return bool(value) and ".." not in value and set(value) <= _SAFE_SEGMENT
+
+
+def checkout_dir(operator_id: str, tenant_id: str, canonical: str) -> Path | None:
+    """Persistent checkout path. None when any scope segment is unsafe."""
+    if not _safe_scope(operator_id) or not _safe_scope(tenant_id):
+        return None
+    segments = canonical.split("/")
+    if (
+        not segments
+        or len(segments) > 2
+        or not all(part and ".." not in part and set(part) <= _SAFE_SEGMENT for part in segments)
+    ):
+        return None
+    return clone_base().joinpath(operator_id, tenant_id, *segments)
+
+
+def _sanitize_branch_slug(branch: str) -> str:
+    """Filesystem-safe branch slug plus a disambiguator when lossy."""
+    import hashlib
+
+    raw = branch.strip()
+    if not raw:
+        return "branch"
+    cleaned = "".join(char if char.isalnum() or char in "._-" else "_" for char in raw).strip("._-")
+    if not cleaned:
+        cleaned = "branch"
+    if cleaned != raw:
+        digest = hashlib.sha1(branch.encode("utf-8")).hexdigest()[:8]
+        cleaned = f"{cleaned}-{digest}"
+    return cleaned
+
+
+def branch_checkout_dir(
+    operator_id: str, tenant_id: str, canonical: str, branch: str
+) -> Path | None:
+    """Sibling checkout for a branch override. Never the canonical dir."""
+    dest = checkout_dir(operator_id, tenant_id, canonical)
+    if dest is None or not branch.strip():
+        return None
+    return dest.parent / f"{dest.name}@{_sanitize_branch_slug(branch)}"
 
 
 def _auth_header(token: SecretStr) -> str:
@@ -107,10 +156,41 @@ def _check_failed(result: subprocess.CompletedProcess[str], what: str) -> None:
     raise CloneFailed(f"git {what} failed: {tail[:200]}")
 
 
+def _reclaim_partial(dest: Path) -> None:
+    """Remove a half-written checkout dir. Best-effort, never raises."""
+    import shutil
+
+    try:
+        if dest.is_dir() and not (dest / ".git").is_dir():
+            shutil.rmtree(dest, ignore_errors=True)
+            logger.warning("clone partial reclaimed dest-set=%s", bool(dest))
+        elif dest.is_file():
+            dest.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("clone reclaim failed dest-set=%s", bool(dest), exc_info=True)
+
+
 def _origin_matches(dest: Path, remote_url: str) -> bool:
     """True when the existing checkout already tracks this remote."""
     result = _run_git(["-C", str(dest), "config", "--get", "remote.origin.url"], 15.0)
     return result.returncode == 0 and result.stdout.strip() == remote_url
+
+
+def _checkout_broken(dest: Path) -> bool:
+    """True when git metadata lost its refs. A refresh cannot heal this."""
+    result = _run_git(["-C", str(dest), "rev-parse", "--verify", "HEAD"], 15.0)
+    return result.returncode != 0
+
+
+def _reclaim_tree(dest: Path) -> None:
+    """Remove a broken checkout wholesale. Best-effort, never raises."""
+    import shutil
+
+    try:
+        shutil.rmtree(dest, ignore_errors=True)
+        logger.warning("clone broken checkout reclaimed dest-set=%s", bool(dest))
+    except OSError:
+        logger.warning("clone reclaim failed dest-set=%s", bool(dest), exc_info=True)
 
 
 def read_revision(dest: Path, timeout_s: float = _DEFAULT_TIMEOUT_S) -> str:
@@ -139,6 +219,20 @@ def _revision(dest: Path, timeout_s: float) -> str:
     return result.stdout.strip()
 
 
+def _auth_config(token: SecretStr | None) -> list[str]:
+    """Auth as -c flags. Helpers stay disabled so the header is the single source.
+
+    `git clone -c` copies its settings into the new repo's local config, so
+    only per-call headers go here — never anything worth persisting. An
+    empty credential.helper also silences OS keychains that would otherwise
+    inject a second Authorization alongside ours.
+    """
+    args = ["-c", "credential.helper="]
+    if token is not None:
+        args += ["-c", f"http.extraHeader={_auth_header(token)}"]
+    return args
+
+
 def _clone_args(
     remote_url: str, dest: Path, branch: str | None, token: SecretStr | None
 ) -> list[str]:
@@ -147,10 +241,22 @@ def _clone_args(
     args += ["--single-branch"]
     if branch:
         args += ["--branch", branch]
-    if token is not None:
-        args += ["-c", f"http.extraHeader={_auth_header(token)}"]
+    args += _auth_config(token)
     args += [remote_url, str(dest)]
     return args
+
+
+def _fetch_args(dest: Path, token: SecretStr | None) -> list[str]:
+    """Fetch with the same single-source auth as clones."""
+    return [
+        "-C",
+        str(dest),
+        *_auth_config(token),
+        "fetch",
+        "origin",
+        "--depth",
+        str(_DEFAULT_DEPTH),
+    ]
 
 
 class GitCliCloner:
@@ -166,17 +272,37 @@ class GitCliCloner:
         token: SecretStr | None,
         timeout_s: float = _DEFAULT_TIMEOUT_S,
     ) -> CloneResult:
-        """Clone fresh, or fetch-reset an existing checkout of the same remote."""
+        """Clone fresh, or fetch-reset an existing checkout of the same remote.
+
+        Fresh clones build in a sibling tmp dir then atomically rename, so a
+        restart or network blip never leaves a half-written checkout behind.
+        A stale partial dir without .git is reclaimed before retrying.
+        """
         if not remote_url.strip():
             raise CloneFailed("remote URL is blank")
         if dest.exists() and (dest / ".git").is_dir() and _origin_matches(dest, remote_url):
-            return self._refresh(dest, branch, token, timeout_s)
+            if _checkout_broken(dest):
+                logger.warning("repo checkout broken, recloning dest-set=%s", bool(dest))
+                _reclaim_tree(dest)
+            else:
+                return self._refresh(dest, branch, token, timeout_s)
+        if dest.exists() and not (dest / ".git").is_dir():
+            _reclaim_partial(dest)
         if dest.exists():
             raise CloneFailed(f"destination is not an empty checkout: {dest}")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        result = _run_git(_clone_args(remote_url, dest, branch, token), timeout_s)
+        tmp_dest = dest.parent / f"{dest.name}.clone-{os.getpid()}.tmp"
+        if tmp_dest.exists():
+            _reclaim_partial(tmp_dest)
+        result = _run_git(_clone_args(remote_url, tmp_dest, branch, token), timeout_s)
         if result.returncode != 0:
+            _reclaim_partial(tmp_dest)
             _check_failed(result, "clone")
+        try:
+            os.rename(tmp_dest, dest)
+        except OSError as exc:
+            _reclaim_partial(tmp_dest)
+            raise CloneFailed(f"clone publish failed: {dest.name}") from exc
         resolved = branch or _default_branch(dest, timeout_s)
         sha = _revision(dest, timeout_s)
         logger.info("repo cloned dest-set=%s branch=%s", bool(dest), resolved)
@@ -186,19 +312,7 @@ class GitCliCloner:
         self, dest: Path, branch: str | None, token: SecretStr | None, timeout_s: float
     ) -> CloneResult:
         """Fetch and hard-reset an existing checkout to the remote head."""
-        fetch = ["-C", str(dest), "fetch", "origin", "--depth", str(_DEFAULT_DEPTH)]
-        if token is not None:
-            fetch = [
-                "-C",
-                str(dest),
-                "-c",
-                f"http.extraHeader={_auth_header(token)}",
-                "fetch",
-                "origin",
-                "--depth",
-                str(_DEFAULT_DEPTH),
-            ]
-        result = _run_git(fetch, timeout_s)
+        result = _run_git(_fetch_args(dest, token), timeout_s)
         if result.returncode != 0:
             _check_failed(result, "fetch")
         resolved = branch or _default_branch(dest, timeout_s)
@@ -212,6 +326,8 @@ class GitCliCloner:
 
 __all__ = [
     "CloneAuthFailed",
+    "branch_checkout_dir",
+    "checkout_dir",
     "clone_base",
     "read_revision",
     "CloneError",

@@ -26,6 +26,7 @@ from inquest.operator.persistence.repositories import (
     ApplicationRepository,
     CandidateRepository,
     ChangeRepository,
+    CloneRunRepository,
     CredentialRepository,
     DatasourceCatalogRepository,
     KeyRepository,
@@ -34,9 +35,11 @@ from inquest.operator.persistence.repositories import (
     OperatorRecordRepository,
     OperatorRepository,
     OperatorSecretRepository,
+    SweepRunRepository,
     TenantRepository,
     UserRepository,
 )
+from inquest.operator.run_records import CloneRunRecord, SweepRunRecord
 
 logger = get_logger(__name__)
 
@@ -865,6 +868,115 @@ class DbSignupStore:
             operator_row.password_hash = root_hash_hex
             await session.commit()
         logger.info("estate bootstrapped operator_id=%s", operator.id)
+
+
+class DbSweepRunStore:
+    """Durable sweep handles. Tenant predicate always on; no new RLS."""
+
+    def __init__(self, pool: EnginePool) -> None:
+        self._pool = pool
+
+    @traced("operator.store.sweep_run.put")
+    @timed("operator.store.sweep_run.put")
+    async def put(self, record: SweepRunRecord) -> SweepRunRecord:
+        """Upsert one sweep run by run_id. Replays return the recorded row."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            stored = await SweepRunRepository(session).put(record)
+            await session.commit()
+        logger.debug(
+            "sweep run stored tenant_id=%s run_id=%s state=%s",
+            record.tenant_id,
+            record.run_id,
+            record.state,
+        )
+        return stored
+
+    @traced("operator.store.sweep_run.get")
+    @timed("operator.store.sweep_run.get")
+    async def get(self, run_id: str) -> SweepRunRecord | None:
+        """Return one run by id, or None when never started."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await SweepRunRepository(session).get(run_id)
+
+    @traced("operator.store.sweep_run.latest")
+    @timed("operator.store.sweep_run.latest")
+    async def latest_for_datasource(
+        self, tenant_id: str, datasource_id: str
+    ) -> SweepRunRecord | None:
+        """Latest run for one datasource, or None when never swept."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await SweepRunRepository(session).latest_for_datasource(tenant_id, datasource_id)
+
+    @traced("operator.store.sweep_run.replay")
+    @timed("operator.store.sweep_run.replay")
+    async def find_by_idempotency(
+        self, tenant_id: str, datasource_id: str, idempotency_key: str
+    ) -> SweepRunRecord | None:
+        """Replay key lookup. Empty keys never match."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await SweepRunRepository(session).find_by_idempotency(
+                tenant_id, datasource_id, idempotency_key
+            )
+
+    @traced("operator.store.sweep_run.reconcile")
+    @timed("operator.store.sweep_run.reconcile")
+    async def mark_interrupted(self, tenant_id: str) -> int:
+        """Fail running rows after a restart. Returns the marked count."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            marked = await SweepRunRepository(session).mark_interrupted(tenant_id)
+            await session.commit()
+        if marked:
+            logger.warning("sweep runs interrupted tenant_id=%s marked=%d", tenant_id, marked)
+        return marked
+
+
+class DbCloneRunStore:
+    """Durable clone handles. Tenant predicate always on; no new RLS."""
+
+    def __init__(self, pool: EnginePool) -> None:
+        self._pool = pool
+
+    @traced("operator.store.clone_run.put")
+    @timed("operator.store.clone_run.put")
+    async def put(self, record: CloneRunRecord) -> CloneRunRecord:
+        """Upsert one clone run by run_id. Replays return the recorded row."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            stored = await CloneRunRepository(session).put(record)
+            await session.commit()
+        logger.debug(
+            "clone run stored tenant_id=%s run_id=%s state=%s",
+            record.tenant_id,
+            record.run_id,
+            record.state,
+        )
+        return stored
+
+    @traced("operator.store.clone_run.get")
+    @timed("operator.store.clone_run.get")
+    async def get(self, run_id: str) -> CloneRunRecord | None:
+        """Return one run by id, or None when never started."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await CloneRunRepository(session).get(run_id)
+
+    @traced("operator.store.clone_run.latest")
+    @timed("operator.store.clone_run.latest")
+    async def latest_for_repo(
+        self, tenant_id: str, repo_root: str, branch: str = ""
+    ) -> CloneRunRecord | None:
+        """Latest run for one repo, or None when never captured."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            return await CloneRunRepository(session).latest_for_repo(tenant_id, repo_root, branch)
+
+    @traced("operator.store.clone_run.reconcile")
+    @timed("operator.store.clone_run.reconcile")
+    async def requeue_cloning(self, tenant_id: str) -> int:
+        """Move cloning rows back to queued after a restart. Returns count."""
+        async with self._pool.session(DatabaseName.METADATA) as session:
+            marked = await CloneRunRepository(session).requeue_cloning(tenant_id)
+            await session.commit()
+        if marked:
+            logger.warning("clone runs requeued tenant_id=%s marked=%d", tenant_id, marked)
+        return marked
 
 
 def build_db_secret_store(pool: EnginePool) -> DbSecretStore:

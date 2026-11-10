@@ -113,6 +113,107 @@ def test_key_tables_ranks_over_a_real_checkout(
     assert "owns" in by_name["audit_log"]["reasons"]
 
 
+def test_key_tables_estate_fallback_ranks_snapshot_tables(tmp_path: Path) -> None:
+    """Static-empty estates rank the connected datasource's snapshot tables."""
+    import subprocess
+    from datetime import UTC, datetime
+
+    from inquest.code_intel.model import TableRef, TableSchema
+    from inquest.edge.routes_operator import _key_tables
+    from inquest.registry.assembly import onboard_repository
+    from inquest.runtime.db import DatabaseDialect, StoredCatalog
+
+    dest = tmp_path / "shop"
+    dest.mkdir()
+    (dest / "app.py").write_text("print('hi')\n")
+    subprocess.run(["git", "init"], cwd=dest, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=dest, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "seed"],
+        cwd=dest,
+        check=True,
+        capture_output=True,
+    )
+    stored = onboard_repository(
+        "Apple-billing",
+        "acme/shop",
+        "shop",
+        ("api",),
+        ("db",),
+        "Shop.",
+        owns=("orders",),
+    )
+    moment = datetime.now(UTC)
+    snapshot = StoredCatalog(
+        tenant_id="Apple-billing",
+        datasource_id="db",
+        dialect=DatabaseDialect.POSTGRESQL,
+        fingerprint="f" * 64,
+        tables=(
+            TableSchema(table_ref=TableRef(datasource_id="db", table_name="orders")),
+            TableSchema(table_ref=TableRef(datasource_id="db", table_name="sessions")),
+        ),
+        reflected_at=moment,
+        checked_at=moment,
+    )
+    report = _key_tables("acme/shop", dest, stored, "db", 20, snapshot)
+    assert [entry.table_name for entry in report.tables] == ["orders", "sessions"]
+    by_name = {entry.table_name: entry for entry in report.tables}
+    assert "owns" in by_name["orders"].reasons
+    assert list(by_name["sessions"].reasons) == ["estate"]
+
+
+def test_key_tables_estate_fallback_honors_claimed_schemas(tmp_path: Path) -> None:
+    """Claimed schemas scope the estate fallback to the repo connection."""
+    import subprocess
+    from datetime import UTC, datetime
+
+    from inquest.code_intel.model import TableRef, TableSchema
+    from inquest.edge.routes_operator import _key_tables
+    from inquest.registry.assembly import onboard_repository
+    from inquest.runtime.db import DatabaseDialect, StoredCatalog
+
+    dest = tmp_path / "shop"
+    dest.mkdir()
+    (dest / "app.py").write_text("print('hi')\n")
+    subprocess.run(["git", "init"], cwd=dest, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=dest, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "seed"],
+        cwd=dest,
+        check=True,
+        capture_output=True,
+    )
+    stored = onboard_repository(
+        "Apple-billing",
+        "acme/shop",
+        "shop",
+        ("api",),
+        ("db",),
+        "Shop.",
+        datasource_schemas={"db": ["billing"]},
+    )
+    moment = datetime.now(UTC)
+    snapshot = StoredCatalog(
+        tenant_id="Apple-billing",
+        datasource_id="db",
+        dialect=DatabaseDialect.POSTGRESQL,
+        fingerprint="f" * 64,
+        tables=(
+            TableSchema(
+                table_ref=TableRef(datasource_id="db", schema_name="billing", table_name="orders")
+            ),
+            TableSchema(
+                table_ref=TableRef(datasource_id="db", schema_name="archive", table_name="sessions")
+            ),
+        ),
+        reflected_at=moment,
+        checked_at=moment,
+    )
+    report = _key_tables("acme/shop", dest, stored, "db", 20, snapshot)
+    assert [entry.table_name for entry in report.tables] == ["orders"]
+
+
 def test_key_tables_snapshot_branch_adds_velocity_reasons(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

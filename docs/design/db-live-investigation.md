@@ -211,10 +211,10 @@ Inputs and outputs stay separate. Shapes the agent reads each operation:
 
 ```python
 # per-operation read set (all live reads, no caching across operations)
-profile = profiles.get_active(tenant_id, name)   # must be active, else fail closed
+profile = profiles.get_active(tenant_id, name)  # must be active, else fail closed
 vocab = vocabulary.snapshot(tenant_id, profile)  # terms + tables
 ranks = rank_key_tables(scoped_snapshot, calls, profile.owns)
-hints = resolve_scope(tenant_id, repo_hints)      # ordering only
+hints = resolve_scope(tenant_id, repo_hints)  # ordering only
 ```
 
 `DatasourceBinding` lives with the application profile values. Catalog, diagnostic, evidence, frame, and scope-hint shapes stay unchanged. Key-table ranks are transient values, logged by counts, never banked.

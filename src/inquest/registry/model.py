@@ -56,14 +56,21 @@ class RepositoryDetails(BaseModel):
     tenant_id: str = Field(min_length=1, description="Owning tenant, always enforced.")
     repo_root: str = Field(min_length=1, description="Checkout anchor.")
     name: str = Field(min_length=1, description="Display name.")
+    kind: Literal["service", "library"] = Field(
+        default="library",
+        description="Library unless routes prove a hosted service.",
+    )
     services: tuple[str, ...] = Field(
-        min_length=1, description="Services hosted here; usually one."
+        default=(), description="Services hosted here; empty is proven-empty, never missing."
+    )
+    provides: tuple[str, ...] = Field(
+        default=(), description="Library coordinates (group:artifact, npm name, module path)."
     )
     external_services: tuple[ServiceConnection, ...] = Field(
         default=(), description="Outbound edges, resolved or explicitly unresolved."
     )
     datasources: tuple[str, ...] = Field(
-        min_length=1, description="Gateway scope keys for those services."
+        default=(), description="Gateway scope keys for those services; empty is proven-empty."
     )
     datasource_schemas: dict[str, list[str]] = Field(
         default_factory=dict,
@@ -122,10 +129,12 @@ class RepositoryDetails(BaseModel):
             return value.strip()
         return value
 
-    @field_validator("services", "datasources", "owns", "aliases", "exposed_paths", mode="before")
+    @field_validator(
+        "services", "datasources", "provides", "owns", "aliases", "exposed_paths", mode="before"
+    )
     @classmethod
     def _reject_blank_entries(cls, value: object) -> object:
-        """Reject blank service, datasource, owns, and alias entries."""
+        """Reject blank service, datasource, provides, owns, and alias entries."""
         if isinstance(value, (list, tuple)):
             cleaned = [item.strip() if isinstance(item, str) else item for item in value]
             if any(isinstance(item, str) and not item for item in cleaned):

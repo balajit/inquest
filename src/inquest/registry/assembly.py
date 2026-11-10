@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
+from typing import Literal
 
 from inquest.code_intel.java.boundary import (
     BeanDecl,
@@ -408,6 +409,8 @@ def onboard_repository(
     owns: tuple[str, ...] = (),
     aliases: tuple[str, ...] = (),
     exposed_paths: tuple[str, ...] = (),
+    kind: Literal["service", "library"] = "library",
+    provides: tuple[str, ...] = (),
     datasource_schemas: dict[str, list[str]] | None = None,
     ignored_findings: tuple[str, ...] = (),
     responsibilities: str = "",
@@ -426,7 +429,9 @@ def onboard_repository(
         tenant_id=tenant_id,
         repo_root=repo_root,
         name=name,
+        kind=kind,
         services=services,
+        provides=provides,
         external_services=connections,
         datasources=datasources,
         datasource_schemas=dict(datasource_schemas or {}),

@@ -32,7 +32,7 @@ class RuntimeConfig(InquestBaseSettings):
     db_timeout_s: float = Field(
         default=10.0, gt=0.0, description="Per-attempt deadline for catalog reflection."
     )
-    max_tables: int = Field(default=500, ge=1, description="Ceiling on captured tables.")
+    max_tables: int = Field(default=2000, ge=1, description="Ceiling on captured tables.")
     catalog_max_age_s: float = Field(
         default=3600.0, ge=0.0, description="Reuse a snapshot newer than this."
     )

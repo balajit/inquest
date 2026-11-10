@@ -8,6 +8,7 @@ review (operator record) decides; this module only reports findings.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Literal, Protocol, cast, runtime_checkable
 
@@ -15,6 +16,19 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from inquest.foundation.logging import get_logger
 from inquest.foundation.telemetry import timed, traced
+
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _service_token(service: str) -> str:
+    """Normalized service identity: lowercase, punctuation dropped.
+
+    Curators type offers-service where miners read OffersService;
+    both name the same deployable. Matching on the normalized form keeps
+    casing and separators from inventing false findings.
+    """
+    return _NON_ALNUM_RE.sub("", service.lower())
+
 
 logger = get_logger(__name__)
 
@@ -170,14 +184,14 @@ async def validate_application(
 ) -> tuple[Finding, ...]:
     """Check repos resolve and services stay inside the repo union.
 
-    Errors: invented repos or services (fail closed at review). Warnings:
-    sibling-relevant overlaps are the reviewer's call, recorded here.
+    Service identity is derived, not only asserted: the effective set is
+    the curator's list plus whatever the listed repos mine, so a profile
+    that names its repos never has to restate what the system already
+    knows. Errors: invented repos or services (fail closed at review),
+    or nothing known at all. Warnings: sibling-relevant overlaps are the
+    reviewer's call, recorded here.
     """
     findings: list[Finding] = []
-    if not profile.services:
-        findings.append(
-            Finding(severity="error", code="no-services", detail="no services asserted")
-        )
     union: set[str] = set()
     for repo_root in profile.repos:
         services = await resolver.repo_services(repo_root)
@@ -191,8 +205,17 @@ async def validate_application(
             )
             continue
         union.update(services)
+    if not profile.services and not union:
+        findings.append(
+            Finding(
+                severity="error",
+                code="no-services",
+                detail="no services asserted and none mined from listed repos",
+            )
+        )
+    folded = {_service_token(service) for service in union}
     for service in profile.services:
-        if service not in union:
+        if _service_token(service) not in folded:
             findings.append(
                 Finding(
                     severity="error",
@@ -278,9 +301,13 @@ class RepoDatasourceView(Protocol):
     @property
     def repo_root(self) -> str: ...
     @property
+    def datasources(self) -> Sequence[str]: ...
+    @property
     def datasource_schemas(self) -> Mapping[str, Sequence[str]]: ...
     @property
     def ignored_findings(self) -> Sequence[str]: ...
+    @property
+    def evidence(self) -> Mapping[str, object]: ...
 
 
 def validate_repo_datasources(
@@ -306,8 +333,19 @@ def validate_repo_datasources(
     for repo_root in sorted(rows):
         row = rows[repo_root]
         ignored = set(row.ignored_findings)
-        for datasource_id in sorted(row.datasource_schemas):
-            schemas = [str(item) for item in row.datasource_schemas[datasource_id]]
+        mined_raw = dict(row.evidence or {}).get("mined_datasources", [])
+        mined: set[str] = set()
+        if isinstance(mined_raw, list):
+            mined = {str(item) for item in mined_raw}
+        associated = [str(item) for item in row.datasources]
+        claimed = {
+            str(datasource_id): [str(item) for item in row.datasource_schemas[datasource_id]]
+            for datasource_id in row.datasource_schemas
+        }
+        for datasource_id in sorted(set(associated) | set(claimed)):
+            schemas = claimed.get(datasource_id, [])
+            if datasource_id in mined and datasource_id not in claimed:
+                continue
             if datasource_id not in scopes:
                 if "unbound-datasource" in ignored:
                     continue

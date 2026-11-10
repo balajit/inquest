@@ -7,6 +7,7 @@ from inquest.code_intel import (
     CodeFactsDocument,
     CodeTableLinkPort,
     CodeTableLinkRequest,
+    ColumnSchema,
     DbOperation,
     DbOperationRef,
     OutcomeStatus,
@@ -189,6 +190,42 @@ def test_empty_inputs_link_empty() -> None:
     )
     assert len(result.tables) == 3
     assert result.linked == [] and result.unlinked_tables == []
+
+
+def _bound_hub(name: str, columns: tuple[str, ...] = ("id",)) -> TableSchema:
+    return TableSchema(
+        table_ref=TableRef(datasource_id="shop", table_name=name),
+        columns=tuple(ColumnSchema(name=column, data_type="unknown") for column in columns),
+        primary_key=("id",) if "id" in columns else (),
+        foreign_keys=(),
+    )
+
+
+def test_bindings_merge_under_ddl_precedence() -> None:
+    """Synthesized hubs join the catalog; DDL wins every conflict."""
+    result = link_tables(
+        CodeTableLinkRequest(
+            scope=_scope(),
+            ddl_documents=[CodeDdlDocument(path="schema.sql", text=_SCHEMA)],
+            operations=[_operation("product"), _operation("synth_orders")],
+            datasource_id="shop",
+            bindings=[
+                _bound_hub("product", ("sku", "synthetic_extra")),
+                _bound_hub("synth_orders"),
+            ],
+        )
+    )
+    product = _by_name(result.tables, "product")
+    assert [c.name for c in product.columns] == [
+        "sku",
+        "price_cents",
+        "status",
+        "meta",
+        "created_at",
+    ]
+    assert _by_name(result.tables, "synth_orders").primary_key == ("id",)
+    assert [op.table_ref.table_name for op in result.linked] == ["product", "synth_orders"]
+    assert result.unlinked_tables == []
 
 
 def test_facts_sql_links_end_to_end() -> None:

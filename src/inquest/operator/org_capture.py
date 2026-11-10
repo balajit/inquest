@@ -30,12 +30,23 @@ from inquest.code_intel.checkout_analysis import (
     analyze_checkout,
     collect_xml_documents,
 )
-from inquest.code_intel.service_names import extract_service_names
+from inquest.code_intel.service_names import extract_provides, extract_service_names
+from inquest.code_intel.spring.datasources import NamedDatasource, extract_named_datasources
 from inquest.foundation.logging import get_logger
 from inquest.foundation.telemetry import timed, traced
+from inquest.operator.datasources import (
+    DatasourceCatalogPort,
+    ensure_catalog_entries,
+    ensure_named_entries,
+)
 from inquest.operator.github import GitHubClient, GitHubError
 from inquest.registry.assembly import onboard_repository
 from inquest.registry.model import RepositoryDetails
+from inquest.registry.resolve import (
+    mark_adopted,
+    partition_adoptable,
+    resolve_registry,
+)
 from inquest.runtime.checkout import read_checkout
 from inquest.runtime.clone_lock import hold_clone_lock
 from inquest.runtime.git_clone import (
@@ -44,6 +55,7 @@ from inquest.runtime.git_clone import (
     CloneFailed,
     ClonePort,
     CloneTimeout,
+    checkout_dir,
     clone_base,
 )
 
@@ -96,6 +108,7 @@ class OrgCaptureRun:
     app_name: str
     org: str
     credential_name: str
+    operator_id: str = ""
     state: Literal["running", "done", "refused"] = "running"
     truncated: bool = False
     detail: str = ""
@@ -121,7 +134,7 @@ _ANALYZE_POOL = ThreadPoolExecutor(
 
 
 def start_run_record(
-    tenant_id: str, app_name: str, org: str, credential_name: str
+    tenant_id: str, app_name: str, org: str, credential_name: str, operator_id: str = ""
 ) -> OrgCaptureRun:
     """Mint a run record and publish it for status polling."""
     run = OrgCaptureRun(
@@ -130,6 +143,7 @@ def start_run_record(
         app_name=app_name,
         org=org,
         credential_name=credential_name,
+        operator_id=operator_id,
     )
     _RUNS[run.run_id] = run
     return run
@@ -167,9 +181,13 @@ def sanitize_branch(branch: str) -> str:
     return cleaned
 
 
-def ephemeral_branch_dir(base: Path, tenant_id: str, canonical: str, branch: str) -> Path:
+def ephemeral_branch_dir(
+    base: Path, tenant_id: str, canonical: str, branch: str, operator_id: str = ""
+) -> Path:
     """Sibling checkout for a branch override. Never the canonical dir."""
     org, _, repo = canonical.partition("/")
+    if operator_id:
+        return base / operator_id / tenant_id / org / f"{repo}@{sanitize_branch(branch)}"
     return base / tenant_id / org / f"{repo}@{sanitize_branch(branch)}"
 
 
@@ -239,11 +257,14 @@ async def _analyze_checkout(
     )
 
 
-def mine_provisional(dest: Path, canonical: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Services and datasources mined from the checkout. Never asserted.
+def mine_provisional(
+    dest: Path, canonical: str
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Services, datasources, and provides mined from the checkout. Never asserted.
 
-    The repo always supports code search over itself, so the canonical root
-    is the honest fallback scope when mining finds no datasource kinds.
+    Empty is a legal result: no manifests means no service proposals, no
+    datasource kinds means no scopes, and no coordinates means no provides
+    — never the slug, canonical root, or directory name as a fallback.
     Mining never fails a capture: doubles and odd trees mine nothing.
     """
     try:
@@ -254,8 +275,13 @@ def mine_provisional(dest: Path, canonical: str) -> tuple[tuple[str, ...], tuple
         kinds = tuple(scan_repo_capabilities(dest).datasource_kinds)
     except Exception:
         kinds = ()
-    slug = canonical.split("/")[-1] or canonical
-    return (names or (slug,), kinds or (canonical,))
+    try:
+        coordinates = tuple(
+            proposal.coordinate for proposal in extract_provides(dest) if proposal.coordinate
+        )
+    except Exception:
+        coordinates = ()
+    return (names, kinds, coordinates)
 
 
 @traced("operator.org.capture_repo")
@@ -266,6 +292,7 @@ async def _capture_one(
     remote_id: str,
     default_branch: str,
     tenant_id: str,
+    operator_id: str = "",
     token: SecretStr | None,
     clone: ClonePort,
     registry: object,
@@ -273,13 +300,16 @@ async def _capture_one(
     analyze: bool = False,
     on_cloned: Callable[[], Awaitable[None]] | None = None,
     known_datasources: Mapping[str, Sequence[str]] | None = None,
+    catalog: DatasourceCatalogPort | None = None,
 ) -> OrgRepoOutcome:
     """Clone and record one org member. Transfer and lock outcomes included.
 
     With analyze set, the finished clone runs the full checkout analysis
-    on the dedicated pool (services, datasources, owns) instead of the
-    cheap mine, and on_cloned fires first so the caller can mark the
-    analyzing stage before the tree walk starts.
+    on the dedicated pool (services, datasource kinds, owned tables) instead
+    of the cheap mine, and on_cloned fires first so the caller can mark the
+    analyzing stage before the tree walk starts. Mined datasource kinds
+    ensure tenant catalog rows (supported dialects only) so later captures
+    and adoption see them; the evidence records what was ensured or skipped.
     """
     logger.debug(
         "org member capture requested tenant_id=%s repo-set=%s",
@@ -302,7 +332,9 @@ async def _capture_one(
             detail=f"already recorded as {survivor}",
         )
     segments = canonical.split("/")
-    dest = clone_base() / tenant_id / segments[0] / segments[1]
+    dest = checkout_dir(operator_id, tenant_id, canonical) if operator_id else None
+    if dest is None:
+        dest = clone_base() / tenant_id / segments[0] / segments[1]
     remote_url = f"https://github.com/{canonical}"
     try:
         with hold_clone_lock(dest):
@@ -332,12 +364,32 @@ async def _capture_one(
             analysis.datasources,
             analysis.owns,
         )
+        provides = analysis.provides
         analyzed = True
     else:
-        services, datasources = await asyncio.get_running_loop().run_in_executor(
+        services, datasources, provides = await asyncio.get_running_loop().run_in_executor(
             _CLONE_POOL, functools.partial(mine_provisional, dest, canonical)
         )
         owns, analyzed = (), False
+    ensured: list[str] = []
+    skipped_kinds: list[str] = []
+    ensured_named: list[str] = []
+    skipped_named: list[str] = []
+    named: tuple[NamedDatasource, ...] = ()
+    if catalog is not None:
+        ensured, skipped_kinds = await ensure_catalog_entries(catalog, tenant_id, datasources)
+        loop = asyncio.get_running_loop()
+        named = await loop.run_in_executor(
+            _CLONE_POOL, functools.partial(extract_named_datasources, dest)
+        )
+        ensured_named, skipped_named = await ensure_named_entries(
+            catalog,
+            tenant_id,
+            tuple((entry.name, entry.kind, entry.database) for entry in named),
+        )
+    jndi_claims: dict[str, list[str]] = {
+        entry.name: [] for entry in named if "jndi-lookup" in entry.source
+    }
     details = onboard_repository(
         tenant_id,
         canonical,
@@ -346,7 +398,9 @@ async def _capture_one(
         datasources,
         "",
         owns=owns,
-        datasource_schemas=analysis.datasource_claims if analyze else {},
+        kind="library",
+        provides=provides,
+        datasource_schemas=(analysis.datasource_claims if analyze else None) or jndi_claims or None,
         source_revision=revision,
         evidence={
             "branch": branch,
@@ -354,11 +408,48 @@ async def _capture_one(
             "display_root": github_repo_full_name.strip().strip("/"),
             "provisional": True,
             "analyzed": analyzed,
+            "kind_source": "default",
             "mined_services": list(services),
+            "mined_datasources": list(datasources),
+            **({"catalog_ensured": ensured} if ensured else {}),
+            **({"catalog_skipped_unsupported": skipped_kinds} if skipped_kinds else {}),
+            **({"catalog_named_ensured": ensured_named} if ensured_named else {}),
+            **({"catalog_named_skipped": skipped_named} if skipped_named else {}),
+            **(
+                {
+                    "named_datasources": [
+                        {
+                            "name": entry.name,
+                            "kind": entry.kind,
+                            "hosts": [host.model_dump() for host in entry.hosts],
+                            "database": entry.database,
+                            "failover": entry.failover,
+                            "load_balance": entry.load_balance,
+                            "source": entry.source,
+                        }
+                        for entry in named
+                    ]
+                }
+                if named
+                else {}
+            ),
         },
     )
     try:
         stored: RepositoryDetails = await registry.record(details)  # type: ignore[attr-defined]
+        lister = getattr(registry, "list_for_tenant", None)
+        if callable(lister):
+            rows = await lister(tenant_id)
+            before = {row.repo_root: row.registry_digest for row in rows}
+            for row in resolve_registry(tuple(rows)):
+                if row.registry_digest != before.get(row.repo_root):
+                    await registry.record(row)  # type: ignore[attr-defined]
+            logger.debug(
+                "registry resolution recomputed tenant_id=%s repo_root=%s rows=%d",
+                tenant_id,
+                canonical,
+                len(rows),
+            )
     except Exception as exc:
         logger.warning(
             "org member record failed tenant_id=%s repo_root=%s",
@@ -462,6 +553,7 @@ async def run_org_capture(
     clone: ClonePort,
     registry: object,
     applications: object | None = None,
+    catalog: DatasourceCatalogPort | None = None,
 ) -> OrgCaptureRun:
     """Execute one org run to completion. Outcomes listed, nothing retried.
 
@@ -527,10 +619,12 @@ async def run_org_capture(
                     remote_id=remote_id,
                     default_branch=default_branch,
                     tenant_id=run.tenant_id,
+                    operator_id=run.operator_id,
                     token=token,
                     clone=clone,
                     registry=registry,
                     survivors=existing,
+                    catalog=catalog,
                 )
             except Exception as exc:
                 logger.warning(
@@ -618,7 +712,39 @@ async def run_org_capture(
         sum(1 for o in run.outcomes if o.outcome == "captured"),
         sum(1 for o in run.outcomes if o.outcome not in ("captured", "transferred")),
     )
+    await _auto_adopt_captured(registry, catalog, run.tenant_id)
     return run
+
+
+async def _auto_adopt_captured(
+    registry: object, catalog: DatasourceCatalogPort | None, tenant_id: str
+) -> int:
+    """Adopt eligible rows at run end. Same rules as the manual route.
+
+    Already-adopted rows pass silently; nothing here can fail a run.
+    Returns the adopted count for the landmark log.
+    """
+    if catalog is None:
+        return 0
+    try:
+        lister = getattr(registry, "list_for_tenant", None)
+        recorder = getattr(registry, "record", None)
+        cat_lister = getattr(catalog, "list_for_tenant", None)
+        if not callable(lister) or not callable(recorder) or not callable(cat_lister):
+            return 0
+        rows = await lister(tenant_id)
+        catalog_ids = {row.datasource_id for row in await cat_lister(tenant_id)}
+        adoptable, _ = partition_adoptable(tuple(rows), catalog_ids)
+        adopted = 0
+        for row in adoptable:
+            await recorder(mark_adopted(row))
+            adopted += 1
+    except Exception:
+        logger.warning("run auto-adopt failed tenant_id=%s", tenant_id, exc_info=True)
+        return 0
+    if adopted:
+        logger.info("run auto-adopted tenant_id=%s adopted=%d", tenant_id, adopted)
+    return adopted
 
 
 @traced("operator.org.capture_selected")
@@ -633,6 +759,7 @@ async def run_selected_capture(
     candidates: object,
     applications: object | None = None,
     known_datasources: Mapping[str, Sequence[str]] | None = None,
+    catalog: DatasourceCatalogPort | None = None,
 ) -> OrgCaptureRun:
     """Execute one chained run over claimed candidates. Clone, analyze, record.
 
@@ -680,6 +807,7 @@ async def run_selected_capture(
                     remote_id=candidate.remote_id,
                     default_branch="",
                     tenant_id=run.tenant_id,
+                    operator_id=run.operator_id,
                     token=token,
                     clone=clone,
                     registry=registry,
@@ -687,6 +815,7 @@ async def run_selected_capture(
                     analyze=True,
                     on_cloned=functools.partial(_mark_analyzing, candidate),
                     known_datasources=known_datasources,
+                    catalog=catalog,
                 )
                 return outcome
             except Exception as exc:
@@ -791,6 +920,7 @@ async def run_selected_capture(
         sum(1 for o in run.outcomes if o.outcome == "captured"),
         sum(1 for o in run.outcomes if o.outcome not in ("captured", "transferred")),
     )
+    await _auto_adopt_captured(registry, catalog, run.tenant_id)
     return run
 
 

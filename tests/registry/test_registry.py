@@ -32,11 +32,29 @@ def test_projection_carries_router_fields() -> None:
     """Registry details project to the exact router inventory row."""
     entry = to_repo_entry(_details())
     assert entry.repo_root == "shop/checkout"
+    assert entry.kind == "library"
     assert entry.service_names == ("checkout-handler",)
+    assert entry.provides == ()
     assert entry.datasource_ids == ("checkout",)
     assert entry.owns == ("orders",)
     assert entry.exposed_paths == ()
     assert entry.summary == "Takes payment for orders."
+
+
+def test_projection_carries_kind_and_provides() -> None:
+    """Library rows project their kind and coordinates to the router row."""
+    entry = to_repo_entry(_details(kind="library", services=(), provides=("com.acme:ledger",)))
+    assert entry.kind == "library"
+    assert entry.service_names == ()
+    assert entry.provides == ("com.acme:ledger",)
+
+
+def test_kind_change_moves_both_digests() -> None:
+    """Kind flips move the router digest and the registry digest."""
+    before = stamp_details(_details())
+    after = stamp_details(_details(kind="service"))
+    assert before.inventory_digest != after.inventory_digest
+    assert before.registry_digest != after.registry_digest
 
 
 def test_projection_carries_exposed_paths() -> None:

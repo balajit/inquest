@@ -18,7 +18,7 @@ Existing rows with uppercase roots need a backfill migration before this lands, 
 
 ## D2 — One branch stored; overrides are ephemeral
 
-Canonical checkout: `clone_base/<tenant>/<org>/<repo>`, default branch only, refresh resets to remote head.
+Canonical checkout: `$INQUEST_CLONE_BASE/<operator>/<tenant>/<org>/<repo>` (single-segment anchors collapse to `$INQUEST_CLONE_BASE/<operator>/<tenant>/<repo>`), default branch only, refresh resets to remote head. `INQUEST_CLONE_BASE` sets the home and the system tempdir is the last resort — checkouts are persistent, never temp-scoped.
 
 An investigation carrying `branch_overrides: {repo_root: branch}` resolves each to a sibling dir `<repo>@<branch>`, cloned on demand with the active application profile credential. Sibling dirs are never registry rows, never move the stored revision, and die by TTL.
 
@@ -90,6 +90,29 @@ selected root at a time.
   count, two-step Process-all with an include-captured flag, and roster
   refresh; while any candidate is pre-done it polls the run status every
   2s and writes the returned candidate snapshot straight into the table.
+
+## D10 — Single capture inherits the bound profile's credential
+
+Credentials are captured once at definition, never re-asked per click.
+`POST .../repos/capture` resolves its token as: explicit body credential
+wins; empty body inherits the first profile (by name) binding the repo
+whose stored credential still exists; no binding means anonymous (public
+remotes keep working, private ones fail at clone with the typed auth
+error). A bound profile naming a gone credential fails closed naming it,
+matching the org flow's unknown-credential refusal. The chosen source is
+DEBUG-logged (explicit, profile name, or anonymous); secret material never
+is. Scan's branch-override path keeps requiring its explicit credential —
+a branch checkout is a deliberate admin act, not a re-capture.
+
+## D11 — Missing checkouts self-heal for admins
+
+Scan and key-tables re-clone a registered repo whose checkout is gone
+instead of failing it: remote from the recorded `display_root` (canonical
+fallback), token via the capture inheritance chain (profile-bound, else
+anonymous), same lock and typed errors as capture. Members never trigger
+clones — the clone act stays admin-only — and keep the actionable 404
+`next=capture`. Auth failures surface as 400 naming the token, never a
+misleading 404.
 
 ## Adversarial findings
 

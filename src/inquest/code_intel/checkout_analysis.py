@@ -2,8 +2,9 @@
 
 One sync entry point over a finished clone: service names, datasource
 scopes, and owned tables, mirroring the scan route's proposal semantics.
-Every part fails soft to a recorded fallback so analysis never fails a
-capture; the row stays provisional until a human adopts.
+Every part fails soft to empty so analysis never fails a capture; the row
+stays provisional until a human adopts. Empty is a legal result — no slug
+or canonical fallbacks are ever recorded.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from inquest.code_intel.python.db_mapping import (
     PythonDbMappingRequest,
     extract_python_mappings,
 )
-from inquest.code_intel.service_names import extract_service_names
+from inquest.code_intel.service_names import extract_provides, extract_service_names
 from inquest.foundation.logging import get_logger
 
 logger = get_logger(__name__)
@@ -48,10 +49,11 @@ class FactsDocument(Protocol):
 
 @dataclass(frozen=True)
 class CheckoutAnalysis:
-    """Mined capture content. Fallbacks recorded, gaps explicit."""
+    """Mined capture content. Empty is legal, gaps explicit."""
 
     services: tuple[str, ...] = ()
     datasources: tuple[str, ...] = ()
+    provides: tuple[str, ...] = ()
     owns: tuple[str, ...] = ()
     languages: tuple[str, ...] = ()
     truncated: bool = False
@@ -85,14 +87,12 @@ def analyze_checkout(
 ) -> CheckoutAnalysis:
     """Mine services, datasources, owns, and datasource claims from one checkout.
 
-    The repo always supports code search over itself, so the canonical
-    root is the honest fallback scope when mining finds no datasource
-    kinds. JNDI/config datasource names match known ids
-    (case-insensitive); a matched id claims the owned tables intersected
-    with its approved scope (all owned tables when the scope is empty).
-    Unmatched names claim no schemas — the id alone forces the author's
-    decision downstream. Analysis never raises: doubles and odd trees
-    mine nothing.
+    JNDI/config datasource names match known ids (case-insensitive); a
+    matched id claims the owned tables intersected with its approved scope
+    (all owned tables when the scope is empty). Unmatched names claim no
+    schemas — the id alone forces the author's decision downstream.
+    Analysis never raises: doubles and odd trees mine nothing, and empty
+    stays empty — no slug or canonical fallbacks.
     """
     try:
         capabilities = scan_repo_capabilities(dest)
@@ -107,6 +107,13 @@ def analyze_checkout(
     except Exception:
         names = ()
         logger.debug("service mining failed repo_root=%s", canonical, exc_info=True)
+    try:
+        coordinates = tuple(
+            proposal.coordinate for proposal in extract_provides(dest) if proposal.coordinate
+        )
+    except Exception:
+        coordinates = ()
+        logger.debug("provides mining failed repo_root=%s", canonical, exc_info=True)
     try:
         java_result = extract_java_mappings(
             JavaDbMappingRequest(
@@ -152,10 +159,10 @@ def analyze_checkout(
             claims[canonical_id] = claimed
         else:
             claims.setdefault(raw_name.strip(), [])
-    slug = canonical.split("/")[-1] or canonical
     return CheckoutAnalysis(
-        services=names or (slug,),
-        datasources=kinds or (canonical,),
+        services=names,
+        datasources=kinds,
+        provides=coordinates,
         owns=owns,
         languages=languages,
         truncated=truncated,

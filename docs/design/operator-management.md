@@ -311,10 +311,10 @@ def check_session_access(session_tenant: str, row_tenant: str, membership_live: 
 
 ```python
 # operator row SSO columns (migration 0010); client secret lives apart (below)
-sso_kind: str | None       # entra | google | generic; null = SSO unconfigured
-sso_issuer: str             # per-kind validated (google fixed, generic https-required)
+sso_kind: str | None  # entra | google | generic; null = SSO unconfigured
+sso_issuer: str  # per-kind validated (google fixed, generic https-required)
 sso_client_id: str
-sso_tenant_hint: str        # entra only; defaults to "common"
+sso_tenant_hint: str  # entra only; defaults to "common"
 ```
 ```
 
