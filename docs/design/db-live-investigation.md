@@ -98,7 +98,7 @@ class DatasourceBinding(BaseModel):
 
 ### D2: Every capture enforces the recorded scope, never the caller-supplied universe
 
-**Decision:** Catalog capture resolves the active binding first and intersects every caller parameter with it: namespace must sit inside approved schemas, table allowlist must sit inside approved tables, and ceilings apply before reflection. Scoped captures serve filtered snapshots without overwriting the full-catalog row. Snapshot mismatch rebuilds; drift between the stored snapshot and live reflection surfaces as a validation finding. Nothing selected means nothing captured: an empty scope captures nothing and reports an explicit empty outcome.
+**Decision:** Catalog capture resolves the active binding first and intersects every caller parameter with it: namespace must sit inside approved schemas and table allowlist must sit inside approved tables, with no table ceiling — the estate is the working set and every admitted table is processed. Scoped captures serve filtered snapshots without overwriting the full-catalog row. Snapshot mismatch rebuilds; drift between the stored snapshot and live reflection surfaces as a validation finding. Nothing selected means nothing captured: an empty scope captures nothing and reports an explicit empty outcome.
 
 ```text
 capture order: resolve active binding -> check verified -> intersect scope ->

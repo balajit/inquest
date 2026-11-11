@@ -14,8 +14,102 @@ from inquest.runtime.db import (
     DatabaseCatalogResult,
     DatabaseDialect,
     StoredCatalog,
+    TableFailure,
+    TableFailureStorePort,
     TableOutcome,
 )
+
+
+class ScriptedTableFailures:
+    """Failure ledger fake. Latest-wins per key, tenant-isolated, in memory."""
+
+    def __init__(self, *failures: TableFailure) -> None:
+        self._rows: dict[tuple[str, str, str], TableFailure] = {
+            (f.tenant_id, f.datasource_id, f.qualified_key): f for f in failures
+        }
+
+    def record(self, failure: TableFailure) -> TableFailure:
+        """Seed one row directly, latest-wins like the store."""
+        key = (failure.tenant_id, failure.datasource_id, failure.qualified_key)
+        existing = self._rows.get(key)
+        if existing is not None and existing.last_run_id != failure.last_run_id:
+            failure = failure.model_copy(update={"attempts": existing.attempts + 1})
+        self._rows[key] = failure
+        return failure
+
+    async def record_batch(self, failures: tuple[TableFailure, ...]) -> int:
+        """Upsert one batch. Returns rows written."""
+        for failure in failures:
+            self.record(failure)
+        return len(failures)
+
+    async def resolve_keys(self, tenant_id: str, datasource_id: str, keys: tuple[str, ...]) -> int:
+        """Drop resolved keys. Returns rows resolved."""
+        resolved = 0
+        for key in keys:
+            if self._rows.pop((tenant_id, datasource_id, key), None) is not None:
+                resolved += 1
+        return resolved
+
+    async def unresolved_for(self, tenant_id: str, datasource_id: str) -> tuple[TableFailure, ...]:
+        """Retry set, ordered by key."""
+        rows = [
+            failure
+            for (tenant, source, _), failure in self._rows.items()
+            if tenant == tenant_id and source == datasource_id
+        ]
+        return tuple(sorted(rows, key=lambda failure: failure.qualified_key))
+
+    async def unresolved_keys(self, tenant_id: str, datasource_id: str) -> tuple[str, ...]:
+        """Retry keys only, ordered."""
+        return tuple(
+            failure.qualified_key for failure in await self.unresolved_for(tenant_id, datasource_id)
+        )
+
+    async def counts_for(self, tenant_id: str, datasource_id: str) -> dict[str, int]:
+        """Unresolved counts keyed by 'stage:outcome'."""
+        counts: dict[str, int] = {}
+        for failure in await self.unresolved_for(tenant_id, datasource_id):
+            key = f"{failure.stage.value}:{failure.outcome.value}"
+            counts[key] = counts.get(key, 0) + 1
+        return counts
+
+
+def assert_failure_store_contract(make: Callable[[], TableFailureStorePort]) -> None:
+    """Shared ledger seam shape: latest-wins, resolve, counts, isolation."""
+    from inquest.runtime.db import FailureStage
+
+    async def _check() -> None:
+        port = make()
+        assert isinstance(port, TableFailureStorePort)
+
+        def _failure(
+            key: str, run: str, outcome: TableOutcome = TableOutcome.GUARDED
+        ) -> TableFailure:
+            return TableFailure(
+                tenant_id="t",
+                datasource_id="shop",
+                qualified_key=key,
+                stage=FailureStage.STRUCTURE,
+                outcome=outcome,
+                first_run_id="run-1",
+                last_run_id=run,
+            )
+
+        assert await port.unresolved_for("t", "shop") == ()
+        assert await port.counts_for("t", "shop") == {}
+        assert await port.record_batch((_failure("orders", "run-1"),)) == 1
+        assert await port.record_batch((_failure("orders", "run-2"),)) == 1
+        (row,) = await port.unresolved_for("t", "shop")
+        assert row.attempts == 2
+        assert row.last_run_id == "run-2"
+        assert await port.counts_for("t", "shop") == {"structure:guarded": 1}
+        assert await port.unresolved_for("other", "shop") == ()
+        assert await port.resolve_keys("t", "shop", ("orders",)) == 1
+        assert await port.resolve_keys("t", "shop", ("orders",)) == 0
+        assert await port.unresolved_for("t", "shop") == ()
+
+    asyncio.run(_check())
 
 
 class ScriptedCatalog:

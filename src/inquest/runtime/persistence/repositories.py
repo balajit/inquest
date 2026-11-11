@@ -18,7 +18,9 @@ from inquest.foundation.logging import get_logger
 from inquest.foundation.telemetry import timed, traced
 from inquest.runtime.db import (
     DatabaseDialect,
+    FailureStage,
     StoredCatalog,
+    TableFailure,
     TableOutcome,
     TableSample,
     TableWindowFold,
@@ -27,6 +29,7 @@ from inquest.runtime.diagnostics import PlanReason
 from inquest.runtime.persistence.models import (
     DatasourceCatalogRow,
     DatasourceSignalsRow,
+    DatasourceTableFailureRow,
     DatasourceTableStatRow,
     DiagnosticQueryRow,
 )
@@ -488,4 +491,127 @@ class QueryBankRepository:
         ).scalar_one_or_none()
 
 
-__all__ = ["QueryBankRepository", "CatalogSnapshotRepository", "DatasourceSignalsRepository"]
+def _failure_to_domain(row: DatasourceTableFailureRow) -> TableFailure:
+    """Translate one ledger row. Corrupt enums fail closed rather than guessing."""
+    return TableFailure(
+        tenant_id=row.tenant_id,
+        datasource_id=row.datasource_id,
+        qualified_key=row.qualified_key,
+        stage=FailureStage(row.stage),
+        outcome=TableOutcome(row.outcome),
+        reason=row.reason,
+        attempts=row.attempts,
+        first_run_id=row.first_run_id,
+        last_run_id=row.last_run_id,
+    )
+
+
+class TableFailureRepository:
+    """Failure ledger rows keyed by (tenant_id, datasource_id, qualified_key)."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    @traced("runtime.db.failures.record")
+    @timed("runtime.db.failures.record")
+    async def record_batch(self, failures: tuple[TableFailure, ...]) -> int:
+        """Upsert one batch, latest-wins with attempt history. Returns rows written."""
+        for failure in failures:
+            row = (
+                await self._session.execute(
+                    select(DatasourceTableFailureRow).where(
+                        DatasourceTableFailureRow.tenant_id == failure.tenant_id,
+                        DatasourceTableFailureRow.datasource_id == failure.datasource_id,
+                        DatasourceTableFailureRow.qualified_key == failure.qualified_key,
+                    )
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                self._session.add(
+                    DatasourceTableFailureRow(
+                        tenant_id=failure.tenant_id,
+                        datasource_id=failure.datasource_id,
+                        qualified_key=failure.qualified_key,
+                        stage=failure.stage.value,
+                        outcome=failure.outcome.value,
+                        reason=failure.reason,
+                        attempts=failure.attempts,
+                        first_run_id=failure.first_run_id,
+                        last_run_id=failure.last_run_id,
+                    )
+                )
+            else:
+                if row.last_run_id != failure.last_run_id:
+                    row.attempts = row.attempts + 1
+                row.stage = failure.stage.value
+                row.outcome = failure.outcome.value
+                row.reason = failure.reason
+                row.last_run_id = failure.last_run_id
+        await self._session.flush()
+        logger.debug(
+            "failure rows recorded failures=%d",
+            len(failures),
+        )
+        return len(failures)
+
+    @traced("runtime.db.failures.resolve")
+    @timed("runtime.db.failures.resolve")
+    async def resolve_keys(self, tenant_id: str, datasource_id: str, keys: tuple[str, ...]) -> int:
+        """Delete resolved keys. Returns rows resolved."""
+        if not keys:
+            return 0
+        rows = (
+            await self._session.execute(
+                select(DatasourceTableFailureRow).where(
+                    DatasourceTableFailureRow.tenant_id == tenant_id,
+                    DatasourceTableFailureRow.datasource_id == datasource_id,
+                    DatasourceTableFailureRow.qualified_key.in_(keys),
+                )
+            )
+        ).scalars()
+        resolved = 0
+        for row in rows:
+            await self._session.delete(row)
+            resolved += 1
+        await self._session.flush()
+        logger.debug(
+            "failure rows resolved tenant_id=%s datasource_id=%s resolved=%d",
+            tenant_id,
+            datasource_id,
+            resolved,
+        )
+        return resolved
+
+    @traced("runtime.db.failures.unresolved")
+    @timed("runtime.db.failures.unresolved")
+    async def unresolved_for(self, tenant_id: str, datasource_id: str) -> tuple[TableFailure, ...]:
+        """Retry set, ordered by key."""
+        rows = (
+            await self._session.execute(
+                select(DatasourceTableFailureRow)
+                .where(
+                    DatasourceTableFailureRow.tenant_id == tenant_id,
+                    DatasourceTableFailureRow.datasource_id == datasource_id,
+                )
+                .order_by(DatasourceTableFailureRow.qualified_key.asc())
+            )
+        ).scalars()
+        return tuple(_failure_to_domain(row) for row in rows)
+
+    @traced("runtime.db.failures.counts")
+    @timed("runtime.db.failures.counts")
+    async def counts_for(self, tenant_id: str, datasource_id: str) -> dict[str, int]:
+        """Unresolved counts keyed by 'stage:outcome'."""
+        counts: dict[str, int] = {}
+        for failure in await self.unresolved_for(tenant_id, datasource_id):
+            key = f"{failure.stage.value}:{failure.outcome.value}"
+            counts[key] = counts.get(key, 0) + 1
+        return counts
+
+
+__all__ = [
+    "QueryBankRepository",
+    "CatalogSnapshotRepository",
+    "DatasourceSignalsRepository",
+    "TableFailureRepository",
+]

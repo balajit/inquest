@@ -13,11 +13,12 @@ from inquest.foundation.logging import get_logger
 from inquest.foundation.persistence import DatabaseName, EnginePool
 from inquest.foundation.telemetry import timed, traced
 from inquest.profiles.persistence.bridge import run_await
-from inquest.runtime.db import StoredCatalog, TableSample
+from inquest.runtime.db import StoredCatalog, TableFailure, TableSample
 from inquest.runtime.persistence.repositories import (
     CatalogSnapshotRepository,
     DatasourceSignalsRepository,
     QueryBankRepository,
+    TableFailureRepository,
     TableStatsRepository,
 )
 from inquest.runtime.querybank import SavedQuery
@@ -308,10 +309,63 @@ class DbQueryBankStore:
             return await QueryBankRepository(session).list(tenant_id, limit)
 
 
+class DbTableFailureStore:
+    """Database-backed failure ledger. Async-only; callers run on a loop."""
+
+    def __init__(self, pool: EnginePool) -> None:
+        self._pool = pool
+
+    @traced("runtime.store.failures.record")
+    @timed("runtime.store.failures.record")
+    async def record_batch(self, failures: tuple[TableFailure, ...]) -> int:
+        """Upsert one batch, latest-wins. Returns rows written."""
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            written = await TableFailureRepository(session).record_batch(failures)
+            await session.commit()
+        logger.info(
+            "failure ledger recorded failures=%d",
+            written,
+        )
+        return written
+
+    @traced("runtime.store.failures.resolve")
+    @timed("runtime.store.failures.resolve")
+    async def resolve_keys(self, tenant_id: str, datasource_id: str, keys: tuple[str, ...]) -> int:
+        """Delete resolved keys. Returns rows resolved."""
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            resolved = await TableFailureRepository(session).resolve_keys(
+                tenant_id, datasource_id, keys
+            )
+            await session.commit()
+        if resolved:
+            logger.info(
+                "failure ledger resolved tenant_id=%s datasource_id=%s resolved=%d",
+                tenant_id,
+                datasource_id,
+                resolved,
+            )
+        return resolved
+
+    @traced("runtime.store.failures.unresolved")
+    @timed("runtime.store.failures.unresolved")
+    async def unresolved_for(self, tenant_id: str, datasource_id: str) -> tuple[TableFailure, ...]:
+        """Retry set, ordered by key."""
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            return await TableFailureRepository(session).unresolved_for(tenant_id, datasource_id)
+
+    @traced("runtime.store.failures.counts")
+    @timed("runtime.store.failures.counts")
+    async def counts_for(self, tenant_id: str, datasource_id: str) -> dict[str, int]:
+        """Unresolved counts keyed by 'stage:outcome'."""
+        async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+            return await TableFailureRepository(session).counts_for(tenant_id, datasource_id)
+
+
 __all__ = [
     "DbCatalogStore",
     "DbDatasourceErasure",
     "DbQueryBankStore",
     "DbSignalsStore",
+    "DbTableFailureStore",
     "DbTableStatsStore",
 ]

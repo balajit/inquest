@@ -332,7 +332,6 @@ class FannedOutEvidenceGateway:
                             tenant_id=request.tenant_id,
                             source=source,
                             table_allowlist=providers.catalog_table_allowlist,
-                            max_tables=request.limit,
                         )
                     ),
                     timeout=self._config.provider_timeout_s,

@@ -67,6 +67,7 @@ from inquest.edge.models_operator import (
     CreateTenantBody,
     CreateUserBody,
     CredentialSummary,
+    DatasourceFailuresRead,
     DatasourceSignalRead,
     DatasourceSignalsReport,
     EnsureOperatorBody,
@@ -1194,6 +1195,7 @@ def _datasource_read(row: TenantDatasource) -> TenantDatasourceRead:
             state=run.state,
             run_id=run.run_id,
             progress=SweepProgress(done=run.tables_swept, total=run.tables_swept),
+            failed_tables=run.failed_tables,
             complete=run.complete,
             truncated=run.truncated,
             updated_at=run.updated_at.isoformat(),
@@ -1579,6 +1581,7 @@ def _sweep_read(run: DatasourceSweepRun) -> SweepRunRead:
         state=run.state,
         detail=run.detail,
         progress=SweepProgress(done=run.tables_swept, total=run.tables_swept),
+        failed_tables=run.failed_tables,
         complete=run.complete,
         truncated=run.truncated,
         updated_at=run.updated_at.isoformat(),
@@ -1593,13 +1596,21 @@ def _sweep_read(run: DatasourceSweepRun) -> SweepRunRead:
 @traced("edge.operator.datasource.sweep.submit")
 @timed("edge.operator.datasource.sweep.submit")
 async def sweep_tenant_datasource(
-    request: Request, operator_id: str, tenant_id: str, datasource_id: str
+    request: Request,
+    operator_id: str,
+    tenant_id: str,
+    datasource_id: str,
+    retry_failures: bool = False,
 ) -> SweepRunRead:
     """Submit one estate sweep. Returns the run key at once; poll it for changes.
 
     Verify first: an unverified datasource refuses here instead of burning a
     full-estate reflection against a dead credential. Single-flight per
     datasource — resubmitting while one runs returns the existing run key.
+
+    With retry_failures, only the ledger's unresolved keys are reflected;
+    anything else 400s when there is nothing to retry. The retry scope is
+    system-derived from persisted failures, never operator-supplied.
 
     The sweep reads only the approved schemas: one approved schema becomes
     the capture namespace, so reflection never leaves it. Several approved
@@ -1663,6 +1674,26 @@ async def sweep_tenant_datasource(
             stored.datasource_id,
             len(scope_schemas),
         )
+    retry_keys: tuple[str, ...] | None = None
+    if retry_failures:
+        failure_store = require_services(request).failures
+        unresolved = (
+            await failure_store.unresolved_for(tenant_id, stored.datasource_id)
+            if failure_store is not None
+            else ()
+        )
+        if not unresolved:
+            raise HTTPException(
+                status_code=400,
+                detail=f"no unresolved failures to retry: {stored.datasource_id}",
+            )
+        retry_keys = tuple(failure.qualified_key for failure in unresolved)
+        logger.info(
+            "tenant datasource sweep retrying tenant_id=%s datasource_id=%s keys=%d",
+            tenant_id,
+            stored.datasource_id,
+            len(retry_keys),
+        )
     sweep_request = DatabaseCatalogRequest(
         tenant_id=tenant_id,
         source=DatasourceRef(
@@ -1673,6 +1704,7 @@ async def sweep_tenant_datasource(
         ),
         force_refresh=True,
         include_counts=True,
+        retry_keys=retry_keys,
     )
     sweep_key = configuration_key(sweep_request)
     idempotency_key = (request.headers.get("idempotency-key", "") or "").strip()
@@ -1697,11 +1729,13 @@ async def sweep_tenant_datasource(
                 state=replay.state,  # type: ignore[arg-type]
                 detail=replay.detail,
                 progress=SweepProgress(done=replay.tables_swept, total=replay.tables_swept),
+                failed_tables=replay.failed_tables,
                 complete=replay.complete,
                 truncated=replay.truncated,
                 updated_at=datetime.now(UTC).isoformat(),
             )
     run, fresh = start_sweep_record(tenant_id, stored.datasource_id, sweep_key)
+    sweep_request = sweep_request.model_copy(update={"run_id": run.run_id})
     if services.sweep_runs is not None:
         from inquest.operator.run_records import SweepRunRecord
 
@@ -1717,6 +1751,7 @@ async def sweep_tenant_datasource(
                 owners_total=run.owners_total,
                 tables_swept=run.tables_swept,
                 tables_refused=run.tables_refused,
+                failed_tables=run.failed_tables,
                 complete=run.complete,
                 truncated=run.truncated,
                 idempotency_key=idempotency_key,
@@ -1748,6 +1783,7 @@ async def sweep_tenant_datasource(
                     owners_total=run.owners_total,
                     tables_swept=run.tables_swept,
                     tables_refused=run.tables_refused,
+                    failed_tables=run.failed_tables,
                     complete=run.complete,
                     truncated=run.truncated,
                     idempotency_key=idempotency_key,
@@ -1872,11 +1908,64 @@ async def datasource_sweep_status(
                 state=stored.state,  # type: ignore[arg-type]
                 detail=stored.detail,
                 progress=SweepProgress(done=stored.tables_swept, total=stored.tables_swept),
+                failed_tables=stored.failed_tables,
                 complete=stored.complete,
                 truncated=stored.truncated,
                 updated_at=datetime.now(UTC).isoformat(),
             )
     raise HTTPException(status_code=404, detail=f"unknown run: {run_id}")
+
+
+@router.get(
+    "/{operator_id}/tenants/{tenant_id}/datasources/{datasource_id}/failures",
+    response_model=DatasourceFailuresRead,
+)
+@traced("edge.operator.datasource.failures")
+@timed("edge.operator.datasource.failures")
+async def datasource_sweep_failures(
+    request: Request,
+    operator_id: str,
+    tenant_id: str,
+    datasource_id: str,
+    limit: int = 100,
+) -> DatasourceFailuresRead:
+    """List persisted per-table failures. Members read; foreign rows 404.
+
+    Bounded: at most `limit` rows (1-500), ordered by key. Empty when the
+    ledger is unwired or every failure has resolved.
+    """
+    await _may_use_tenant(request, operator_id, tenant_id, admin=False)
+    services = require_operator_services(request)
+    tenant = await services.tenants.get(tenant_id)
+    if tenant is None or tenant.operator_id != operator_id:
+        raise HTTPException(status_code=404, detail=f"unknown tenant: {tenant_id}")
+    stored = await services.datasources.get(tenant_id, datasource_id.strip())
+    if stored is None:
+        raise HTTPException(status_code=404, detail=f"unknown datasource: {datasource_id}")
+    failure_store = require_services(request).failures
+    bounded_limit = max(1, min(limit, 500))
+    failures = (
+        await failure_store.unresolved_for(tenant_id, stored.datasource_id)
+        if failure_store is not None
+        else ()
+    )
+    counts = (
+        await failure_store.counts_for(tenant_id, stored.datasource_id)
+        if failure_store is not None
+        else {}
+    )
+    logger.info(
+        "tenant datasource failures listed tenant_id=%s datasource_id=%s failures=%d",
+        tenant_id,
+        stored.datasource_id,
+        len(failures),
+    )
+    return DatasourceFailuresRead(
+        tenant_id=tenant_id,
+        datasource_id=stored.datasource_id,
+        counts=counts,
+        failures=list(failures[:bounded_limit]),
+    )
 
 
 def _canonical_root(entry: str) -> str:
@@ -2134,7 +2223,6 @@ async def propose_datasource(
                 dialect=dialect,
                 dsn=SecretStr(plaintext.decode("utf-8", errors="replace")),
             ),
-            max_tables=200,
             force_refresh=True,
         )
     )
@@ -2261,7 +2349,6 @@ async def verify_datasource(
                 dsn=SecretStr(plaintext.decode("utf-8", errors="replace")),
             ),
             table_allowlist=binding.tables or None,
-            max_tables=5,
             force_refresh=True,
         )
     )

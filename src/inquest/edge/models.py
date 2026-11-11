@@ -44,6 +44,5 @@ class CatalogCaptureBody(BaseModel):
     tenant_id: str = Field(min_length=1)
     source: DatasourceBody
     table_allowlist: tuple[str, ...] | None = None
-    max_tables: int = Field(default=500, ge=1)
     max_age_s: float | None = None
     force_refresh: bool = False

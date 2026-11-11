@@ -360,6 +360,7 @@ class DatasourceSweepRunRow(MetadataBase):
     owners_total: Mapped[int] = mapped_column(nullable=False, default=0)
     tables_swept: Mapped[int] = mapped_column(nullable=False, default=0)
     tables_refused: Mapped[int] = mapped_column(nullable=False, default=0)
+    failed_tables: Mapped[int] = mapped_column(nullable=False, default=0)
     complete: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False, default="")

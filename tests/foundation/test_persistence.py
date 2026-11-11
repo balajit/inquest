@@ -87,6 +87,7 @@ def test_bases_split_chains() -> None:
         "datasource_catalog_snapshot",
         "datasource_signals",
         "datasource_table_stats",
+        "datasource_table_failure",
         "diagnostic_query_bank",
         "reasoning_turn",
         "reasoning_memory",
@@ -231,12 +232,16 @@ def test_migration_chain_offline_round_trip(
         assert "DROP TABLE DATASOURCE_TABLE_STATS" in downgrade_sql
         assert "ADD COLUMN KIND" in upgrade_sql
         assert "ADD COLUMN PROVIDES" in upgrade_sql
+        assert "CREATE TABLE DATASOURCE_TABLE_FAILURE" in upgrade_sql
+        assert "CREATE POLICY DATASOURCE_TABLE_FAILURE_TENANT_ISOLATION" in upgrade_sql
+        assert "DROP TABLE DATASOURCE_TABLE_FAILURE" in downgrade_sql
     if chain == "metadata":
         assert "ADD COLUMN STATS_POLLING_DISABLED" in upgrade_sql
         assert "CREATE TABLE DATASOURCE_SWEEP_RUN" in upgrade_sql
         assert "CREATE TABLE REPO_CLONE_RUN" in upgrade_sql
         assert "DROP TABLE REPO_CLONE_RUN" in downgrade_sql
         assert "DROP TABLE DATASOURCE_SWEEP_RUN" in downgrade_sql
+        assert "ADD COLUMN FAILED_TABLES" in upgrade_sql
 
 
 @pytest.mark.asyncio

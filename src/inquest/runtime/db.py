@@ -134,15 +134,51 @@ class TableOutcome(StrEnum):
     read saw, folding judges what the trend means. A drop to zero is never
     reload-suspected on counts alone — counts cannot distinguish a purge
     from a reload — so it reports ZEROED with reset velocities instead.
+    REFUSED is set by capture when grants deny one table: the table is
+    excluded and recorded, and reflection continues with the rest.
     """
 
     OK = "ok"
     GUARDED = "guarded"
     TIMEOUT = "timeout"
     SKIPPED = "skipped"
+    REFUSED = "refused"
     RELOAD_SUSPECTED = "reload-suspected"
     CHURN = "churn"
     ZEROED = "zeroed"
+
+
+class FailureStage(StrEnum):
+    """Capture pipeline step that produced a per-table failure. Closed vocab."""
+
+    STRUCTURE = "structure"
+    PARTITIONS = "partitions"
+    COUNTS = "counts"
+    EVENT_PROBE = "event-probe"
+    SYNONYM_RESOLVE = "synonym-resolve"
+    GRANT_ADMIT = "grant-admit"
+    UNKNOWN = "unknown"
+
+
+class TableFailure(BaseModel):
+    """One persisted per-table failure. Retryable unit for failures-only sweeps.
+
+    Keyed by (tenant_id, datasource_id, qualified_key); latest-wins on
+    re-record, attempts incrementing per distinct run. A later success
+    resolves the row instead of deleting history silently.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    tenant_id: str = Field(min_length=1)
+    datasource_id: str = Field(min_length=1)
+    qualified_key: str = Field(min_length=1, description="qualified 'schema.name' or bare name.")
+    stage: FailureStage = Field(description="Pipeline step that failed.")
+    outcome: TableOutcome = Field(description="Non-OK outcome recorded for the table.")
+    reason: str = Field(default="", description="Short reason; digests, never payloads.")
+    attempts: int = Field(default=1, ge=1, description="Runs that have seen this failure.")
+    first_run_id: str = Field(default="", description="Run that first recorded the failure.")
+    last_run_id: str = Field(default="", description="Run that last recorded the failure.")
 
 
 class TableWindowFold(BaseModel):
@@ -275,6 +311,45 @@ def _prune_signals(
     )
 
 
+def _merge_tables(
+    stored: tuple[TableSchema, ...],
+    current: tuple[TableSchema, ...],
+    refused_keys: set[str],
+) -> tuple[tuple[TableSchema, ...], int, int, int]:
+    """Union stored and current tables by qualified key. Current wins conflicts.
+
+    Refused keys drop from the served set even when stored: a live grant
+    denial wins over stale rows. Every other stored key missing from the
+    current read is preserved — a partial read must not delete last-good
+    knowledge, and no run is authoritative over another. Stored order holds
+    for preserved and updated rows; new keys append in current order.
+    Returns (merged, new, updated, preserved).
+    """
+    current_by_key = {
+        qualified_key(table.table_ref.schema_name or None, table.table_ref.table_name): table
+        for table in current
+    }
+    merged: list[TableSchema] = []
+    new = updated = preserved = 0
+    for table in stored:
+        key = qualified_key(table.table_ref.schema_name or None, table.table_ref.table_name)
+        if key in refused_keys:
+            continue
+        fresh = current_by_key.pop(key, None)
+        if fresh is None:
+            merged.append(table)
+            preserved += 1
+        else:
+            merged.append(fresh)
+            updated += 1
+    for table in current:
+        key = qualified_key(table.table_ref.schema_name or None, table.table_ref.table_name)
+        if key in current_by_key:
+            merged.append(current_by_key.pop(key))
+            new += 1
+    return tuple(merged), new, updated, preserved
+
+
 def fold_counts_into_snapshot(
     snapshot: StoredCatalog, reflected: list[ReflectedTable], now: datetime
 ) -> StoredCatalog:
@@ -390,6 +465,10 @@ class ReflectedTable(BaseModel):
     outcome: TableOutcome = Field(
         default=TableOutcome.OK, description="Non-OK when a guard, budget, or skip fired."
     )
+    failure_stage: FailureStage | None = Field(
+        default=None,
+        description="Pipeline step that set a non-OK outcome; None when OK or skipped by design.",
+    )
 
 
 class DatabaseCatalogRequest(BaseModel):
@@ -407,7 +486,18 @@ class DatabaseCatalogRequest(BaseModel):
             "selects every same-name schema, case-insensitively."
         ),
     )
-    max_tables: int = Field(default=2000, ge=1, description="Ceiling on returned tables.")
+    retry_keys: tuple[str, ...] | None = Field(
+        default=None,
+        description=(
+            "Failures-only retry scope: qualified keys from the failure ledger. "
+            "System-derived from persisted failures, never operator-supplied; "
+            "None sweeps the full estate."
+        ),
+    )
+    run_id: str = Field(
+        default="",
+        description="Sweep run recording this capture; empty for ad-hoc pulls.",
+    )
     max_age_s: float | None = Field(
         default=None, description="Reuse a snapshot newer than this. None always rescans."
     )
@@ -476,6 +566,10 @@ class DatabaseCatalogResult(BaseModel):
     )
     missing_fk_targets: tuple[str, ...] = Field(
         default=(), description="Dangling foreign-key targets, qualified, sorted."
+    )
+    failures: tuple[TableFailure, ...] = Field(
+        default=(),
+        description="Per-table failures recorded by this capture, ledger-persisted.",
     )
 
 
@@ -561,6 +655,32 @@ class CatalogSnapshotPort(Protocol):
 
     async def atouch(self, tenant_id: str, datasource_id: str, at: datetime) -> None:
         """Async twin of touch, for callers already on a loop."""
+        ...
+
+
+@runtime_checkable
+class TableFailureStorePort(Protocol):
+    """Failure ledger seam. One row per unresolved failed table, latest-wins.
+
+    Async-only: every caller (capture, sweep worker, status routes) already
+    runs on a loop, so no sync twins are needed. A later success resolves
+    the row; history of attempts stays in the attempts count and run ids.
+    """
+
+    async def record_batch(self, failures: tuple[TableFailure, ...]) -> int:
+        """Upsert one batch of failures. Returns rows written."""
+        ...
+
+    async def resolve_keys(self, tenant_id: str, datasource_id: str, keys: tuple[str, ...]) -> int:
+        """Mark keys resolved after a successful retry. Returns rows resolved."""
+        ...
+
+    async def unresolved_for(self, tenant_id: str, datasource_id: str) -> tuple[TableFailure, ...]:
+        """Retry set: every unresolved failure, ordered by key."""
+        ...
+
+    async def counts_for(self, tenant_id: str, datasource_id: str) -> dict[str, int]:
+        """Unresolved counts keyed by 'stage:outcome'."""
         ...
 
 
@@ -667,6 +787,85 @@ def admit_tables(
         len(allowed),
     )
     return allowed, forms
+
+
+@traced("runtime.db.admit_tables_collecting")
+@timed("runtime.db.admit_tables_collecting")
+def admit_tables_collecting(
+    grants: GrantPort,
+    tenant_id: str,
+    datasource_id: str,
+    tables: list[ReflectedTable],
+    run_id: str = "",
+) -> tuple[list[ReflectedTable], dict[str, str], list[TableFailure]]:
+    """Grant-gate reflected tables without aborting on the first refusal.
+
+    Same qualified-first, bare-fallback check as admit_tables, but a refused
+    table is recorded as a REFUSED failure and skipped instead of raising:
+    one ungranted table must not destroy the whole estate read. Callers that
+    need fail-closed semantics keep using admit_tables.
+    """
+    logger.debug(
+        "catalog grant collect requested tenant_id=%s datasource_id=%s tables=%d",
+        tenant_id,
+        datasource_id,
+        len(tables),
+    )
+    allowed: list[ReflectedTable] = []
+    forms: dict[str, str] = {}
+    refused: list[TableFailure] = []
+    for table in tables:
+        schema = table.schema_name or ""
+        admitted_form = ""
+        tried: list[str] = []
+        refusal = None
+        for resource in grant_resource_forms(schema, table.name):
+            tried.append(resource)
+            verdict = grants.check(tenant_id, "db.read", datasource_id, resource)
+            if verdict.allow:
+                admitted_form = resource
+                refusal = None
+                break
+            refusal = verdict
+        key = qualified_key(schema or None, table.name)
+        if refusal is not None:
+            logger.warning(
+                "catalog refused tenant_id=%s datasource_id=%s table=%s reason=%s",
+                tenant_id,
+                datasource_id,
+                key,
+                refusal.reason.value,
+            )
+            refused.append(
+                TableFailure(
+                    tenant_id=tenant_id,
+                    datasource_id=datasource_id,
+                    qualified_key=key,
+                    stage=FailureStage.GRANT_ADMIT,
+                    outcome=TableOutcome.REFUSED,
+                    reason=refusal.reason.value,
+                    first_run_id=run_id,
+                    last_run_id=run_id,
+                )
+            )
+            continue
+        logger.debug(
+            "catalog grant admitted tenant_id=%s datasource_id=%s table=%s form=%s",
+            tenant_id,
+            datasource_id,
+            table.name,
+            admitted_form,
+        )
+        allowed.append(table)
+        forms[key] = admitted_form
+    logger.info(
+        "catalog grants collected tenant_id=%s datasource_id=%s allowed=%d refused=%d",
+        tenant_id,
+        datasource_id,
+        len(allowed),
+        len(refused),
+    )
+    return allowed, forms, refused
 
 
 @runtime_checkable
@@ -1210,10 +1409,12 @@ class DatabaseCatalogService:
         grants: GrantPort,
         snapshots: CatalogSnapshotPort,
         config: RuntimeConfig | None = None,
+        failures: TableFailureStorePort | None = None,
     ) -> None:
         self._grants = grants
         self._snapshots = snapshots
         self._config = config or RuntimeConfig()
+        self._failures = failures
 
     def _counts_stale(
         self, stored: StoredCatalog, request: DatabaseCatalogRequest, now: datetime
@@ -1356,10 +1557,11 @@ class DatabaseCatalogService:
                     trend_outcomes=dict(stored.trend_outcomes),
                     missing_fk_targets=tuple(stored.missing_fk_targets),
                 )
+        scope = request.retry_keys if request.retry_keys is not None else request.table_allowlist
         try:
             reflected = await self._reflect(
                 request.source,
-                request.table_allowlist,
+                scope,
                 count_timeout_s=self._config.count_timeout_s if request.include_counts else None,
                 count_budget_s=self._config.count_budget_s if request.include_counts else None,
             )
@@ -1372,10 +1574,10 @@ class DatabaseCatalogService:
                 mapped.kind.value if isinstance(mapped, ResiliencyError) else type(mapped).__name__,
             )
             raise mapped from exc
-        if request.table_allowlist is not None:
+        if scope is not None:
             missing = [
                 requested
-                for requested in request.table_allowlist
+                for requested in scope
                 if not any(_reflected_allowlist_matches(table, requested) for table in reflected)
             ]
             if missing:
@@ -1387,27 +1589,35 @@ class DatabaseCatalogService:
                 )
             _log_allowlist_span(
                 [(t.schema_name, t.name) for t in reflected],
-                request.table_allowlist,
+                scope,
                 request.tenant_id,
                 request.source.datasource_id,
             )
             candidates = [
                 table
                 for table in reflected
-                if any(
-                    _reflected_allowlist_matches(table, requested)
-                    for requested in request.table_allowlist
-                )
+                if any(_reflected_allowlist_matches(table, requested) for requested in scope)
             ]
         else:
             candidates = list(reflected)
-        allowed, grant_forms = admit_tables(
-            self._grants, request.tenant_id, request.source.datasource_id, candidates
+        allowed, grant_forms, refused = admit_tables_collecting(
+            self._grants,
+            request.tenant_id,
+            request.source.datasource_id,
+            candidates,
+            request.run_id,
         )
-        ceiling = min(request.max_tables, self._config.max_tables)
-        truncated = len(allowed) > ceiling
-        kept = allowed[:ceiling]
+        # No ceiling: every admitted table is processed. The estate is the
+        # working set, and an artificial cut would silently drop knowledge
+        # the loop needs. Per-schema caps were never a concept; none exist.
+        kept = allowed
         kept_keys = {qualified_key(table.schema_name, table.name) for table in kept}
+        refused_keys = {failure.qualified_key for failure in refused}
+        succeeded_keys = {
+            qualified_key(table.schema_name, table.name)
+            for table in kept
+            if table.outcome is TableOutcome.OK
+        }
         grant_forms = {key: form for key, form in grant_forms.items() if key in kept_keys}
         counts = {
             qualified_key(table.schema_name, table.name): table.row_count
@@ -1419,6 +1629,25 @@ class DatabaseCatalogService:
             for table in kept
             if table.outcome is not TableOutcome.OK
         }
+        for failure in refused:
+            outcomes.setdefault(failure.qualified_key, TableOutcome.REFUSED)
+        failures: list[TableFailure] = list(refused)
+        for table in kept:
+            if table.outcome in (TableOutcome.OK, TableOutcome.SKIPPED):
+                continue
+            key = qualified_key(table.schema_name, table.name)
+            failures.append(
+                TableFailure(
+                    tenant_id=request.tenant_id,
+                    datasource_id=request.source.datasource_id,
+                    qualified_key=key,
+                    stage=table.failure_stage or FailureStage.UNKNOWN,
+                    outcome=table.outcome,
+                    first_run_id=request.run_id,
+                    last_run_id=request.run_id,
+                )
+            )
+        await self._persist_failures(request, failures, tuple(sorted(succeeded_keys)))
         event_time_columns = {
             qualified_key(table.schema_name, table.name): table.event_time_column
             for table in kept
@@ -1429,50 +1658,24 @@ class DatabaseCatalogService:
             for table in kept
             if table.event_time_max is not None
         }
-        missing_fk_targets = find_missing_fk_targets(kept)
-        pruned_counts, pruned_windows, pruned_trends = _prune_signals(stored, kept_keys)
-        dropped = (
-            len(stored.counts)
-            + len(stored.windows)
-            + len(stored.trend_outcomes)
-            - len(pruned_counts)
-            - len(pruned_windows)
-            - len(pruned_trends)
-            if stored is not None
-            else 0
-        )
-        if dropped:
-            logger.debug(
-                "catalog signals pruned tenant_id=%s datasource_id=%s dropped=%d",
-                request.tenant_id,
-                request.source.datasource_id,
-                dropped,
-            )
-        if request.include_counts:
-            served_counts = counts
-            served_counts_at: datetime | None = now
-        else:
-            # Structure-only refresh preserves last-good counts for live tables.
-            served_counts = pruned_counts
-            served_counts_at = stored.counts_at if stored is not None else None
-        tables = reflect_to_tables(kept, request.source.datasource_id)
+        live_missing = find_missing_fk_targets(kept)
         if request.table_allowlist is not None:
             # Scoped captures never touch the snapshot store: a subset must
             # not overwrite the full-catalog row nor extend its freshness.
+            subset_tables = reflect_to_tables(kept, request.source.datasource_id)
             logger.info(
-                "catalog scoped tenant_id=%s datasource_id=%s tables=%d truncated=%s",
+                "catalog scoped tenant_id=%s datasource_id=%s tables=%d",
                 request.tenant_id,
                 request.source.datasource_id,
-                len(tables),
-                truncated,
+                len(subset_tables),
             )
             return DatabaseCatalogResult(
-                tables=tables,
+                tables=subset_tables,
                 dialect=request.source.dialect,
                 reflected_at=now,
                 from_snapshot=False,
-                truncated=truncated,
-                limitation_code="truncated" if truncated else "",
+                truncated=False,
+                limitation_code="",
                 grant_forms=grant_forms,
                 counts=counts,
                 counts_at=now if request.include_counts else None,
@@ -1482,35 +1685,73 @@ class DatabaseCatalogService:
                 trend_outcomes=dict(stored.trend_outcomes) if stored is not None else {},
                 event_time_columns=event_time_columns,
                 event_time_max=event_time_max,
-                missing_fk_targets=missing_fk_targets,
+                missing_fk_targets=tuple(sorted(set(live_missing))),
+                failures=tuple(failures),
             )
-        if truncated:
-            logger.warning(
-                "catalog full capture truncated tenant_id=%s datasource_id=%s tables=%d ceiling=%d",
-                request.tenant_id,
-                request.source.datasource_id,
-                len(tables),
-                ceiling,
+        # Merge, never replace: the current read refreshes what it saw,
+        # preserved rows keep last-good knowledge, and refused keys drop
+        # even when stored — a live denial wins over stale rows. No run is
+        # authoritative over another; deletion propagates only by erasure.
+        current_tables = reflect_to_tables(kept, request.source.datasource_id)
+        if stored is None:
+            merged_tables = current_tables
+            merged_new, merged_updated, merged_preserved = len(current_tables), 0, 0
+            stored_counts: dict[str, int] = {}
+            stored_outcomes: dict[str, TableOutcome] = {}
+            stored_counts_at: datetime | None = None
+            stored_missing: tuple[str, ...] = ()
+        else:
+            merged_tables, merged_new, merged_updated, merged_preserved = _merge_tables(
+                stored.tables, current_tables, refused_keys
             )
-            return DatabaseCatalogResult(
-                tables=tables,
-                dialect=request.source.dialect,
-                reflected_at=now,
-                from_snapshot=False,
-                truncated=True,
-                limitation_code="truncated",
-                grant_forms=grant_forms,
-                counts=counts,
-                counts_at=now if request.include_counts else None,
-                outcomes=outcomes,
-                # Truncated pulls never fold either: same stored-trend rule as scoped.
-                trend_outcomes=dict(stored.trend_outcomes) if stored is not None else {},
-                event_time_columns=event_time_columns,
-                event_time_max=event_time_max,
-                missing_fk_targets=missing_fk_targets,
-            )
+            stored_counts = {
+                key: value for key, value in stored.counts.items() if key not in refused_keys
+            }
+            stored_outcomes = {
+                key: value
+                for key, value in stored.outcomes.items()
+                if key not in succeeded_keys and key not in refused_keys
+            }
+            stored_counts_at = stored.counts_at
+            stored_missing = tuple(stored.missing_fk_targets or ())
+        merged_keys = {
+            qualified_key(table.table_ref.schema_name or None, table.table_ref.table_name)
+            for table in merged_tables
+        }
+        merged_outcomes = dict(stored_outcomes)
+        merged_outcomes.update(outcomes)
+        pruned_counts, pruned_windows, pruned_trends = _prune_signals(stored, merged_keys)
+        if request.include_counts:
+            # Current samples win; preserved keys keep last-good counts, so a
+            # timed-out tick no longer wipes signals it never measured.
+            served_counts = dict(pruned_counts)
+            served_counts.update(counts)
+            served_counts_at = now if counts else stored_counts_at
+        else:
+            # Structure-only refresh preserves last-good counts for live tables.
+            served_counts = pruned_counts
+            served_counts_at = stored_counts_at
+        missing_fk_targets = tuple(
+            sorted(set(live_missing) | {name for name in stored_missing if name in merged_keys})
+        )
+        logger.info(
+            "catalog merged tenant_id=%s datasource_id=%s new=%d updated=%d "
+            "preserved=%d refused_dropped=%d",
+            request.tenant_id,
+            request.source.datasource_id,
+            merged_new,
+            merged_updated,
+            merged_preserved,
+            len(refused_keys & set(stored_counts)),
+        )
+        tables = merged_tables
+        # Failures-only retries merge like full captures: the retried keys
+        # refresh in place while preserved rows carry the rest.
+        # The fingerprint covers only the live read, not the merged store:
+        # it is the drift signal and read audit, while tables carry merged
+        # knowledge. A retry subset therefore always rebuilds.
         fingerprint = fingerprint_tables(kept)
-        if stored is not None and fingerprint == stored.fingerprint:
+        if stored is not None and request.retry_keys is None and fingerprint == stored.fingerprint:
             await self._snapshots.atouch(request.tenant_id, request.source.datasource_id, now)
             logger.info(
                 "catalog verified unchanged tenant_id=%s datasource_id=%s tables=%d",
@@ -1542,7 +1783,7 @@ class DatabaseCatalogService:
             tables=tables,
             counts=served_counts,
             counts_at=served_counts_at,
-            outcomes=outcomes,
+            outcomes=merged_outcomes,
             trend_outcomes=pruned_trends,
             windows=pruned_windows,
             missing_fk_targets=missing_fk_targets,
@@ -1552,29 +1793,83 @@ class DatabaseCatalogService:
         await self._snapshots.aput(snapshot)
         verb = "rebuilt" if stored is not None else "captured"
         logger.info(
-            "catalog %s tenant_id=%s datasource_id=%s tables=%d truncated=%s",
+            "catalog %s tenant_id=%s datasource_id=%s tables=%d",
             verb,
             request.tenant_id,
             request.source.datasource_id,
             len(tables),
-            truncated,
         )
         return DatabaseCatalogResult(
             tables=tables,
             dialect=request.source.dialect,
             reflected_at=now,
             from_snapshot=False,
-            truncated=truncated,
-            limitation_code="truncated" if truncated else "",
+            truncated=False,
+            limitation_code="",
             grant_forms=grant_forms,
             counts=served_counts,
             counts_at=served_counts_at,
-            outcomes=outcomes,
+            outcomes=merged_outcomes,
             trend_outcomes=dict(pruned_trends),
             event_time_columns=event_time_columns,
             event_time_max=event_time_max,
             missing_fk_targets=missing_fk_targets,
+            failures=tuple(failures),
         )
+
+    async def _persist_failures(
+        self,
+        request: DatabaseCatalogRequest,
+        failures: list[TableFailure],
+        succeeded: tuple[str, ...],
+    ) -> None:
+        """Record failures and resolve successes. Fail-open: never fails capture.
+
+        Scoped pulls (except failures-only retries) skip the ledger: a subset
+        must not rewrite the estate-wide retry set.
+        """
+        if self._failures is None:
+            return
+        if request.table_allowlist is not None and request.retry_keys is None:
+            return
+        try:
+            if failures:
+                await self._failures.record_batch(tuple(failures))
+            if succeeded:
+                await self._failures.resolve_keys(
+                    request.tenant_id, request.source.datasource_id, succeeded
+                )
+        except Exception:
+            logger.warning(
+                "catalog failures unwritten tenant_id=%s datasource_id=%s failures=%d",
+                request.tenant_id,
+                request.source.datasource_id,
+                len(failures),
+                exc_info=True,
+            )
+        else:
+            logger.debug(
+                "catalog failures recorded tenant_id=%s datasource_id=%s failures=%d",
+                request.tenant_id,
+                request.source.datasource_id,
+                len(failures),
+            )
+
+    @traced("runtime.db.failures_for")
+    @timed("runtime.db.failures_for")
+    async def failures_for(self, tenant_id: str, datasource_id: str) -> tuple[TableFailure, ...]:
+        """Unresolved ledger rows for status display and retry. Empty when unwired."""
+        if self._failures is None:
+            return ()
+        return await self._failures.unresolved_for(tenant_id, datasource_id)
+
+    @traced("runtime.db.failure_counts")
+    @timed("runtime.db.failure_counts")
+    async def failure_counts_for(self, tenant_id: str, datasource_id: str) -> dict[str, int]:
+        """Unresolved counts keyed by 'stage:outcome'. Empty when unwired."""
+        if self._failures is None:
+            return {}
+        return await self._failures.counts_for(tenant_id, datasource_id)
 
     @traced("runtime.db.reflect")
     @timed("runtime.db.reflect")
@@ -1667,11 +1962,15 @@ __all__ = [
     "ReflectedKind",
     "ReflectedTable",
     "StoredCatalog",
+    "TableFailure",
+    "TableFailureStorePort",
     "TableOutcome",
     "TablePartition",
+    "FailureStage",
     "CatalogSnapshotPort",
     "DatabaseCatalogService",
     "admit_tables",
+    "admit_tables_collecting",
     "allowlist_wants",
     "classify_event_time",
     "find_missing_fk_targets",

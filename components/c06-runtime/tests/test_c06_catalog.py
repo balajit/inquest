@@ -25,7 +25,7 @@ from inquest.runtime.db import (
     DatabaseDialect,
     DatasourceError,
     DatasourceRef,
-    DatasourceRefusedError,
+    FailureStage,
     InMemoryCatalogStore,
     ReflectedColumn,
     ReflectedTable,
@@ -140,11 +140,9 @@ def test_fingerprint_stable_order_insensitive_but_shape_sensitive() -> None:
 
 
 def test_request_validation() -> None:
-    """Tenant identity and table ceilings are enforced at the boundary."""
+    """Tenant identity is enforced at the boundary."""
     with pytest.raises(ValidationError):
         DatabaseCatalogRequest(tenant_id="", source=_source())  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
-        DatabaseCatalogRequest(tenant_id="t", source=_source(), max_tables=0)  # type: ignore[arg-type]
 
 
 def test_resolve_datasource_from_profile_and_secrets() -> None:
@@ -183,14 +181,17 @@ def test_resolve_datasource_from_profile_and_secrets() -> None:
         resolve_datasource_ref(profiles, lambda r: None, "t", "checkout", "shop")
 
 
-def test_grant_refusal_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """One refused table aborts the whole capture with a typed refusal."""
+def test_grant_refusal_records_and_continues(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One refused table is recorded and skipped; the capture still succeeds."""
     service = _service(grants=DenyAllGrants())
     monkeypatch.setattr(service, "_reflect", _stub_reflect(_orders_table()))
-    with pytest.raises(DatasourceRefusedError) as exc_info:
-        asyncio.run(service.capture(_request()))
-    assert exc_info.value.table == "orders"
-    assert "no_match" in exc_info.value.reason
+    result = asyncio.run(service.capture(_request()))
+    assert [t.table_ref.table_name for t in result.tables] == []
+    assert result.outcomes.get("orders") is TableOutcome.REFUSED
+    (failure,) = result.failures
+    assert failure.qualified_key == "orders"
+    assert failure.stage is FailureStage.GRANT_ADMIT
+    assert failure.outcome is TableOutcome.REFUSED
 
 
 def test_allowlist_missing_names_warn_and_exclude(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -311,15 +312,94 @@ def test_scoped_capture_never_writes_snapshot(monkeypatch: pytest.MonkeyPatch) -
     assert [t.table_ref.table_name for t in stored.tables] == ["orders", "offers"]
 
 
-def test_max_tables_ceiling_truncates(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The config ceiling wins over the request when smaller."""
-    service = _service(config=RuntimeConfig(max_tables=1))
+def test_full_capture_serves_everything_without_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No ceiling: every admitted table is served and persisted."""
+    service = _service()
     monkeypatch.setattr(service, "_reflect", _stub_reflect(_offers_table(), _orders_table()))
-    result = asyncio.run(service.capture(_request(max_tables=10)))
-    assert len(result.tables) == 1
-    assert result.truncated is True
-    assert result.limitation_code == "truncated"
-    assert service._snapshots.get("t", "shop") is None  # type: ignore[attr-defined]
+    result = asyncio.run(service.capture(_request()))
+    assert [t.table_ref.table_name for t in result.tables] == ["offers", "orders"]
+    assert result.truncated is False
+    assert result.limitation_code == ""
+    stored = service._snapshots.get("t", "shop")  # type: ignore[attr-defined]
+    assert stored is not None
+    assert [t.table_ref.table_name for t in stored.tables] == ["offers", "orders"]
+
+
+def test_full_capture_merges_new_with_stored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A new read refreshes what it saw; preserved rows keep last-good knowledge."""
+    now = datetime.now(UTC)
+    legacy = _orders_table().model_copy(update={"name": "legacy"})
+    changed = _orders_table().model_copy(update={"columns": _columns(("id", "TEXT", False))})
+    stored = StoredCatalog(
+        tenant_id="t",
+        datasource_id="shop",
+        dialect=DatabaseDialect.POSTGRESQL,
+        fingerprint="deadbeef",
+        tables=reflect_to_tables([_orders_table(), legacy], "shop"),
+        counts={"legacy": 7},
+        counts_at=now,
+        outcomes={"legacy": TableOutcome.GUARDED},
+        reflected_at=now,
+        checked_at=now,
+    )
+    service = _service(store=InMemoryCatalogStore([stored]))
+    monkeypatch.setattr(service, "_reflect", _stub_reflect(changed, _offers_table()))
+    result = asyncio.run(service.capture(_request(force_refresh=True)))
+    assert [t.table_ref.table_name for t in result.tables] == [
+        "orders",
+        "legacy",
+        "offers",
+    ]
+    (merged_orders,) = [t for t in result.tables if t.table_ref.table_name == "orders"]
+    assert [c.data_type for c in merged_orders.columns] == ["TEXT"]
+    assert result.counts.get("legacy") == 7
+    assert result.outcomes.get("legacy") is TableOutcome.GUARDED
+    assert result.truncated is False
+    persisted = service._snapshots.get("t", "shop")  # type: ignore[attr-defined]
+    assert persisted is not None
+    assert [t.table_ref.table_name for t in persisted.tables] == [
+        "orders",
+        "legacy",
+        "offers",
+    ]
+
+
+def test_full_capture_drops_live_refusals_from_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live grant denial wins over stale snapshot rows for that key."""
+    from inquest.profiles.grants import Grant, GrantService
+
+    now = datetime.now(UTC)
+    stored = StoredCatalog(
+        tenant_id="t",
+        datasource_id="shop",
+        dialect=DatabaseDialect.POSTGRESQL,
+        fingerprint="deadbeef",
+        tables=reflect_to_tables([_orders_table(), _offers_table()], "shop"),
+        reflected_at=now,
+        checked_at=now,
+    )
+    grants = GrantService()
+    grants.issue(
+        Grant(
+            tenant_id="t",
+            capability="db.read",
+            datasource_id="shop",
+            resource="orders",
+        )
+    )
+    service = _service(grants=grants, store=InMemoryCatalogStore([stored]))
+    monkeypatch.setattr(service, "_reflect", _stub_reflect(_orders_table(), _offers_table()))
+    result = asyncio.run(service.capture(_request(force_refresh=True)))
+    assert [t.table_ref.table_name for t in result.tables] == ["orders"]
+    assert result.outcomes.get("offers") is TableOutcome.REFUSED
+    assert [f.qualified_key for f in result.failures] == ["offers"]
+    persisted = service._snapshots.get("t", "shop")  # type: ignore[attr-defined]
+    assert persisted is not None
+    assert [t.table_ref.table_name for t in persisted.tables] == ["orders"]
 
 
 def test_reflected_schema_is_preserved_in_table_identity() -> None:

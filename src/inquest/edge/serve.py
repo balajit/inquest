@@ -22,6 +22,7 @@ from inquest.runtime.persistence.stores import (
     DbCatalogStore,
     DbDatasourceErasure,
     DbSignalsStore,
+    DbTableFailureStore,
     DbTableStatsStore,
 )
 
@@ -187,6 +188,7 @@ def create_dev_app() -> FastAPI:
         erasure=DbDatasourceErasure(pool),
         datasource_signals=DbDatasourceSignalsReader(DbSignalsStore(pool), DbCatalogStore(pool)),
         grants=grants,
+        failures=DbTableFailureStore(pool),
     )
     (
         tenant_store,

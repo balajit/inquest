@@ -253,8 +253,8 @@ def test_rebuild_preserves_poller_owned_trends(monkeypatch: pytest.MonkeyPatch) 
     assert stored.counts == {"billing.orders": 9}
 
 
-def test_rebuild_prunes_signals_for_dropped_tables(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A structural rebuild carries signals only for tables that still exist."""
+def test_rebuild_preserves_signals_for_missing_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rebuild merges: missing tables keep last-good rows and signals."""
     now = datetime.now(UTC)
     old = now - timedelta(hours=25)
     ghost = ReflectedTable(
@@ -281,12 +281,14 @@ def test_rebuild_prunes_signals_for_dropped_tables(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(service, "_reflect", _stub_reflect(_orders_table()))
     result = asyncio.run(service.capture(_request(force_refresh=True)))
     assert result.from_snapshot is False
-    assert result.counts == {"billing.orders": 5}
+    assert [t.table_ref.table_name for t in result.tables] == ["orders", "ghost"]
+    assert result.counts == {"billing.orders": 5, "billing.ghost": 9}
     assert result.counts_at == old
-    assert result.trend_outcomes == {}
+    assert result.trend_outcomes == {"billing.ghost": TableOutcome.CHURN}
     stored = store.get("t", "shop")
     assert stored is not None
-    assert stored.counts == {"billing.orders": 5}
-    assert set(stored.windows) == {"billing.orders"}
+    assert [t.table_ref.table_name for t in stored.tables] == ["orders", "ghost"]
+    assert stored.counts == {"billing.orders": 5, "billing.ghost": 9}
+    assert set(stored.windows) == {"billing.orders", "billing.ghost"}
     assert stored.windows["billing.orders"].last_count == 5
-    assert stored.trend_outcomes == {}
+    assert stored.trend_outcomes == {"billing.ghost": TableOutcome.CHURN}

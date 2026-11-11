@@ -4,7 +4,9 @@ from tests.doubles.advisory_ports import PresetAdvisories, assert_advisory_port_
 from tests.doubles.catalog_ports import (
     PresetSnapshots,
     ScriptedCatalog,
+    ScriptedTableFailures,
     assert_catalog_port_contract,
+    assert_failure_store_contract,
     assert_snapshot_port_contract,
 )
 from tests.doubles.dispatch_ports import RecordingDispatch, assert_dispatch_port_contract
@@ -79,6 +81,7 @@ __all__ = [
     "ScriptedRepoInventory",
     "ScriptedCatalog",
     "ScriptedConnection",
+    "ScriptedTableFailures",
     "ScriptedDatasourceSignals",
     "ScriptedInspector",
     "ScriptedResult",
@@ -103,6 +106,7 @@ __all__ = [
     "assert_repo_inventory_port_contract",
     "assert_signals_port_contract",
     "assert_catalog_port_contract",
+    "assert_failure_store_contract",
     "assert_snapshot_port_contract",
     "assert_run_dispatch_port_contract",
     "assert_verification_port_contract",

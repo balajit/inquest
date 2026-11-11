@@ -129,6 +129,50 @@ class DatasourceTableStatRow(InvestigationsBase):
     )
 
 
+class DatasourceTableFailureRow(InvestigationsBase):
+    """One unresolved per-table capture failure. Latest-wins per table.
+
+    One row per (tenant, datasource, qualified key); a later success
+    resolves (deletes) the row while attempts and run ids keep the history.
+    """
+
+    __tablename__ = "datasource_table_failure"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "datasource_id",
+            "qualified_key",
+            name="uq_failure_tenant_source_key",
+        ),
+        Index(
+            "ix_failure_tenant_source_key",
+            "tenant_id",
+            "datasource_id",
+            "qualified_key",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    datasource_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    qualified_key: Mapped[str] = mapped_column(String(320), nullable=False)
+    stage: Mapped[str] = mapped_column(String(32), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    attempts: Mapped[int] = mapped_column(nullable=False, default=1)
+    first_run_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    last_run_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
 class DiagnosticQueryRow(InvestigationsBase):
     """Banked diagnostic template. Templates only; literal values never persist."""
 

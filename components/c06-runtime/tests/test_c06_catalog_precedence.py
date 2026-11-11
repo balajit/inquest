@@ -16,6 +16,7 @@ from inquest.runtime.db import (
     DatasourceRefusedError,
     InMemoryCatalogStore,
     ReflectedTable,
+    TableOutcome,
     admit_tables,
 )
 
@@ -105,8 +106,10 @@ def test_capture_result_records_admitting_forms() -> None:
         ),
         force_refresh=True,
     )
-    with pytest.raises(DatasourceRefusedError):
-        asyncio.run(service.capture(request))
+    partial = asyncio.run(service.capture(request))
+    assert [t.table_ref.table_name for t in partial.tables] == ["orders"]
+    assert partial.outcomes.get("billing.events") is TableOutcome.REFUSED
+    assert [f.qualified_key for f in partial.failures] == ["billing.events"]
     allowed = DatabaseCatalogService(_grants("billing.orders", "events"), InMemoryCatalogStore())
     allowed._reflect = _reflect  # type: ignore[method-assign]
     result = asyncio.run(allowed.capture(request))

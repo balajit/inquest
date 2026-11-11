@@ -19,7 +19,7 @@ from typing import Literal
 
 from inquest.foundation.logging import get_logger
 from inquest.foundation.telemetry import timed, traced
-from inquest.runtime.db import DatabaseCatalogPort, DatabaseCatalogRequest
+from inquest.runtime.db import DatabaseCatalogPort, DatabaseCatalogRequest, TableOutcome
 
 logger = get_logger(__name__)
 
@@ -41,6 +41,7 @@ class DatasourceSweepRun:
     owners_total: int = 0
     tables_swept: int = 0
     tables_refused: int = 0
+    failed_tables: int = 0
     complete: bool = False
     truncated: bool = False
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -69,7 +70,7 @@ def configuration_key(request: DatabaseCatalogRequest) -> str:
         "namespace": request.source.namespace,
         "dsn": request.source.dsn.get_secret_value(),
         "table_allowlist": request.table_allowlist,
-        "max_tables": request.max_tables,
+        "retry_keys": request.retry_keys,
         "include_counts": request.include_counts,
     }
     return hashlib.sha256(
@@ -241,25 +242,35 @@ async def run_datasource_sweep(
         _prune_terminal_runs()
         return
     run.tables_swept = len(result.tables)
-    run.tables_refused = 0
+    run.tables_refused = sum(
+        1 for failure in result.failures if failure.outcome is TableOutcome.REFUSED
+    )
+    run.failed_tables = len(result.failures)
     owners = sorted({table.table_ref.schema_name or "" for table in result.tables})
     run.owners_done = len(owners)
     run.owners_total = len(owners)
     non_ok = len(result.outcomes)
-    run.detail = f"{non_ok} tables with non-ok outcomes" if non_ok else ""
+    if run.failed_tables:
+        run.detail = (
+            f"{run.failed_tables} tables failed "
+            f"({run.tables_refused} refused); retry with retry_failures=true"
+        )
+    else:
+        run.detail = f"{non_ok} tables with non-ok outcomes" if non_ok else ""
     run.complete = not result.truncated
     run.truncated = result.truncated
     run.state = "done"
     run.updated_at = datetime.now(UTC)
     logger.info(
         "datasource sweep completed tenant_id=%s datasource_id=%s run_id=%s "
-        "tables=%d owners=%d outcomes=%d",
+        "tables=%d owners=%d outcomes=%d failed=%d",
         run.tenant_id,
         run.datasource_id,
         run.run_id,
         len(result.tables),
         len(owners),
         non_ok,
+        run.failed_tables,
     )
     _prune_terminal_runs()
 

@@ -668,7 +668,6 @@ class DiagnosticRunner:
                         tenant_id=question.tenant_id,
                         source=source,
                         table_allowlist=table_allowlist,
-                        max_tables=500,
                     )
                 ),
                 timeout=config.timeout_s,

@@ -1469,6 +1469,7 @@ def _sweep_to_domain(row: DatasourceSweepRunRow) -> SweepRunRecord:
         owners_total=row.owners_total,
         tables_swept=row.tables_swept,
         tables_refused=row.tables_refused,
+        failed_tables=row.failed_tables,
         complete=row.complete,
         truncated=row.truncated,
         idempotency_key=row.idempotency_key,
@@ -1519,6 +1520,7 @@ class SweepRunRepository:
         row.owners_total = record.owners_total
         row.tables_swept = record.tables_swept
         row.tables_refused = record.tables_refused
+        row.failed_tables = record.failed_tables
         row.complete = record.complete
         row.truncated = record.truncated
         row.idempotency_key = record.idempotency_key

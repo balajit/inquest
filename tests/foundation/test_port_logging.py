@@ -1719,6 +1719,115 @@ def test_datasource_sweep_failure_logs_terminal_error(
     )
 
 
+def test_failure_store_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Ledger record plus counts log DEBUG each and one INFO landmark."""
+    import asyncio
+
+    from inquest.foundation.persistence import DatabaseName, EnginePool
+    from inquest.foundation.persistence.core.base import InvestigationsBase
+    from inquest.runtime.db import FailureStage, TableFailure, TableOutcome
+    from inquest.runtime.persistence.stores import DbTableFailureStore
+
+    pool = EnginePool(
+        metadata_dsn="sqlite+aiosqlite:///:memory:",
+        investigations_dsn="sqlite+aiosqlite:///:memory:",
+    )
+
+    async def scenario() -> dict[str, int]:
+        async with pool.engine(DatabaseName.INVESTIGATIONS).begin() as conn:
+            await conn.run_sync(InvestigationsBase.metadata.create_all)
+        store = DbTableFailureStore(pool)
+        await store.record_batch(
+            (
+                TableFailure(
+                    tenant_id="t",
+                    datasource_id="shop",
+                    qualified_key="orders",
+                    stage=FailureStage.STRUCTURE,
+                    outcome=TableOutcome.GUARDED,
+                ),
+            )
+        )
+        return await store.counts_for("t", "shop")
+
+    try:
+        counts = asyncio.run(scenario())
+    finally:
+        asyncio.run(pool.dispose())
+    assert counts == {"structure:guarded": 1}
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any("failure rows recorded" in line for line in debugs)
+    assert sum("failure ledger recorded" in line for line in infos) == 1
+
+
+def test_capture_failures_unwritten_logs_warning(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """A ledger write failure never fails the capture; it logs once with traceback."""
+    import asyncio
+
+    from pydantic import SecretStr
+
+    from inquest.runtime.db import (
+        DatabaseCatalogRequest,
+        DatabaseCatalogService,
+        DatabaseDialect,
+        DatasourceRef,
+        FailureStage,
+        InMemoryCatalogStore,
+        ReflectedTable,
+        TableOutcome,
+    )
+    from tests.doubles import AllowAllGrants, ScriptedTableFailures
+
+    class _ExplodingFailures(ScriptedTableFailures):
+        from inquest.runtime.db import TableFailure as _TableFailure
+
+        async def record_batch(self, failures: tuple[_TableFailure, ...]) -> int:
+            raise RuntimeError("ledger down")
+
+    async def _reflect(
+        source: object,
+        table_allowlist: object = None,
+        count_timeout_s: object = None,
+        count_budget_s: object = None,
+    ) -> list[ReflectedTable]:
+        _ = (source, table_allowlist, count_timeout_s, count_budget_s)
+        return [
+            ReflectedTable(
+                name="orders",
+                outcome=TableOutcome.GUARDED,
+                failure_stage=FailureStage.STRUCTURE,
+            )
+        ]
+
+    service = DatabaseCatalogService(
+        AllowAllGrants(), InMemoryCatalogStore(), failures=_ExplodingFailures()
+    )
+    service._reflect = _reflect  # type: ignore[method-assign]
+    request = DatabaseCatalogRequest(
+        tenant_id="t",
+        source=DatasourceRef(
+            datasource_id="shop",
+            dialect=DatabaseDialect.POSTGRESQL,
+            dsn=SecretStr("postgresql+asyncpg://u:p@db.internal/db"),
+        ),
+        force_refresh=True,
+    )
+    result = asyncio.run(service.capture(request))
+    assert [t.table_ref.table_name for t in result.tables] == ["orders"]
+    warnings = _messages(_logs, _stdlib_logging.WARNING)
+    assert any(
+        "catalog failures unwritten" in line
+        and "tenant_id=t" in line
+        and "datasource_id=shop" in line
+        for line in warnings
+    )
+
+
 def test_stats_repository_logs_request_and_landmark(
     _logs: list[_stdlib_logging.LogRecord],
 ) -> None:

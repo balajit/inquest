@@ -395,6 +395,7 @@ def _reflect_one(
     """
     from inquest.runtime.db import (
         ORACLE_TEMPORAL_TYPES,
+        FailureStage,
         ReflectedKind,
         ReflectedTable,
         TableOutcome,
@@ -436,6 +437,8 @@ def _reflect_one(
     event_max: str | None = None
     partitions: tuple[TablePartition, ...] = ()
     outcome = TableOutcome.GUARDED if degraded else TableOutcome.OK
+    # First non-OK step wins: the retry replays from the earliest degradation.
+    stage: FailureStage | None = FailureStage.STRUCTURE if degraded else None
 
     if count_timeout_s is None:
         return (
@@ -448,10 +451,12 @@ def _reflect_one(
                 foreign_keys=fks,
                 event_time_column=event_time,
                 outcome=outcome,
+                failure_stage=stage,
             ),
             counts_open,
         )
     if kind not in countable_kinds:
+        # Views skip counts by design; SKIPPED stays out of the failure ledger.
         outcome = _combine_outcomes(outcome, TableOutcome.SKIPPED)
         return (
             ReflectedTable(
@@ -463,6 +468,7 @@ def _reflect_one(
                 foreign_keys=fks,
                 event_time_column=event_time,
                 outcome=outcome,
+                failure_stage=stage,
             ),
             counts_open,
         )
@@ -476,6 +482,8 @@ def _reflect_one(
     if not counts_open or eff is None or eff <= 0:
         counts_open = False
         outcome = _combine_outcomes(outcome, TableOutcome.TIMEOUT)
+        if stage is None:
+            stage = FailureStage.COUNTS
         return (
             ReflectedTable(
                 name=name,
@@ -486,6 +494,7 @@ def _reflect_one(
                 foreign_keys=fks,
                 event_time_column=event_time,
                 outcome=outcome,
+                failure_stage=stage,
             ),
             counts_open,
         )
@@ -493,6 +502,8 @@ def _reflect_one(
     parts, parts_ok = _read_partitions(conn, owner, name)
     if not parts_ok:
         outcome = _combine_outcomes(outcome, TableOutcome.GUARDED)
+        if stage is None:
+            stage = FailureStage.PARTITIONS
     partitions = parts
     restore = _try_call_timeout(conn, eff)
     try:
@@ -519,6 +530,8 @@ def _reflect_one(
                     run_slice_count, min(eff, slice_remaining)
                 )
                 outcome = _combine_outcomes(outcome, slice_outcome)
+                if slice_outcome is not TableOutcome.OK and stage is None:
+                    stage = FailureStage.COUNTS
                 if slice_count is None or total is None:
                     total = None
                     break
@@ -533,6 +546,8 @@ def _reflect_one(
 
             row_count, count_outcome = count_exact_table(run_full_count, eff)
             outcome = _combine_outcomes(outcome, count_outcome)
+            if count_outcome is not TableOutcome.OK and stage is None:
+                stage = FailureStage.COUNTS
         if event_time is not None:
 
             def run_max_probe() -> object:
@@ -542,12 +557,16 @@ def _reflect_one(
 
             probed, probe_outcome = probe_event_time_max(run_max_probe, eff)
             outcome = _combine_outcomes(outcome, probe_outcome)
+            if probe_outcome is not TableOutcome.OK and stage is None:
+                stage = FailureStage.EVENT_PROBE
             event_max = probed
     except Exception as exc:
         if _is_auth_fatal(exc):
             raise
         logger.warning("oracle counts guarded owner=%s table=%s", owner, name, exc_info=True)
         outcome = _combine_outcomes(outcome, TableOutcome.GUARDED)
+        if stage is None:
+            stage = FailureStage.COUNTS
         row_count, event_max = None, None
     finally:
         restore()
@@ -564,6 +583,7 @@ def _reflect_one(
             event_time_max=event_max,
             partitions=partitions,
             outcome=outcome,
+            failure_stage=stage,
         ),
         counts_open,
     )
@@ -571,7 +591,7 @@ def _reflect_one(
 
 def _resolve_synonyms(tables: list[ReflectedTable]) -> None:
     """Point synonym nodes at their bases. Unresolved or remote bases stay GUARDED."""
-    from inquest.runtime.db import ReflectedKind, TableOutcome
+    from inquest.runtime.db import FailureStage, ReflectedKind, TableOutcome
 
     index = {((t.schema_name or "").casefold(), t.name.casefold()) for t in tables}
     for position, table in enumerate(tables):
@@ -583,7 +603,12 @@ def _resolve_synonyms(tables: list[ReflectedTable]) -> None:
             if len(parts) == 2:
                 resolved = (parts[0].casefold(), parts[1].casefold()) in index
         if not resolved:
-            tables[position] = table.model_copy(update={"outcome": TableOutcome.GUARDED})
+            tables[position] = table.model_copy(
+                update={
+                    "outcome": TableOutcome.GUARDED,
+                    "failure_stage": FailureStage.SYNONYM_RESOLVE,
+                }
+            )
 
 
 def reflect_oracle_sync(

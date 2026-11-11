@@ -446,3 +446,102 @@ def test_completed_sweep_records_owners_and_outcomes() -> None:
     assert run.owners_done == 2
     assert run.owners_total == 2
     assert run.detail == "1 tables with non-ok outcomes"
+
+
+def _wired_client(client: object, catalog: object, failures: object) -> None:
+    """Swap the edge bundle for a scripted catalog plus a failure ledger."""
+    services = client.app.state.services  # type: ignore[union-attr]
+    client.app.state.services = EdgeServices(  # type: ignore[union-attr]
+        code_search=services.code_search,
+        log_search=services.log_search,
+        catalog=catalog,
+        evidence=services.evidence,
+        checkout_root=services.checkout_root,
+        failures=failures,
+    )
+
+
+class _FailingCatalog:
+    """Catalog double returning one failure alongside one good table."""
+
+    async def capture(self, request: DatabaseCatalogRequest) -> DatabaseCatalogResult:
+        """One swept table, one refused table, ledger-style."""
+        from inquest.runtime.db import FailureStage, TableFailure
+
+        _ = request
+        tables = (TableSchema(table_ref=TableRef(datasource_id="billing-db", table_name="orders")),)
+        return DatabaseCatalogResult(
+            tables=tables,
+            dialect=DatabaseDialect.POSTGRESQL,
+            reflected_at=datetime.now(UTC),
+            outcomes={"customers": TableOutcome.REFUSED},
+            failures=(
+                TableFailure(
+                    tenant_id=request.tenant_id,
+                    datasource_id="billing-db",
+                    qualified_key="customers",
+                    stage=FailureStage.GRANT_ADMIT,
+                    outcome=TableOutcome.REFUSED,
+                    reason="no_match",
+                    first_run_id=request.run_id,
+                    last_run_id=request.run_id,
+                ),
+            ),
+        )
+
+
+def test_sweep_reports_failed_tables_and_lists_them() -> None:
+    """Failed tables surface on status; the ledger endpoint lists persisted rows."""
+    from inquest.runtime.db import FailureStage, TableFailure
+    from tests.doubles import ScriptedTableFailures
+
+    client, _ = _bound_client(
+        tenant_id="acme-billing", credential_name="db-readonly", datasource_id="billing-db"
+    )
+    ledger = ScriptedTableFailures()
+    _wired_client(client, _FailingCatalog(), ledger)
+    base = _define(client, "billing-db")
+    _verify(client, base, "billing-db")
+    handle = _sweep(client, base, "billing-db")
+    final = _poll_sweep(client, handle["run_id"])
+    assert final["state"] == "done"
+    assert final["failed_tables"] == 1
+    assert "1 tables failed" in final["detail"]
+    # The double bypasses capture, so the ledger starts empty; seed one row
+    # the way capture would persist it, then list.
+    asyncio.run(
+        ledger.record_batch(
+            (
+                TableFailure(
+                    tenant_id="acme-billing",
+                    datasource_id="billing-db",
+                    qualified_key="customers",
+                    stage=FailureStage.GRANT_ADMIT,
+                    outcome=TableOutcome.REFUSED,
+                    reason="no_match",
+                    first_run_id=handle["run_id"],
+                    last_run_id=handle["run_id"],
+                ),
+            )
+        )
+    )
+    listed = client.get(f"{base}/billing-db/failures")  # type: ignore[union-attr]
+    assert listed.status_code == 200, listed.text
+    body = listed.json()
+    assert body["counts"] == {"grant-admit:refused": 1}
+    assert [f["qualified_key"] for f in body["failures"]] == ["customers"]
+
+
+def test_retry_failures_without_unresolved_400s() -> None:
+    """A failures-only retry with an empty ledger refuses instead of sweeping."""
+    from tests.doubles import ScriptedTableFailures
+
+    client, _ = _bound_client(
+        tenant_id="acme-billing", credential_name="db-readonly", datasource_id="billing-db"
+    )
+    _wired_client(client, _FailingCatalog(), ScriptedTableFailures())
+    base = _define(client, "billing-db")
+    _verify(client, base, "billing-db")
+    retry = client.post(f"{base}/billing-db/sweep?retry_failures=true")  # type: ignore[union-attr]
+    assert retry.status_code == 400, retry.text
+    assert "no unresolved failures" in retry.text

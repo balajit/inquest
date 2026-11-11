@@ -183,7 +183,6 @@ async def catalog_capture(request: Request, body: CatalogCaptureBody) -> Databas
                 dsn=body.source.dsn,
             ),
             table_allowlist=table_allowlist,
-            max_tables=body.max_tables,
             max_age_s=body.max_age_s,
             force_refresh=body.force_refresh,
         )

@@ -15,6 +15,7 @@ from inquest.operator.model import (
     SsoKind,
     Tenant,
 )
+from inquest.runtime.db import TableFailure
 
 
 class EnsureOperatorBody(BaseModel):
@@ -522,6 +523,7 @@ class SweepState(BaseModel):
     )
     run_id: str = Field(default="", description="Poll handle; empty when idle.")
     progress: SweepProgress = Field(default_factory=SweepProgress)
+    failed_tables: int = Field(default=0, description="Unresolved per-table failures.")
     complete: bool = Field(
         default=False, description="True only when the catalog was not truncated."
     )
@@ -540,11 +542,27 @@ class SweepRunRead(BaseModel):
     state: Literal["running", "done", "failed"] = Field(description="Run state.")
     detail: str = Field(default="", description="Failure reason when state is failed.")
     progress: SweepProgress = Field(default_factory=SweepProgress)
+    failed_tables: int = Field(default=0, description="Unresolved per-table failures.")
     complete: bool = Field(
         default=False, description="True only when the catalog was not truncated."
     )
     truncated: bool = Field(default=False, description="True when the catalog ceiling cut results.")
     updated_at: str = Field(default="", description="ISO timestamp of the last update.")
+
+
+class DatasourceFailuresRead(BaseModel):
+    """Persisted per-table failures for one datasource. Retry set, bounded."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tenant_id: str = Field(description="Owning tenant, always enforced.")
+    datasource_id: str = Field(description="Swept datasource.")
+    counts: dict[str, int] = Field(
+        default_factory=dict, description="Unresolved counts keyed by 'stage:outcome'."
+    )
+    failures: list[TableFailure] = Field(
+        default_factory=list, description="Unresolved rows, ordered by key."
+    )
 
 
 class TenantDatasourceRead(BaseModel):

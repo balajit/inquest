@@ -25,6 +25,7 @@ class SweepRunRecord(BaseModel):
     owners_total: int = Field(default=0)
     tables_swept: int = Field(default=0)
     tables_refused: int = Field(default=0)
+    failed_tables: int = Field(default=0)
     complete: bool = Field(default=False)
     truncated: bool = Field(default=False)
     idempotency_key: str = Field(default="")

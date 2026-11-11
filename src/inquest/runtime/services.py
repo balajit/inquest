@@ -15,6 +15,7 @@ from inquest.runtime.db import (
     CatalogSnapshotPort,
     DatabaseCatalogPort,
     DatabaseCatalogService,
+    TableFailureStorePort,
 )
 from inquest.runtime.diagnostics import DiagnosticRunner
 from inquest.runtime.elastic import ElasticLogSearchService, SearchCaller
@@ -57,10 +58,11 @@ def build_database_catalog_service(
     grants: GrantPort,
     snapshots: CatalogSnapshotPort,
     config: RuntimeConfig | None = None,
+    failures: TableFailureStorePort | None = None,
 ) -> DatabaseCatalogService:
     """Build the catalog adapter over live catalogs with a snapshot store."""
     logger.info("database catalog service built")
-    return DatabaseCatalogService(grants, snapshots, config or RuntimeConfig())
+    return DatabaseCatalogService(grants, snapshots, config or RuntimeConfig(), failures)
 
 
 def build_db_database_catalog_service(
@@ -69,7 +71,11 @@ def build_db_database_catalog_service(
     config: RuntimeConfig | None = None,
 ) -> DatabaseCatalogService:
     """Build the catalog adapter backed by the investigations database."""
-    return build_database_catalog_service(grants, DbCatalogStore(pool), config)
+    from inquest.runtime.persistence.stores import DbTableFailureStore
+
+    return build_database_catalog_service(
+        grants, DbCatalogStore(pool), config, DbTableFailureStore(pool)
+    )
 
 
 def build_diagnostic_runner(
