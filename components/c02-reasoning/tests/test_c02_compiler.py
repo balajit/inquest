@@ -111,7 +111,13 @@ def test_misses_become_explicit_absences() -> None:
     """A missed family is an absence section, never a silent gap."""
     request = _request(
         (),
-        (MissedSource(source=EvidenceSource.LOG, reason="ungranted:no_match"),),
+        (
+            MissedSource(
+                source=EvidenceSource.LOG,
+                reason="ungranted",
+                grant_reason="no_match",
+            ),
+        ),
     )
     compiled = compile_context(request)
     assert len(compiled.sections) == 1

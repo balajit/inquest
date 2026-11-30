@@ -16,12 +16,16 @@ from inquest.code_intel.search import CodeSearchPort, CodeSearchRequest
 from inquest.code_intel.tables import CodeTableLinkPort, CodeTableLinkRequest
 from inquest.evidence.config import EvidenceGatewayConfig
 from inquest.evidence.model import (
+    CompletenessKind,
     EvidenceGatewayPort,
     EvidenceRequest,
     EvidenceResult,
     EvidenceRow,
     EvidenceSource,
+    FamilyCompleteness,
+    LimitationCode,
     MissedSource,
+    MissReasonCode,
 )
 from inquest.evidence.selector import select_sources
 from inquest.foundation.decoration import budgeted
@@ -31,7 +35,7 @@ from inquest.foundation.logging import bounded, get_logger
 from inquest.foundation.mcp import McpExecutionError
 from inquest.foundation.resiliency import FailureKind, ResiliencyError
 from inquest.foundation.telemetry import timed, traced
-from inquest.profiles.grants import GrantPort
+from inquest.profiles.grants import GrantPort, GrantReason
 from inquest.routing.model import ScopeHint
 from inquest.runtime.checkout import CheckoutCorpus
 from inquest.runtime.config_store import (
@@ -124,16 +128,25 @@ def _miss_for(source: EvidenceSource, exc: BaseException, datasource_id: str = "
     if isinstance(exc, DatasourceRefusedError):
         return MissedSource(
             source=source,
-            reason=f"ungranted:{exc.reason}",
+            reason=MissReasonCode.UNGRANTED,
+            grant_reason=GrantReason(exc.reason),
             datasource_id=datasource_id,
         )
     if isinstance(exc, ResiliencyError):
-        return MissedSource(source=source, reason=exc.kind.value, datasource_id=datasource_id)
+        return MissedSource(
+            source=source, reason=MissReasonCode(exc.kind.value), datasource_id=datasource_id
+        )
     if isinstance(exc, TimeoutError):
-        return MissedSource(source=source, reason="timeout", datasource_id=datasource_id)
+        return MissedSource(
+            source=source, reason=MissReasonCode.TIMEOUT, datasource_id=datasource_id
+        )
     if isinstance(exc, DatasourceError | LogSearchError):
-        return MissedSource(source=source, reason="unconfigured", datasource_id=datasource_id)
-    return MissedSource(source=source, reason="unavailable", datasource_id=datasource_id)
+        return MissedSource(
+            source=source, reason=MissReasonCode.UNCONFIGURED, datasource_id=datasource_id
+        )
+    return MissedSource(
+        source=source, reason=MissReasonCode.UNAVAILABLE, datasource_id=datasource_id
+    )
 
 
 class FannedOutEvidenceGateway:
@@ -156,7 +169,7 @@ class FannedOutEvidenceGateway:
         providers = self._providers
         repo_ref = providers.scope.repo_ref
         if request.datasource_ids is not None and repo_ref not in set(request.datasource_ids):
-            return [], MissedSource(source=EvidenceSource.CODE, reason="empty"), False
+            return [], MissedSource(source=EvidenceSource.CODE, reason=MissReasonCode.EMPTY), False
         verdict = providers.grants.check(request.tenant_id, "code.read", repo_ref, "*")
         if not verdict.allow:
             logger.warning(
@@ -169,7 +182,8 @@ class FannedOutEvidenceGateway:
                 [],
                 MissedSource(
                     source=EvidenceSource.CODE,
-                    reason=f"ungranted:{verdict.reason.value}",
+                    reason=MissReasonCode.UNGRANTED,
+                    grant_reason=verdict.reason,
                     datasource_id=repo_ref,
                 ),
                 False,
@@ -207,7 +221,7 @@ class FannedOutEvidenceGateway:
             for hit in result.hits
         ]
         if not rows:
-            return [], MissedSource(source=EvidenceSource.CODE, reason="empty"), False
+            return [], MissedSource(source=EvidenceSource.CODE, reason=MissReasonCode.EMPTY), False
         return rows, None, False
 
     @traced("evidence.table.collect")
@@ -219,7 +233,7 @@ class FannedOutEvidenceGateway:
         providers = self._providers
         table_ds = providers.table_datasource_id
         if request.datasource_ids is not None and table_ds not in set(request.datasource_ids):
-            return [], MissedSource(source=EvidenceSource.TABLE, reason="empty"), False
+            return [], MissedSource(source=EvidenceSource.TABLE, reason=MissReasonCode.EMPTY), False
         try:
             facts = await asyncio.wait_for(
                 run_blocking(
@@ -262,7 +276,7 @@ class FannedOutEvidenceGateway:
             )
         ]
         if not matched:
-            return [], MissedSource(source=EvidenceSource.TABLE, reason="empty"), False
+            return [], MissedSource(source=EvidenceSource.TABLE, reason=MissReasonCode.EMPTY), False
         allowed: list[EvidenceRow] = []
         refused: list[str] = []
         refused_reason = ""
@@ -295,7 +309,8 @@ class FannedOutEvidenceGateway:
                 [],
                 MissedSource(
                     source=EvidenceSource.TABLE,
-                    reason=f"ungranted:{refused_reason}",
+                    reason=MissReasonCode.UNGRANTED,
+                    grant_reason=GrantReason(refused_reason),
                     datasource_id=table_ds,
                 ),
                 False,
@@ -317,7 +332,11 @@ class FannedOutEvidenceGateway:
         """Capture live catalogs per configured source. Service gates per table."""
         providers = self._providers
         if not providers.catalog_sources:
-            return [], MissedSource(source=EvidenceSource.CATALOG, reason="unconfigured"), False
+            return (
+                [],
+                MissedSource(source=EvidenceSource.CATALOG, reason=MissReasonCode.UNCONFIGURED),
+                False,
+            )
         wanted = set(request.datasource_ids) if request.datasource_ids is not None else None
         sources = order_hinted_sources(
             [
@@ -328,7 +347,11 @@ class FannedOutEvidenceGateway:
             request.scope_hints,
         )
         if not sources:
-            return [], MissedSource(source=EvidenceSource.CATALOG, reason="empty"), False
+            return (
+                [],
+                MissedSource(source=EvidenceSource.CATALOG, reason=MissReasonCode.EMPTY),
+                False,
+            )
         rows: list[EvidenceRow] = []
         truncated = False
         first_failure: MissedSource | None = None
@@ -372,7 +395,11 @@ class FannedOutEvidenceGateway:
         if not rows:
             if first_failure is not None:
                 return [], first_failure, truncated
-            return [], MissedSource(source=EvidenceSource.CATALOG, reason="empty"), truncated
+            return (
+                [],
+                MissedSource(source=EvidenceSource.CATALOG, reason=MissReasonCode.EMPTY),
+                truncated,
+            )
         return rows, None, truncated
 
     @traced("evidence.config.collect")
@@ -390,12 +417,24 @@ class FannedOutEvidenceGateway:
         providers = self._providers
         scope = providers.scope.repo_ref
         if request.datasource_ids is not None and scope not in set(request.datasource_ids):
-            return [], MissedSource(source=EvidenceSource.CONFIG, reason="empty"), False
+            return (
+                [],
+                MissedSource(source=EvidenceSource.CONFIG, reason=MissReasonCode.EMPTY),
+                False,
+            )
         store = providers.config
         if store is None:
-            return [], MissedSource(source=EvidenceSource.CONFIG, reason="unconfigured"), False
+            return (
+                [],
+                MissedSource(source=EvidenceSource.CONFIG, reason=MissReasonCode.UNCONFIGURED),
+                False,
+            )
         if not providers.corpus.configs:
-            return [], MissedSource(source=EvidenceSource.CONFIG, reason="empty"), False
+            return (
+                [],
+                MissedSource(source=EvidenceSource.CONFIG, reason=MissReasonCode.EMPTY),
+                False,
+            )
         try:
             stored = await store.acapture(request.tenant_id, scope, providers.corpus.configs)
         except _PROVIDER_ERRORS as exc:
@@ -412,7 +451,11 @@ class FannedOutEvidenceGateway:
             if _keeps(f"{entry.source_path}:{entry.key}", entry.value, request.query)
         ]
         if not entries:
-            return [], MissedSource(source=EvidenceSource.CONFIG, reason="empty"), False
+            return (
+                [],
+                MissedSource(source=EvidenceSource.CONFIG, reason=MissReasonCode.EMPTY),
+                False,
+            )
         allowed: list[EvidenceRow] = []
         refused: list[str] = []
         refused_reason = ""
@@ -444,7 +487,8 @@ class FannedOutEvidenceGateway:
                 [],
                 MissedSource(
                     source=EvidenceSource.CONFIG,
-                    reason=f"ungranted:{refused_reason}",
+                    reason=MissReasonCode.UNGRANTED,
+                    grant_reason=GrantReason(refused_reason),
                     datasource_id=scope,
                 ),
                 False,
@@ -468,7 +512,7 @@ class FannedOutEvidenceGateway:
         providers = self._providers
         index = providers.log_index
         if request.datasource_ids is not None and index not in set(request.datasource_ids):
-            return [], MissedSource(source=EvidenceSource.LOG, reason="empty"), False
+            return [], MissedSource(source=EvidenceSource.LOG, reason=MissReasonCode.EMPTY), False
         verdict = providers.grants.check(request.tenant_id, "log.read", index, "*")
         if not verdict.allow:
             logger.warning(
@@ -481,7 +525,8 @@ class FannedOutEvidenceGateway:
                 [],
                 MissedSource(
                     source=EvidenceSource.LOG,
-                    reason=f"ungranted:{verdict.reason.value}",
+                    reason=MissReasonCode.UNGRANTED,
+                    grant_reason=verdict.reason,
                     datasource_id=index,
                 ),
                 False,
@@ -517,7 +562,7 @@ class FannedOutEvidenceGateway:
             for hit in result.hits
         ]
         if not rows:
-            return [], MissedSource(source=EvidenceSource.LOG, reason="empty"), False
+            return [], MissedSource(source=EvidenceSource.LOG, reason=MissReasonCode.EMPTY), False
         return rows, None, result.truncated
 
     @traced("evidence.row.collect")
@@ -534,15 +579,20 @@ class FannedOutEvidenceGateway:
         providers = self._providers
         runner = providers.diagnostic
         if runner is None:
-            return [], MissedSource(source=EvidenceSource.ROW, reason="unconfigured"), False
+            return (
+                [],
+                MissedSource(source=EvidenceSource.ROW, reason=MissReasonCode.UNCONFIGURED),
+                False,
+            )
         wanted = set(request.datasource_ids) if request.datasource_ids is not None else None
         sources = [
             source
             for source in providers.diagnostic_sources
             if wanted is None or source.datasource_id in wanted
         ]
+        sources = order_hinted_sources(sources, request.scope_hints)
         if not sources:
-            return [], MissedSource(source=EvidenceSource.ROW, reason="empty"), False
+            return [], MissedSource(source=EvidenceSource.ROW, reason=MissReasonCode.EMPTY), False
         deadline = runner.timeout_budget_for(len(sources))
         try:
             result = await asyncio.wait_for(
@@ -579,11 +629,11 @@ class FannedOutEvidenceGateway:
             for row in result.rows
         ]
         if not rows:
-            return [], MissedSource(source=EvidenceSource.ROW, reason="empty"), False
+            return [], MissedSource(source=EvidenceSource.ROW, reason=MissReasonCode.EMPTY), False
         if result.partial:
             return (
                 rows,
-                MissedSource(source=EvidenceSource.ROW, reason="partial"),
+                MissedSource(source=EvidenceSource.ROW, reason=MissReasonCode.PARTIAL),
                 result.truncated,
             )
         return rows, None, result.truncated
@@ -611,12 +661,18 @@ class FannedOutEvidenceGateway:
             EvidenceSource.LOG: self._collect_log,
             EvidenceSource.ROW: self._collect_row,
         }
-        outcomes = await asyncio.gather(*(collectors[source](request) for source in order))
+        raw_outcomes = await asyncio.gather(
+            *(collectors[source](request) for source in order), return_exceptions=True
+        )
         config_diff = await self._config_diff_for(request, order)
         by_source: dict[EvidenceSource, list[EvidenceRow]] = {}
         misses: list[MissedSource] = []
         family_truncated = False
-        for source, outcome in zip(order, outcomes, strict=True):
+        for source, outcome in zip(order, raw_outcomes, strict=True):
+            if isinstance(outcome, BaseException):
+                if not isinstance(outcome, _PROVIDER_ERRORS):
+                    raise outcome
+                outcome = ([], _miss_for(source, outcome), False)
             rows, miss, truncated = outcome
             by_source[source] = rows
             family_truncated = family_truncated or truncated
@@ -630,8 +686,19 @@ class FannedOutEvidenceGateway:
                 if index < len(family_rows):
                     interleaved.append(family_rows[index])
         size = min(request.limit, self._config.max_limit)
-        total = len(interleaved)
-        truncated = total > size or size != request.limit or family_truncated
+        collected_total = len(interleaved)
+        truncated = collected_total > size or size != request.limit or family_truncated
+        completeness = tuple(
+            FamilyCompleteness(
+                source=source,
+                collected=len(by_source[source]),
+                kind=CompletenessKind.LOWER_BOUND
+                if source in order and (family_truncated or len(by_source[source]) >= request.limit)
+                else CompletenessKind.EXACT,
+                has_more=family_truncated if source in order else None,
+            )
+            for source in order
+        )
         page = interleaved[:size] if size else []
         logger.info(
             "evidence fanout retrieved tenant_id=%s rows=%d misses=%d truncated=%s",
@@ -642,10 +709,11 @@ class FannedOutEvidenceGateway:
         )
         return EvidenceResult(
             entries=tuple(page),
-            total=total,
+            collected_total=collected_total,
             truncated=truncated,
-            limitation_code="truncated" if truncated else "",
+            limitation_code=LimitationCode.TRUNCATED if truncated else None,
             misses=tuple(misses),
+            completeness=completeness,
             config_diff=config_diff,
         )
 
@@ -677,14 +745,23 @@ class FannedOutEvidenceGateway:
                 request.tenant_id, scope, providers.corpus.configs
             ).fingerprint
             if current_fp == pinned.fingerprint:
-                return ConfigDiff(
+                diff = ConfigDiff(
                     tenant_id=request.tenant_id,
                     scope=scope,
                     old_fingerprint=pinned.fingerprint,
                     new_fingerprint=pinned.fingerprint,
                     flips=(),
                 )
-            return await store.adiff(request.tenant_id, scope, pinned.fingerprint, current_fp)
+            else:
+                diff = await store.adiff(request.tenant_id, scope, pinned.fingerprint, current_fp)
+            authorized = tuple(
+                flip
+                for flip in diff.flips
+                if providers.grants.check(request.tenant_id, "config.read", scope, flip.key).allow
+            )
+            if not authorized:
+                return None
+            return diff.model_copy(update={"flips": authorized})
         except _PROVIDER_ERRORS as exc:
             logger.warning(
                 "evidence config diff failed tenant_id=%s scope=%s kind=%s",

@@ -77,6 +77,15 @@ class ScopeHint(BaseModel):
     reason: str = Field(min_length=1, description="Which signals fired, in one line.")
 
 
+LiveDataStatus = Literal[
+    "available_with_data",
+    "available_empty",
+    "unavailable",
+    "not_configured",
+]
+"""Closed availability vocabulary; unavailable is never represented as empty."""
+
+
 class DatasourceRouteSignals(BaseModel):
     """Live per-datasource signals for consult ordering. Advisory only.
 
@@ -93,8 +102,27 @@ class DatasourceRouteSignals(BaseModel):
     hot: bool = Field(default=False, description="Folded activity says write-hot.")
 
 
+class LiveDataRead(BaseModel):
+    """Availability envelope for one optional live routing source."""
+
+    model_config = ConfigDict(frozen=True)
+
+    status: LiveDataStatus = Field(description="Whether the source was read.")
+    detail: str = Field(default="", max_length=128, description="Bounded diagnostic reason.")
+
+
 RoutingStrategy = Literal["llm", "deterministic"]
 """Which engine produced a routing answer. One table holds both; this tells them apart."""
+
+RoutingOutcome = Literal[
+    "ranked",
+    "no_match",
+    "unparseable",
+    "unsupported_provider",
+    "budget_exhausted",
+    "unavailable",
+]
+"""Closed terminal vocabulary for routing decisions."""
 
 
 class RoutingRequest(BaseModel):
@@ -112,7 +140,7 @@ class RoutingRequest(BaseModel):
 
 
 class RoutingResult(BaseModel):
-    """One routing answer. Ordered repo hints; empty means route blind."""
+    """One routing answer with an explicit terminal outcome."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -123,6 +151,7 @@ class RoutingResult(BaseModel):
     )
     model: str = Field(default="", description="Model id that answered; empty for deterministic.")
     inventory_digest: str = Field(default="", description="Snapshot hash behind this answer.")
+    outcome: RoutingOutcome = Field(default="no_match", description="Terminal routing outcome.")
 
 
 class RoutingDecision(BaseModel):
@@ -141,6 +170,7 @@ class RoutingDecision(BaseModel):
         default="", description="Snapshot hash; equal digests prove paired rows."
     )
     hints: tuple[RepoHint, ...] = Field(default=(), description="Ranked, may be empty.")
+    outcome: RoutingOutcome = Field(default="no_match", description="Terminal routing outcome.")
 
 
 @runtime_checkable
@@ -148,7 +178,7 @@ class RepoGuidingAgentPort(Protocol):
     """Rank starting repos. Deterministic: same frame plus inventory, same ranking."""
 
     async def route(self, request: RoutingRequest) -> RoutingResult:
-        """Return ranked repos with reasons. Empty hints means route blind."""
+        """Return ranked repos with reasons and a closed terminal outcome."""
         ...
 
     async def resolve_scope(
@@ -207,6 +237,8 @@ class RepoInventoryPort(Protocol):
 
 __all__ = [
     "DatasourceRouteSignals",
+    "LiveDataRead",
+    "LiveDataStatus",
     "DatasourceSignalsPort",
     "RepoEntry",
     "RepoGuidingAgentPort",
@@ -216,7 +248,9 @@ __all__ = [
     "RoutingDecision",
     "RoutingReference",
     "RoutingRequest",
+    "RoutingOutcome",
     "RoutingResult",
     "RoutingStrategy",
+    "LiveDataStatus",
     "ScopeHint",
 ]

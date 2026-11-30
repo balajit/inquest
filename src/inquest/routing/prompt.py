@@ -6,15 +6,19 @@ from collections.abc import Mapping
 
 from inquest.foundation.llm.core.model import ChatMessage, ChatRole, LlmTool
 from inquest.routing.evidence import TableEvidence, evidence_for_table
-from inquest.routing.model import RepoEntry, RoutingRequest
+from inquest.routing.model import LiveDataRead, RepoEntry, RoutingRequest
 
 SYSTEM_PROMPT = (
-    "Rank repos to investigate first. Call submit_repo_ranking only. "
+    "Rank repos to investigate first. You may call the read-only graph tools "
+    "to inspect the inventory before submitting. Call submit_repo_ranking exactly once "
+    "as the only terminal action. Empty and unavailable tool results are different: "
+    "empty means the read succeeded with no rows; unavailable means the read "
+    "could not be completed. "
     "Submit at most 3 {repo_root,reason} ordered best first. "
     "1 OWNS: owner of the table, queue, or API wins. "
     "2 WORKFLOW plus SUMMARY plus PATH: handler of the query workflow outranks name matches. "
     "3 NAMED SERVICE wins. "
-    "No signal gives []. Unparseable gives []. Use only inventory repo_roots."
+    "No signal gives []. Use only inventory repo_roots."
 )
 
 SUBMIT_TOOL = LlmTool(
@@ -174,6 +178,7 @@ def render_routing_prompt(
     request: RoutingRequest,
     inventory: tuple[RepoEntry, ...],
     evidence: Mapping[str, Mapping[str, TableEvidence]] | None = None,
+    availability: Mapping[str, LiveDataRead] | None = None,
 ) -> tuple[ChatMessage, ChatMessage]:
     """Build the system plus user messages for one routing ask. Pure and golden-tested.
 
@@ -181,7 +186,12 @@ def render_routing_prompt(
     100 tokens times (repo count plus 2) estimated as chars/4.
     Evidence meta appends bounded counts only, never identifiers.
     """
-    system = ChatMessage(role=ChatRole.SYSTEM, content=SYSTEM_PROMPT)
+    availability_line = ""
+    if availability:
+        availability_line = "\nlive-data: " + ", ".join(
+            f"{key}={value.status}" for key, value in sorted(availability.items())
+        )
+    system = ChatMessage(role=ChatRole.SYSTEM, content=SYSTEM_PROMPT + availability_line)
     query = _truncate_tail(request.query.strip(), _MAX_QUERY_CHARS) or "none"
     references = "; ".join(f"{ref.kind}:{ref.value}" for ref in request.references)
     references = _truncate_tail(references, _MAX_REFERENCES_CHARS) or "none"

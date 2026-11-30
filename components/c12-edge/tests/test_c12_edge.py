@@ -321,7 +321,7 @@ def test_evidence_retrieve_round_trip_and_grant_refusal() -> None:
         "/v1/evidence/retrieve", json={"tenant_id": _TENANT, "query": "checkout"}
     )
     assert allowed.status_code == 200, allowed.text
-    assert allowed.json()["total"] == 1
+    assert allowed.json()["collected_total"] == 1
     assert allowed.json()["entries"][0]["ref"] == "shop/service.py"
 
     denied = InMemoryEvidenceGateway(DenyAllGrants())
@@ -339,8 +339,8 @@ def test_evidence_retrieve_round_trip_and_grant_refusal() -> None:
         "/v1/evidence/retrieve", json={"tenant_id": _TENANT}
     )
     assert refused.status_code == 200
-    assert refused.json()["total"] == 0
-    assert refused.json()["misses"][0]["reason"].startswith("ungranted:")
+    assert refused.json()["collected_total"] == 0
+    assert refused.json()["misses"][0]["reason"] == "ungranted"
 
 
 def test_evidence_rejects_bad_body() -> None:

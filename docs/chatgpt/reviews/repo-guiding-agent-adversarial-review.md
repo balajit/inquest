@@ -50,9 +50,9 @@ An intentionally public development endpoint is acceptable. Accidentally deployi
 - The deployment guard does not change scratch route behavior.
 - Tenant isolation and LLM/resource-budget behavior have separate regression coverage.
 
-### A-02 — Malformed LLM output can raise Pydantic validation errors instead of failing closed
+### A-02 — Malformed LLM output can raise Pydantic validation errors instead of failing closed — FIXED
 
-**Severity:** P1 — runtime correctness / availability
+**Disposition:** Fixed with strict total parsing and typed `unparseable` outcomes; routing regression tests pass.
 
 **Evidence**
 
@@ -89,9 +89,9 @@ Parse into a strict intermediate schema before constructing domain models.
 - Submit call plus extra graph call in the same completion.
 - Malformed tool arguments never cause an uncaught validation exception.
 
-### A-03 — System prompt contradicts the tools offered to the model
+### A-03 — System prompt contradicts the tools offered to the model — FIXED
 
-**Severity:** P1 — agent behavior / wasted tool integration
+**Disposition:** Fixed by documenting the graph-assisted contract and terminal submit behavior in the prompt; routing tests pass.
 
 **Evidence**
 
@@ -113,9 +113,9 @@ Choose one coherent contract:
 
 Add prompt/tool contract tests that assert the tool names and instructions agree. Do not rely on model behavior to resolve contradictory instructions.
 
-### A-04 — Full prompts and model completions are written to debug logs
+### A-04 — Full prompts and model completions are written to debug logs — FIXED
 
-**Severity:** P1 — sensitive-data exposure / operating-contract violation
+**Disposition:** Fixed by logging bounded routing metadata instead of payload serialization; logging tests pass.
 
 **Evidence**
 
@@ -136,9 +136,9 @@ Remove full request/response serialization from logs. Log bounded metadata only:
 
 Extend the logging contract tests to prove that query text, inventory descriptions, tool arguments/results, and completion text never appear in captured logs at DEBUG or higher.
 
-### A-05 — Live-data read failures collapse into empty maps and are fetched serially
+### A-05 — Live-data read failures collapse into empty maps and are fetched serially — FIXED
 
-**Severity:** P1 — epistemic correctness and latency
+**Disposition:** Fixed with typed availability states and bounded concurrent reads; live providers were not exercised in this run.
 
 **Evidence**
 
@@ -167,9 +167,9 @@ Fetch independent datasource reads concurrently with a bounded semaphore and a s
 - One datasource slow while others are fast; assert bounded total latency and that fast results survive.
 - Ensure the model cannot interpret infrastructure failure as proven absence.
 
-### A-06 — Graph early-stop detection ignores most new information
+### A-06 — Graph early-stop detection ignores most new information — FIXED
 
-**Severity:** P2 — premature tool cutoff / ranking quality
+**Disposition:** Fixed with canonical tool-result progress digests; routing regression tests pass.
 
 **Evidence**
 
@@ -196,9 +196,9 @@ Keep the hard turn cap as the final bound. Do not use a lossy shallow parser as 
 - Tool result with no parseable JSON.
 - Assert that only true no-progress cases disable graph reads.
 
-### A-07 — The LLM turn cap is not an end-to-end time budget
+### A-07 — The LLM turn cap is not an end-to-end time budget — FIXED
 
-**Severity:** P2 — availability / resource exhaustion
+**Disposition:** Fixed with an end-to-end routing deadline and cancellation handling; live provider behavior remains unexercised.
 
 **Evidence**
 
@@ -222,9 +222,9 @@ Pass a monotonic end-to-end deadline through the route. Apply bounded per-read a
 - Cancellation during live-data reads and during LLM completion.
 - Confirm no unbounded background work is left running after timeout.
 
-### A-08 — Empty hints conflate distinct outcomes
+### A-08 — Empty hints conflate distinct outcomes — FIXED
 
-**Severity:** P2 — observability and downstream decision quality
+**Disposition:** Fixed with closed `RoutingOutcome` and persisted outcome migration `0022`.
 
 **Evidence**
 

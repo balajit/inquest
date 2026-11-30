@@ -8,11 +8,13 @@ a grant check per row; per-provider verdict mapping is Wave C work.
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 from typing import Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from inquest.profiles.grants import GrantReason
 from inquest.routing.model import ScopeHint
 from inquest.runtime.config_store import ConfigDiff
 
@@ -28,6 +30,59 @@ class EvidenceSource(StrEnum):
     ROW = "row"
 
 
+class MissReasonCode(StrEnum):
+    """Closed machine vocabulary for a family that did not provide rows."""
+
+    EMPTY = "empty"
+    UNGRANTED = "ungranted"
+    UNCONFIGURED = "unconfigured"
+    TRUNCATED = "truncated"
+    PARTIAL = "partial"
+    TIMEOUT = "timeout"
+    RATE_LIMITED = "rate_limited"
+    AUTH_FAILED = "auth_failed"
+    UNAVAILABLE = "unavailable"
+
+
+class CompletenessKind(StrEnum):
+    """What the gateway can prove about a family collection."""
+
+    EXACT = "exact"
+    LOWER_BOUND = "lower_bound"
+    UNKNOWN = "unknown"
+
+
+class LimitationCode(StrEnum):
+    """Closed limitation vocabulary for the returned page."""
+
+    TRUNCATED = "truncated"
+
+
+_SECRET_PATTERNS = (
+    re.compile(
+        r"(?i)(password|passwd|secret|token|api[_-]?key|authorization|cookie)\s*[:=]\s*[^,;\s]+"
+    ),
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
+)
+MAX_SNIPPET_CHARS = 1000
+
+
+def sanitize_snippet(value: str) -> str:
+    """Bound and redact common credential-shaped content at the shared boundary."""
+    scrubbed = value
+    for pattern in _SECRET_PATTERNS:
+        scrubbed = pattern.sub(
+            lambda match: (
+                "bearer ***"
+                if match.group(0).lower().startswith("bearer")
+                else f"{match.group(0).split(':', 1)[0].split('=', 1)[0]}=***"
+            ),
+            scrubbed,
+        )
+    return scrubbed[:MAX_SNIPPET_CHARS]
+
+
 class EvidenceRow(BaseModel):
     """One qualified row. Frozen; consumers cite ref, never the snippet."""
 
@@ -37,8 +92,13 @@ class EvidenceRow(BaseModel):
     source: EvidenceSource = Field(description="Provider family that produced the row.")
     datasource_id: str = Field(min_length=1, description="Owning datasource or repo scope.")
     ref: str = Field(min_length=1, description="Stable reference: path, index id, or table name.")
-    snippet: str = Field(default="", description="Human-readable excerpt, never a secret.")
+    snippet: str = Field(default="", description="Bounded, boundary-sanitized excerpt.")
     score: float | None = Field(default=None, description="Rank score when the provider ranks.")
+
+    @field_validator("snippet", mode="before")
+    @classmethod
+    def _sanitize_snippet(cls, value: object) -> str:
+        return sanitize_snippet(str(value or ""))
 
 
 class MissedSource(BaseModel):
@@ -52,11 +112,19 @@ class MissedSource(BaseModel):
 
     source: EvidenceSource = Field(description="Provider family that yielded nothing.")
     datasource_id: str = Field(default="", description="Datasource scoped out, if any.")
-    reason: str = Field(
-        default="empty",
-        description="Closed vocab: empty, ungranted:<grant-reason>, unconfigured, "
-        "truncated, partial (rows served but stale).",
-    )
+    reason: MissReasonCode = Field(default=MissReasonCode.EMPTY)
+    grant_reason: GrantReason | None = None
+
+
+class FamilyCompleteness(BaseModel):
+    """Completeness facts for one consulted provider family."""
+
+    model_config = ConfigDict(frozen=True)
+
+    source: EvidenceSource
+    collected: int = Field(default=0, ge=0)
+    kind: CompletenessKind = CompletenessKind.UNKNOWN
+    has_more: bool | None = None
 
 
 class EvidenceRequest(BaseModel):
@@ -89,11 +157,12 @@ class EvidenceResult(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     entries: tuple[EvidenceRow, ...] = Field(default=(), description="Best first.")
-    total: int = Field(default=0, ge=0, description="Matches before paging.")
-    truncated: bool = Field(default=False, description="True when ceilings cut the page.")
-    limitation_code: str = Field(
-        default="", description="Closed vocab: '' ok, 'truncated' when ceilings cut."
+    collected_total: int = Field(
+        default=0, ge=0, description="Rows collected before gateway paging."
     )
+    truncated: bool = Field(default=False, description="True when ceilings cut the page.")
+    limitation_code: LimitationCode | None = Field(default=None)
+    completeness: tuple[FamilyCompleteness, ...] = Field(default=())
     misses: tuple[MissedSource, ...] = Field(
         default=(), description="Per-family absence reasons, in consult order."
     )
@@ -105,6 +174,11 @@ class EvidenceResult(BaseModel):
     def rows(self) -> int:
         """Rows in this page. Lets the retrieval ledger account cost."""
         return len(self.entries)
+
+    @property
+    def total(self) -> int:
+        """Compatibility accessor; serialized results use honest collected_total."""
+        return self.collected_total
 
     @property
     def tokens(self) -> int:
@@ -127,5 +201,10 @@ __all__ = [
     "EvidenceResult",
     "EvidenceRow",
     "EvidenceSource",
+    "CompletenessKind",
+    "FamilyCompleteness",
+    "LimitationCode",
+    "MissReasonCode",
     "MissedSource",
+    "sanitize_snippet",
 ]

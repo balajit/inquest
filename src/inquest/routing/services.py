@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from asyncio import Semaphore, gather, wait_for
 from collections.abc import Mapping, Sequence
+from typing import cast
 
 from inquest.code_intel.tables import TableActivity
 from inquest.foundation.llm.core.model import (
@@ -28,9 +30,12 @@ from inquest.routing.evidence import (
 from inquest.routing.model import (
     DatasourceRouteSignals,
     DatasourceSignalsPort,
+    LiveDataRead,
+    LiveDataStatus,
     RepoEntry,
     RepoHint,
     RepoInventoryPort,
+    RoutingOutcome,
     RoutingRequest,
     RoutingResult,
     ScopeHint,
@@ -40,6 +45,7 @@ from inquest.routing.rank import rank_services
 from inquest.routing.signals import SnapshotRowReader
 from inquest.routing.tools import graph_tool_names, run_graph_tool
 from inquest.routing.tools import routing_tools as full_routing_tools
+from inquest.runtime.db import StoredCatalog
 from inquest.runtime.signals import activity_from_snapshot
 
 logger = get_logger(__name__)
@@ -90,13 +96,21 @@ def _parse_hints(payload: str, entries: tuple[RepoEntry, ...]) -> list[RepoHint]
         return None
     known = {entry.repo_root for entry in entries}
     hints: list[RepoHint] = []
+    if len(raw) > _MAX_HINTS:
+        return None
+    seen: set[str] = set()
     for item in raw:
         if not isinstance(item, dict):
             return None
         repo_root = item.get("repo_root")
-        reason = item.get("reason", "")
-        if not isinstance(repo_root, str) or not repo_root:
+        reason = item.get("reason")
+        if not isinstance(repo_root, str) or not repo_root.strip():
             return None
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 200:
+            return None
+        if repo_root in seen:
+            return None
+        seen.add(repo_root)
         if repo_root not in known:
             logger.warning("routing dropped unknown repo_root=%s", repo_root[:64])
             continue
@@ -104,12 +118,10 @@ def _parse_hints(payload: str, entries: tuple[RepoEntry, ...]) -> list[RepoHint]
             RepoHint(
                 repo_root=repo_root,
                 rank=len(hints) + 1,
-                reason=str(reason)[:200] if isinstance(reason, str) else "",
+                reason=reason,
             )
         )
-        if len(hints) >= _MAX_HINTS:
-            break
-    return hints
+    return hints if hints or not raw else None
 
 
 def _parse_tool_calls(
@@ -117,6 +129,8 @@ def _parse_tool_calls(
 ) -> list[RepoHint] | None:
     """Parse one submit_repo_ranking call into validated hints. None means unparseable."""
     if not calls:
+        return None
+    if len(calls) != 1:
         return None
     first = calls[0]
     name = getattr(first, "name", "")
@@ -131,13 +145,21 @@ def _parse_tool_calls(
         return None
     known = {entry.repo_root for entry in entries}
     hints: list[RepoHint] = []
+    if len(items) > _MAX_HINTS:
+        return None
+    seen: set[str] = set()
     for item in items:
         if not isinstance(item, dict):
             return None
         repo_root = item.get("repo_root")
-        reason = item.get("reason", "")
-        if not isinstance(repo_root, str) or not repo_root:
+        reason = item.get("reason")
+        if not isinstance(repo_root, str) or not repo_root.strip():
             return None
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 200:
+            return None
+        if repo_root in seen:
+            return None
+        seen.add(repo_root)
         if repo_root not in known:
             logger.warning("routing dropped unknown repo_root=%s", repo_root[:64])
             continue
@@ -145,12 +167,10 @@ def _parse_tool_calls(
             RepoHint(
                 repo_root=repo_root,
                 rank=len(hints) + 1,
-                reason=str(reason)[:200] if isinstance(reason, str) else "",
+                reason=reason,
             )
         )
-        if len(hints) >= _MAX_HINTS:
-            break
-    return hints
+    return hints if hints or not items else None
 
 
 def _tool_result_signals(result_text: str) -> tuple[set[str], set[str]]:
@@ -201,6 +221,8 @@ class RepoGuidingAgent:
         signals: DatasourceSignalsPort | None = None,
         snapshots: SnapshotRowReader | None = None,
         evidence: TableEvidencePort | None = None,
+        timeout_s: float = 30.0,
+        max_live_reads: int = 8,
     ) -> None:
         self._inventory = inventory
         self._llm = llm
@@ -210,6 +232,8 @@ class RepoGuidingAgent:
         self._signals = signals
         self._snapshots = snapshots
         self._evidence = evidence
+        self._timeout_s = timeout_s
+        self._live_semaphore = Semaphore(max_live_reads)
 
     async def _live_tool_data(
         self, tenant_id: str, entries: tuple[RepoEntry, ...]
@@ -217,6 +241,7 @@ class RepoGuidingAgent:
         Mapping[str, DatasourceRouteSignals],
         dict[str, dict[str, TableActivity]],
         dict[str, dict[str, TableEvidence]],
+        Mapping[str, LiveDataRead],
     ]:
         """Best-effort liveness for the hot tools. Misses read unavailable.
 
@@ -227,52 +252,106 @@ class RepoGuidingAgent:
         explicit errors, never silent empties.
         """
         signals: Mapping[str, DatasourceRouteSignals] = {}
+        signal_status = LiveDataRead(
+            status="not_configured" if self._signals is None else "available_empty"
+        )
         if self._signals is not None:
             try:
                 signals = await self._signals.signals_for_tenant(tenant_id)
+                signal_status = LiveDataRead(
+                    status="available_with_data" if signals else "available_empty"
+                )
             except Exception:
                 logger.exception("routing signals fault tenant_id=%s", tenant_id)
                 signals = {}
+                signal_status = LiveDataRead(status="unavailable")
         activity: dict[str, dict[str, TableActivity]] = {}
         table_evidence: dict[str, dict[str, TableEvidence]] = {}
+        availability: dict[str, LiveDataRead] = {"signals": signal_status}
         if self._snapshots is not None or self._evidence is not None:
-            for datasource_id in sorted(
-                {datasource for entry in entries for datasource in entry.datasource_ids}
-            ):
-                snapshot = None
-                if self._snapshots is not None:
-                    try:
-                        snapshot = await self._snapshots.aget(tenant_id, datasource_id)
-                    except Exception:
-                        logger.exception(
-                            "routing snapshot fault tenant_id=%s datasource_id=%s",
-                            tenant_id,
-                            datasource_id,
+
+            async def read_datasource(
+                datasource_id: str,
+            ) -> tuple[str, StoredCatalog | None, Mapping[str, TableEvidence] | None, LiveDataRead]:
+                async with self._live_semaphore:
+                    snapshot: StoredCatalog | None = None
+                    if self._snapshots is not None:
+                        try:
+                            snapshot = await self._snapshots.aget(tenant_id, datasource_id)
+                        except Exception:
+                            logger.exception(
+                                "routing snapshot fault tenant_id=%s datasource_id=%s",
+                                tenant_id,
+                                datasource_id,
+                            )
+                    evidence_value: Mapping[str, TableEvidence] | None = None
+                    if self._evidence is not None:
+                        try:
+                            evidence_value = dict(
+                                await self._evidence.evidence_for(tenant_id, datasource_id)
+                            )
+                        except Exception:
+                            logger.exception(
+                                "routing evidence fault tenant_id=%s datasource_id=%s",
+                                tenant_id,
+                                datasource_id,
+                            )
+                    if snapshot is None and evidence_value is None:
+                        status = (
+                            "unavailable" if self._snapshots or self._evidence else "not_configured"
                         )
-                        snapshot = None
+                    elif isinstance(evidence_value, dict) and evidence_value:
+                        status = "available_with_data"
+                    elif snapshot is not None:
+                        status = "available_with_data" if snapshot.tables else "available_empty"
+                    else:
+                        status = "available_empty"
+                    return (
+                        datasource_id,
+                        snapshot,
+                        evidence_value,
+                        LiveDataRead(status=cast("LiveDataStatus", status)),
+                    )
+
+            reads = await gather(
+                *(
+                    read_datasource(datasource_id)
+                    for datasource_id in sorted(
+                        {datasource for entry in entries for datasource in entry.datasource_ids}
+                    )
+                )
+            )
+            for datasource_id, snapshot, evidence_value, read_status in reads:
+                availability[datasource_id] = read_status
                 if snapshot is not None:
                     activity[datasource_id] = activity_from_snapshot(snapshot)
-                if self._evidence is not None:
-                    try:
-                        table_evidence[datasource_id] = dict(
-                            await self._evidence.evidence_for(tenant_id, datasource_id)
-                        )
-                    except Exception:
-                        logger.exception(
-                            "routing evidence fault tenant_id=%s datasource_id=%s",
-                            tenant_id,
-                            datasource_id,
-                        )
-                        if snapshot is not None:
-                            table_evidence[datasource_id] = evidence_from_snapshot(snapshot)
+                if evidence_value is not None:
+                    table_evidence[datasource_id] = dict(evidence_value)
                 elif snapshot is not None:
                     table_evidence[datasource_id] = evidence_from_snapshot(snapshot)
-        return signals, activity, table_evidence
+        return signals, activity, table_evidence, availability
 
     @traced("routing.route")
     @timed("routing.route")
     async def route(self, request: RoutingRequest) -> RoutingResult:
-        """Fetch the snapshot, judge it, log the outcome. Empty store routes blind."""
+        """Fetch, judge, and return a bounded routing result."""
+        try:
+            return await wait_for(self._route(request), timeout=self._timeout_s)
+        except TimeoutError:
+            logger.warning(
+                "routing deadline expired tenant_id=%s frame_id=%s",
+                request.tenant_id,
+                request.frame_id,
+                exc_info=True,
+            )
+            return RoutingResult(
+                tenant_id=request.tenant_id,
+                strategy="llm" if self._llm is not None else "deterministic",
+                outcome="budget_exhausted",
+            )
+
+    async def _route(self, request: RoutingRequest) -> RoutingResult:
+        """Implementation behind the end-to-end deadline."""
         entries = await self._inventory.list_repos(request.tenant_id)
         digest = inventory_digest(entries)
         logger.debug(
@@ -298,6 +377,7 @@ class RepoGuidingAgent:
                 hints=(),
                 strategy="llm",
                 inventory_digest=digest,
+                outcome="unsupported_provider",
             )
         route_map = None
         if self._route_map_cache is not None:
@@ -310,11 +390,13 @@ class RepoGuidingAgent:
                     request.frame_id,
                 )
                 route_map = None
-        tool_signals, tool_activity, tool_evidence = await self._live_tool_data(
+        tool_signals, tool_activity, tool_evidence, tool_availability = await self._live_tool_data(
             request.tenant_id, entries
         )
         try:
-            system, user = render_routing_prompt(request, entries, tool_evidence or None)
+            system, user = render_routing_prompt(
+                request, entries, tool_evidence or None, tool_availability
+            )
         except Exception:
             logger.exception(
                 "routing fault tenant_id=%s frame_id=%s", request.tenant_id, request.frame_id
@@ -331,16 +413,12 @@ class RepoGuidingAgent:
             tools = full_routing_tools() if graph_allowed else (SUBMIT_TOOL,)
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
-                    "routing llm request tenant_id=%s frame_id=%s turn=%d payload=%s",
+                    "routing llm request tenant_id=%s frame_id=%s turn=%d tools=%d messages=%d",
                     request.tenant_id,
                     request.frame_id,
                     turn,
-                    json.dumps(
-                        {
-                            "tools": [tool.name for tool in tools],
-                            "messages": [message.model_dump(mode="json") for message in messages],
-                        }
-                    ),
+                    len(tools),
+                    len(messages),
                 )
             try:
                 completion = await self._llm.complete(
@@ -357,11 +435,13 @@ class RepoGuidingAgent:
                 raise
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
-                    "routing llm response tenant_id=%s frame_id=%s turn=%d payload=%s",
+                    "routing llm response tenant_id=%s frame_id=%s turn=%d "
+                    "text_chars=%d tool_calls=%d",
                     request.tenant_id,
                     request.frame_id,
                     turn,
-                    json.dumps(completion.model_dump(mode="json")),
+                    len(completion.text),
+                    len(completion.tool_calls),
                 )
             model_name = completion.model or model_name
             if not completion.tool_calls:
@@ -436,9 +516,8 @@ class RepoGuidingAgent:
                 repos, edges = _tool_result_signals(result_text)
                 turn_repos |= repos
                 turn_edges |= edges
-            if (turn_repos <= seen_repos and turn_edges <= seen_edges) and (
-                seen_repos or seen_edges
-            ):
+            result_digest = hashlib.sha256("\n".join(results).encode("utf-8")).hexdigest()
+            if result_digest in seen_calls:
                 logger.warning(
                     "routing no new signals tenant_id=%s frame_id=%s tool=%s",
                     request.tenant_id,
@@ -448,6 +527,7 @@ class RepoGuidingAgent:
                 graph_allowed = False
             seen_repos |= turn_repos
             seen_edges |= turn_edges
+            seen_calls.add(result_digest)
             messages.append(
                 ChatMessage(
                     role=ChatRole.ASSISTANT,
@@ -480,6 +560,7 @@ class RepoGuidingAgent:
             strategy="llm",
             model=model_name,
             inventory_digest=digest,
+            outcome="budget_exhausted",
         )
 
     def _finish_hints(
@@ -488,6 +569,7 @@ class RepoGuidingAgent:
         digest: str,
         model_name: str,
         hints: list[RepoHint],
+        outcome: RoutingOutcome | None = None,
     ) -> RoutingResult:
         """Terminal submit path: validated hints, one INFO landmark."""
         top = hints[0].repo_root if hints else "-"
@@ -505,6 +587,7 @@ class RepoGuidingAgent:
             strategy="llm",
             model=model_name,
             inventory_digest=digest,
+            outcome=outcome or ("ranked" if hints else "no_match"),
         )
 
     def _finish_unparseable(
@@ -528,6 +611,7 @@ class RepoGuidingAgent:
             strategy="llm",
             model=model_name,
             inventory_digest=digest,
+            outcome="unparseable",
         )
 
     def _finish_text(
@@ -552,10 +636,16 @@ class RepoGuidingAgent:
         evidence: Mapping[str, Mapping[str, TableEvidence]] | None = None,
     ) -> RoutingResult:
         """Deterministic fallback and no-LLM path. Always available, always auditable."""
+        availability: Mapping[str, LiveDataRead] = {}
         if evidence is None:
-            _, _, live_evidence = await self._live_tool_data(request.tenant_id, entries)
+            _, _, live_evidence, availability = await self._live_tool_data(
+                request.tenant_id, entries
+            )
             evidence = live_evidence or None
         result = rank_services(request, entries, evidence)
+        unavailable = False
+        if availability:
+            unavailable = any(item.status == "unavailable" for item in availability.values())
         top = result.hints[0].repo_root if result.hints else "-"
         logger.info(
             "routing completed tenant_id=%s frame_id=%s hints=%d top=%s digest=%s "
@@ -572,6 +662,7 @@ class RepoGuidingAgent:
             hints=result.hints,
             strategy="deterministic",
             inventory_digest=digest,
+            outcome="ranked" if result.hints else ("unavailable" if unavailable else "no_match"),
         )
 
     async def resolve_scope(

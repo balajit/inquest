@@ -4,16 +4,20 @@ from __future__ import annotations
 
 from inquest.evidence.config import EvidenceGatewayConfig
 from inquest.evidence.model import (
+    CompletenessKind,
     EvidenceGatewayPort,
     EvidenceRequest,
     EvidenceResult,
     EvidenceRow,
     EvidenceSource,
+    FamilyCompleteness,
+    LimitationCode,
     MissedSource,
+    MissReasonCode,
 )
 from inquest.foundation.logging import bounded, get_logger
 from inquest.foundation.telemetry import timed, traced
-from inquest.profiles.grants import GrantPort
+from inquest.profiles.grants import GrantPort, GrantReason
 
 logger = get_logger(__name__)
 
@@ -132,20 +136,23 @@ class InMemoryEvidenceGateway:
                         refused_reason = verdict.reason.value
                     ungranted.append(f"{row.datasource_id}:{row.ref}")
             if not matched:
-                misses.append(MissedSource(source=source, reason="empty", datasource_id=""))
+                misses.append(
+                    MissedSource(source=source, reason=MissReasonCode.EMPTY, datasource_id="")
+                )
             elif not allowed:
                 misses.append(
                     MissedSource(
                         source=source,
-                        reason=f"ungranted:{refused_reason}",
+                        reason=MissReasonCode.UNGRANTED,
+                        grant_reason=GrantReason(refused_reason),
                         datasource_id=refused_datasource,
                     )
                 )
             kept.extend(allowed)
         kept.sort(key=_rank_key)
         size = min(request.limit, self._config.max_limit)
-        total = len(kept)
-        truncated = total > size or size != request.limit
+        collected_total = len(kept)
+        truncated = collected_total > size or size != request.limit
         page = kept[:size] if size else []
         if ungranted:
             logger.warning(
@@ -161,9 +168,18 @@ class InMemoryEvidenceGateway:
         )
         return EvidenceResult(
             entries=tuple(page),
-            total=total,
+            collected_total=collected_total,
             truncated=truncated,
-            limitation_code="truncated" if truncated else "",
+            limitation_code=LimitationCode.TRUNCATED if truncated else None,
+            completeness=tuple(
+                FamilyCompleteness(
+                    source=source,
+                    collected=sum(1 for row in kept if row.source is source),
+                    kind=CompletenessKind.EXACT,
+                    has_more=False,
+                )
+                for source in _consult_order(request.sources)
+            ),
             misses=tuple(misses),
         )
 

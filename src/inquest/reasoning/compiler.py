@@ -123,7 +123,11 @@ def compile_context(request: CompileRequest) -> CompiledContext:
             label=f"absence:{miss.source.value}",
             provenance=f"{miss.source.value}:{miss.datasource_id or '-'}",
             citable=False,
-            excerpt=miss.reason,
+            excerpt=(
+                f"{miss.reason}:{miss.grant_reason.value}"
+                if miss.grant_reason is not None
+                else miss.reason.value
+            ),
         )
         for miss in request.evidence.misses
     )

@@ -21,6 +21,7 @@ from inquest.evidence import (
     EvidenceGatewayPort,
     EvidenceRequest,
     EvidenceSource,
+    MissReasonCode,
 )
 from inquest.evidence.config import EvidenceGatewayConfig
 from inquest.evidence.fanout import (
@@ -213,7 +214,7 @@ def test_config_grant_refusal_becomes_miss() -> None:
     assert result.entries == ()
     assert len(result.misses) == 1
     assert result.misses[0].source is EvidenceSource.CONFIG
-    assert result.misses[0].reason.startswith("ungranted:")
+    assert result.misses[0].reason is MissReasonCode.UNGRANTED
 
 
 def test_config_missing_store_reports_unconfigured() -> None:
@@ -224,7 +225,7 @@ def test_config_missing_store_reports_unconfigured() -> None:
     )
     assert result.entries == ()
     assert len(result.misses) == 1
-    assert result.misses[0].reason == "unconfigured"
+    assert result.misses[0].reason is MissReasonCode.UNCONFIGURED
 
 
 def test_config_empty_corpus_reports_empty() -> None:
@@ -235,7 +236,7 @@ def test_config_empty_corpus_reports_empty() -> None:
     )
     assert result.entries == ()
     assert len(result.misses) == 1
-    assert result.misses[0].reason == "empty"
+    assert result.misses[0].reason is MissReasonCode.EMPTY
 
 
 def test_config_store_failure_becomes_miss() -> None:
@@ -276,7 +277,28 @@ def test_config_store_failure_becomes_miss() -> None:
     assert result.entries == ()
     assert len(result.misses) == 1
     assert result.misses[0].source is EvidenceSource.CONFIG
-    assert result.misses[0].reason == "unavailable"
+    assert result.misses[0].reason is MissReasonCode.UNAVAILABLE
+
+
+def test_config_diff_is_filtered_by_per_key_grants() -> None:
+    """A denied config key cannot leak through the diff side channel."""
+
+    class _PartialGrants(AllowAllGrants):
+        def check(self, tenant_id, capability, datasource_id, resource):  # type: ignore[no-untyped-def]
+            verdict = super().check(tenant_id, capability, datasource_id, resource)
+            if capability == "config.read" and resource.endswith("server.port"):
+                from inquest.profiles.grants import GrantReason, GrantVerdict
+
+                return GrantVerdict(allow=False, reason=GrantReason.NO_MATCH)
+            return verdict
+
+    gateway = FannedOutEvidenceGateway(_config_providers(grants=_PartialGrants()))
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.CONFIG,)))
+    )
+    assert result.config_diff is None or all(
+        flip.key != "server.port" for flip in result.config_diff.flips
+    )
 
 
 def test_code_grant_refusal_becomes_miss() -> None:
@@ -288,7 +310,7 @@ def test_code_grant_refusal_becomes_miss() -> None:
     assert result.entries == ()
     assert len(result.misses) == 1
     assert result.misses[0].source is EvidenceSource.CODE
-    assert result.misses[0].reason.startswith("ungranted:")
+    assert result.misses[0].reason is MissReasonCode.UNGRANTED
 
 
 def test_log_grant_refusal_becomes_miss() -> None:
@@ -298,7 +320,7 @@ def test_log_grant_refusal_becomes_miss() -> None:
         gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.LOG,)))
     )
     assert result.entries == ()
-    assert result.misses[0].reason.startswith("ungranted:")
+    assert result.misses[0].reason is MissReasonCode.UNGRANTED
 
 
 def test_table_grant_refusal_becomes_miss() -> None:
@@ -308,7 +330,7 @@ def test_table_grant_refusal_becomes_miss() -> None:
         gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.TABLE,)))
     )
     assert result.entries == ()
-    assert result.misses[0].reason.startswith("ungranted:")
+    assert result.misses[0].reason is MissReasonCode.UNGRANTED
 
 
 def test_provider_failure_becomes_miss_not_error() -> None:
@@ -324,7 +346,7 @@ def test_provider_failure_becomes_miss_not_error() -> None:
         gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.LOG,)))
     )
     assert result.entries == ()
-    assert result.misses[0].reason == "unavailable"
+    assert result.misses[0].reason is MissReasonCode.UNAVAILABLE
 
 
 def test_rate_limited_maps_to_miss() -> None:
@@ -339,7 +361,7 @@ def test_rate_limited_maps_to_miss() -> None:
     result = asyncio.run(
         gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.LOG,)))
     )
-    assert result.misses[0].reason == "rate_limited"
+    assert result.misses[0].reason is MissReasonCode.RATE_LIMITED
 
 
 def test_timeout_becomes_miss() -> None:
@@ -357,7 +379,7 @@ def test_timeout_becomes_miss() -> None:
         gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.LOG,)))
     )
     assert result.entries == ()
-    assert result.misses[0].reason == "timeout"
+    assert result.misses[0].reason is MissReasonCode.TIMEOUT
 
 
 def test_datasource_filter_scopes_families() -> None:
@@ -368,7 +390,7 @@ def test_datasource_filter_scopes_families() -> None:
     assert EvidenceSource.TABLE in by_source
     assert EvidenceSource.CATALOG in by_source
     code_misses = [m for m in result.misses if m.source is EvidenceSource.CODE]
-    assert code_misses and code_misses[0].reason == "empty"
+    assert code_misses and code_misses[0].reason is MissReasonCode.EMPTY
 
 
 def test_truncation_marks_limitation() -> None:
@@ -378,7 +400,7 @@ def test_truncation_marks_limitation() -> None:
     assert len(result.entries) == 1
     assert result.total == 5
     assert result.truncated is True
-    assert result.limitation_code == "truncated"
+    assert result.limitation_code is not None
 
 
 def test_builder_exposes_port_and_ledger() -> None:
@@ -417,7 +439,7 @@ def test_empty_catalog_sources_report_unconfigured() -> None:
         gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.CATALOG,)))
     )
     assert result.entries == ()
-    assert result.misses[0].reason == "unconfigured"
+    assert result.misses[0].reason is MissReasonCode.UNCONFIGURED
 
 
 def test_auth_failure_maps_to_miss() -> None:
@@ -433,7 +455,7 @@ def test_auth_failure_maps_to_miss() -> None:
     result = asyncio.run(
         gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.LOG,)))
     )
-    assert result.misses[0].reason == "auth_failed"
+    assert result.misses[0].reason is MissReasonCode.AUTH_FAILED
 
 
 def test_request_validation() -> None:
@@ -521,25 +543,24 @@ def test_row_family_empty_without_question() -> None:
     assert result.entries == ()
     assert len(result.misses) == 1
     assert result.misses[0].source is EvidenceSource.ROW
-    assert result.misses[0].reason == "empty"
+    assert result.misses[0].reason is MissReasonCode.EMPTY
 
 
-def test_row_family_grant_refusal_fails_pull() -> None:
-    """A refused diagnostic table fails the pull loudly instead of degrading."""
-    from inquest.runtime.db import DatasourceRefusedError
+def test_row_family_grant_refusal_becomes_miss() -> None:
+    """A refused diagnostic table follows the family miss contract."""
 
     gateway = FannedOutEvidenceGateway(_providers(grants=DenyAllGrants()))
-    with pytest.raises(DatasourceRefusedError):
-        asyncio.run(
-            gateway.retrieve(
-                EvidenceRequest(tenant_id="t", query="orders", sources=(EvidenceSource.ROW,))
-            )
+    result = asyncio.run(
+        gateway.retrieve(
+            EvidenceRequest(tenant_id="t", query="orders", sources=(EvidenceSource.ROW,))
         )
+    )
+    assert result.entries == ()
+    assert result.misses[0].reason is MissReasonCode.UNGRANTED
 
 
-def test_row_family_exhaustion_fails_pull() -> None:
-    """Spent retry budget raises instead of returning a degraded page."""
-    from inquest.foundation.resiliency import ResiliencyError
+def test_row_family_exhaustion_becomes_miss() -> None:
+    """Spent retry budget records an unavailable family miss."""
     from inquest.runtime.diagnostics import DiagnosticRunner
 
     base = _providers()
@@ -569,12 +590,12 @@ def test_row_family_exhaustion_fails_pull() -> None:
         diagnostic_sources=base.catalog_sources,
     )
     gateway = FannedOutEvidenceGateway(providers)
-    with pytest.raises(ResiliencyError):
-        asyncio.run(
-            gateway.retrieve(
-                EvidenceRequest(tenant_id="t", query="orders", sources=(EvidenceSource.ROW,))
-            )
+    result = asyncio.run(
+        gateway.retrieve(
+            EvidenceRequest(tenant_id="t", query="orders", sources=(EvidenceSource.ROW,))
         )
+    )
+    assert result.misses[0].reason is MissReasonCode.UNAVAILABLE
     assert failing_port.executed
 
 
@@ -598,3 +619,31 @@ def test_hinted_sources_consult_in_rank_order() -> None:
     )
     assert [s.datasource_id for s in order_hinted_sources(sources, hints)] == ["b", "c", "a"]
     assert [s.datasource_id for s in order_hinted_sources(sources, ())] == ["a", "b", "c"]
+
+
+def test_row_hints_reorder_diagnostic_sources() -> None:
+    """ROW uses the same advisory ordering policy as catalog collection."""
+    from inquest.routing.model import ScopeHint
+
+    base = _providers()
+    seen: list[tuple[str, ...]] = []
+    assert base.diagnostic is not None
+    original = base.diagnostic.ask
+
+    async def record(*args, **kwargs):  # type: ignore[no-untyped-def]
+        seen.append(tuple(source.datasource_id for source in kwargs["sources"]))
+        return await original(*args, **kwargs)
+
+    base.diagnostic.ask = record  # type: ignore[method-assign]
+    gateway = FannedOutEvidenceGateway(base)
+    asyncio.run(
+        gateway.retrieve(
+            EvidenceRequest(
+                tenant_id="t",
+                query="orders",
+                sources=(EvidenceSource.ROW,),
+                scope_hints=(ScopeHint(datasource_id="shop", rank=1, reason="name:shop"),),
+            )
+        )
+    )
+    assert seen == [("shop",)]

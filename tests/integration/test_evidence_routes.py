@@ -66,7 +66,7 @@ def test_evidence_retrieve_joins_families() -> None:
         )
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["total"] == 6
+    assert body["collected_total"] == 6
     assert {row["source"] for row in body["entries"]} == {
         "code",
         "table",

@@ -329,7 +329,8 @@ def test_prompt_renders_system_and_user() -> None:
     assert "datasource_ids=" not in user.content
     assert "acme-shop" not in system.content
     tools = routing_tools()
-    assert [tool.name for tool in tools] == ["submit_repo_ranking"]
+    assert "submit_repo_ranking" in [tool.name for tool in tools]
+    assert "read-only graph tools" in system.content
     assert user.role.value == "user"
     assert "shop/checkout" in user.content
     assert "checkout" in user.content
@@ -361,8 +362,8 @@ def test_agent_uses_llm_hints_verbatim() -> None:
     asyncio.run(scenario())
 
 
-def test_agent_drops_unknown_roots_and_caps_at_three() -> None:
-    """Unknown repo roots are skipped with a warning; hints cap at three."""
+def test_agent_rejects_unknown_roots_when_output_exceeds_cap() -> None:
+    """Oversized output is rejected rather than silently truncated."""
 
     async def scenario() -> None:
         agent = _llm_agent(
@@ -375,12 +376,8 @@ def test_agent_drops_unknown_roots_and_caps_at_three() -> None:
             "]",
         )
         result = await agent.route(_request())
-        assert [h.repo_root for h in result.hints] == [
-            "shop/pricing",
-            "shop/cart",
-            "shop/checkout",
-        ]
-        assert [h.rank for h in result.hints] == [1, 2, 3]
+        assert result.hints == ()
+        assert result.outcome == "unparseable"
         assert result.strategy == "llm"
 
     asyncio.run(scenario())
@@ -394,6 +391,41 @@ def test_agent_malformed_llm_falls_back_to_blind() -> None:
         result = await agent.route(_request())
         assert result.hints == ()
         assert result.strategy == "llm"
+        assert result.outcome == "unparseable"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reason", [None, "", 42])
+def test_agent_rejects_invalid_reason(reason: object) -> None:
+    """Malformed reason fields fail closed without leaking validation errors."""
+
+    async def scenario() -> None:
+        import json
+
+        agent = _llm_agent(
+            *_inventory(),
+            text=json.dumps([{"repo_root": "shop/cart", "reason": reason}]),
+        )
+        result = await agent.route(_request())
+        assert result.hints == ()
+        assert result.outcome == "unparseable"
+
+    asyncio.run(scenario())
+
+
+def test_agent_rejects_duplicate_roots_and_unknown_only() -> None:
+    """Duplicate and all-unknown answers are not valid empty rankings."""
+
+    async def scenario() -> None:
+        duplicate = _llm_agent(
+            *_inventory(),
+            text='[{"repo_root":"shop/cart","reason":"one"},'
+            '{"repo_root":"shop/cart","reason":"two"}]',
+        )
+        unknown = _llm_agent(*_inventory(), text='[{"repo_root":"ghost/repo","reason":"unknown"}]')
+        assert (await duplicate.route(_request())).outcome == "unparseable"
+        assert (await unknown.route(_request())).outcome == "unparseable"
 
     asyncio.run(scenario())
 

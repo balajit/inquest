@@ -903,6 +903,7 @@ class TurnLoopService:
                     model=routed.model,
                     inventory_digest=routed.inventory_digest,
                     hints=routed.hints,
+                    outcome=routed.outcome,
                 )
             )
         except Exception:

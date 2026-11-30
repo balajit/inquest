@@ -15,9 +15,9 @@ The highest-risk issue is that configuration-diff retrieval bypasses the per-key
 
 ## Findings
 
-### E-01 — Configuration diff bypasses configuration grants
+### E-01 — Configuration diff bypasses configuration grants — FIXED
 
-**Severity:** P1 — authorization/data disclosure
+**Disposition:** Fixed with per-key `config.read` filtering; covered by C04 fanout tests.
 
 **Evidence**
 
@@ -47,9 +47,9 @@ Do not infer diff permission from CONFIG being selected. If no authorized flips 
 - Exercise the HTTP route, not only the collector, and assert the serialized response cannot leak denied flips.
 - Assert secret-shaped keys remain masked after authorization filtering.
 
-### E-02 — Provider failure policy contradicts the gateway port contract
+### E-02 — Provider failure policy contradicts the gateway port contract — FIXED
 
-**Severity:** P1 — availability and caller-contract correctness
+**Disposition:** Fixed with typed per-family misses and partial-result preservation; unexpected programming exceptions remain visible.
 
 **Evidence**
 
@@ -83,9 +83,9 @@ Do not broadly catch every exception and label it an empty result. Auth failures
 - Unexpected programming exception: assert it is not disguised as `empty`.
 - Verify HTTP status and error kind for every fatal typed failure.
 
-### E-03 — `total` is not demonstrably the total number of matches
+### E-03 — `total` is not demonstrably the total number of matches — FIXED
 
-**Severity:** P1 — pagination and completeness correctness
+**Disposition:** Fixed by replacing serialized `total` with `collected_total` and per-family completeness metadata.
 
 **Evidence**
 
@@ -114,9 +114,9 @@ Define the count semantics precisely.
 - A family has an unknown total.
 - Assert that the API never reports a collected-row count as an exact total.
 
-### E-04 — Scope hints are not consistently applied to multi-datasource collection
+### E-04 — Scope hints are not consistently applied to multi-datasource collection — FIXED
 
-**Severity:** P2 — routing effectiveness and wasted work
+**Disposition:** Fixed by applying shared hint ordering to diagnostic ROW sources; grant admission remains independent.
 
 **Evidence**
 
@@ -141,9 +141,9 @@ Apply one shared datasource-order policy to every collector that visits multiple
 - Grants still gate every datasource regardless of rank.
 - Equal ranks have deterministic ordering.
 
-### E-05 — Miss and limitation vocabularies are documented as closed but modeled as strings
+### E-05 — Miss and limitation vocabularies are documented as closed but modeled as strings — FIXED
 
-**Severity:** P2 — contract drift and unsafe downstream interpretation
+**Disposition:** Fixed with closed reason/limitation enums and separate grant detail.
 
 **Evidence**
 
@@ -168,9 +168,9 @@ Treat `partial` as a limitation on returned rows, not as an absence. Keep `empty
 - Partial rows retain their limitation while remaining available to consumers.
 - Provider failure is never normalized to empty.
 
-### E-06 — Evidence snippets rely on adapter-specific secrecy guarantees
+### E-06 — Evidence snippets rely on adapter-specific secrecy guarantees — FIXED
 
-**Severity:** P2 — sensitive-data handling
+**Disposition:** Fixed with final EvidenceRow redaction and bounded snippet sanitization across gateway implementations.
 
 **Evidence**
 

@@ -13,11 +13,16 @@ from inquest.evidence.fanout import (
 )
 from inquest.evidence.gateway import EvidenceGatewayPort, InMemoryEvidenceGateway
 from inquest.evidence.model import (
+    CompletenessKind,
     EvidenceRequest,
     EvidenceResult,
     EvidenceRow,
     EvidenceSource,
+    FamilyCompleteness,
+    LimitationCode,
     MissedSource,
+    MissReasonCode,
+    sanitize_snippet,
 )
 from inquest.evidence.selector import DEFAULT_ORDER, select_sources
 from inquest.evidence.services import build_evidence_gateway_services
@@ -30,10 +35,15 @@ __all__ = [
     "EvidenceResult",
     "EvidenceRow",
     "EvidenceSource",
+    "CompletenessKind",
+    "FamilyCompleteness",
+    "LimitationCode",
+    "MissReasonCode",
     "FannedOutEvidenceGateway",
     "GatewayProviders",
     "InMemoryEvidenceGateway",
     "MissedSource",
+    "sanitize_snippet",
     "build_evidence_gateway_services",
     "build_fanned_out_gateway",
     "select_sources",

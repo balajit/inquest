@@ -27,6 +27,7 @@ def _decision(
     investigation_id: str = "i",
     tenant_id: str = "t",
     hints: tuple[RepoHint, ...] | None = None,
+    outcome: str = "ranked",
 ) -> RoutingDecision:
     return RoutingDecision(
         tenant_id=tenant_id,
@@ -36,6 +37,7 @@ def _decision(
         strategy=strategy,  # type: ignore[arg-type]
         model="test-model" if strategy == "llm" else "",
         inventory_digest="digest-1",
+        outcome=outcome,  # type: ignore[arg-type]
         hints=hints
         if hints is not None
         else (RepoHint(repo_root="acme-shop", rank=1, reason="ref orders hit"),),
@@ -61,6 +63,7 @@ def test_record_round_trips_both_engines() -> None:
             assert fetched_llm.strategy == "llm"
             assert fetched_llm.model == "test-model"
             assert fetched_llm.inventory_digest == "digest-1"
+            assert fetched_llm.outcome == "ranked"
             assert [hint.repo_root for hint in fetched_llm.hints] == ["acme-shop"]
             fetched_det = await store.get("t", "i", 0, "deterministic")
             assert fetched_det is not None

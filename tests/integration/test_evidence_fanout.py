@@ -115,7 +115,7 @@ def test_evidence_fanout_refusal_stays_a_miss() -> None:
     body = response.json()
     assert body["entries"] == []
     code_misses = [m for m in body["misses"] if m["source"] == "code"]
-    assert code_misses and code_misses[0]["reason"].startswith("ungranted:")
+    assert code_misses and code_misses[0]["reason"] == "ungranted"
 
 
 def test_evidence_fanout_serves_config_family(snapshot_pool) -> None:  # type: ignore[no-untyped-def]

@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from inquest.evidence.model import EvidenceResult, EvidenceSource
+from inquest.evidence.model import EvidenceResult, EvidenceSource, MissReasonCode
 from inquest.reasoning.model import (
     AlternateCause,
     ClassificationResult,
@@ -195,7 +195,11 @@ def _match_runtime_health(compiled: CompiledContext) -> list[CauseHit]:
     hits: list[CauseHit] = []
     for absence in compiled.absences:
         _family, reason = _absence_reason(absence)
-        if reason in _RUNTIME_MISS_REASONS or reason.startswith("ungranted:"):
+        if (
+            reason in _RUNTIME_MISS_REASONS
+            or reason == MissReasonCode.UNGRANTED.value
+            or reason.startswith(f"{MissReasonCode.UNGRANTED.value}:")
+        ):
             hits.append(CauseHit(FaultCause.RUNTIME, ()))
     return hits[:_MAX_FACTS_PER_HIT]
 
@@ -226,9 +230,9 @@ def _probes_for(
     probes: list[str] = []
     for absence in compiled.absences:
         family, reason = _absence_reason(absence)
-        if reason == "empty":
+        if reason == MissReasonCode.EMPTY.value:
             probes.append(f"pull {family} evidence")
-        elif reason == "unconfigured":
+        elif reason == MissReasonCode.UNCONFIGURED.value:
             probes.append(f"configure {family} pull")
     config_rows = [s for s in _citable_sections(compiled) if "config" in _section_families(s)]
     if config_rows and config_diff is None:
@@ -289,7 +293,7 @@ def build_replay_record(evidence: EvidenceResult) -> ReplayRecord:
     return ReplayRecord(
         rows=rows,
         misses=misses,
-        partial=any(miss.reason == "partial" for miss in misses),
+        partial=any(miss.reason is MissReasonCode.PARTIAL for miss in misses),
     )
 
 

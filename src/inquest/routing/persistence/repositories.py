@@ -13,13 +13,14 @@ logger = get_logger(__name__)
 
 
 def _decision_to_domain(row: RoutingDecisionRow) -> RoutingDecision:
-    """Rebuild the recorded answer. Stored hints were validated at write time."""
+    """Rebuild the recorded answer. Stored values were validated at write time."""
     return RoutingDecision(
         tenant_id=row.tenant_id,
         investigation_id=row.investigation_id,
         turn_index=row.turn_index,
         frame_id=row.frame_id,
         strategy=row.strategy,  # type: ignore[arg-type]
+        outcome=row.outcome,  # type: ignore[arg-type]
         model=row.model,
         inventory_digest=row.inventory_digest,
         hints=tuple(RepoHint.model_validate(hint) for hint in row.hints),
@@ -52,6 +53,7 @@ class RoutingDecisionRepository:
                 turn_index=entry.turn_index,
                 frame_id=entry.frame_id,
                 strategy=entry.strategy,
+                outcome=entry.outcome,
                 model=entry.model,
                 inventory_digest=entry.inventory_digest,
                 hints=[hint.model_dump(mode="json") for hint in entry.hints],

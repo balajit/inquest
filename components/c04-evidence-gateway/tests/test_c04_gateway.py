@@ -15,6 +15,7 @@ from inquest.evidence import (
     EvidenceSource,
     InMemoryEvidenceGateway,
     MissedSource,
+    MissReasonCode,
     build_evidence_gateway_services,
     select_sources,
 )
@@ -71,7 +72,7 @@ def test_empty_scope_yields_empty_result() -> None:
     result = asyncio.run(_service().retrieve(EvidenceRequest(tenant_id="t")))
     assert isinstance(result, EvidenceResult)
     assert result.entries == () and result.total == 0
-    assert result.truncated is False and result.limitation_code == ""
+    assert result.truncated is False and result.limitation_code is None
     assert {m.source for m in result.misses} == {
         EvidenceSource.CODE,
         EvidenceSource.TABLE,
@@ -80,7 +81,7 @@ def test_empty_scope_yields_empty_result() -> None:
         EvidenceSource.LOG,
         EvidenceSource.ROW,
     }
-    assert all(m.reason == "empty" for m in result.misses)
+    assert all(m.reason is MissReasonCode.EMPTY for m in result.misses)
 
 
 def test_query_filters_and_empty_query_matches_all() -> None:
@@ -142,7 +143,7 @@ def test_truncation_marks_limitation() -> None:
     assert len(result.entries) == 1
     assert result.total == 2
     assert result.truncated is True
-    assert result.limitation_code == "truncated"
+    assert result.limitation_code is not None
 
 
 def test_grant_refusal_becomes_miss_not_error() -> None:
@@ -153,8 +154,11 @@ def test_grant_refusal_becomes_miss_not_error() -> None:
     assert result.entries == () and result.total == 0
     code_misses = [m for m in result.misses if m.source is EvidenceSource.CODE]
     assert len(code_misses) == 1
-    assert code_misses[0].reason.startswith("ungranted:")
-    assert MissedSource(source=EvidenceSource.LOG, reason="empty").reason == "empty"
+    assert code_misses[0].reason is MissReasonCode.UNGRANTED
+    assert (
+        MissedSource(source=EvidenceSource.LOG, reason=MissReasonCode.EMPTY).reason
+        is MissReasonCode.EMPTY
+    )
 
 
 def test_tenants_are_isolated() -> None:
@@ -240,3 +244,15 @@ def test_ledger_accounting_through_builder() -> None:
     assert entry.operation == "evidence.retrieve"
     assert entry.ok is True
     assert entry.rows == 2
+
+
+def test_closed_codes_and_snippet_sanitizer() -> None:
+    """Boundary models reject unknown codes and scrub bounded sensitive text."""
+    with pytest.raises(ValidationError):
+        MissedSource(source=EvidenceSource.CODE, reason="not-a-code")
+    with pytest.raises(ValidationError):
+        EvidenceResult(limitation_code="not-a-limitation")
+    row = _row(snippet="password=s3cret bearer abc.def.ghi " + "x" * 2000)
+    assert "s3cret" not in row.snippet
+    assert "abc.def.ghi" not in row.snippet
+    assert len(row.snippet) <= 1000

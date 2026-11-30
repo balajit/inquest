@@ -34,6 +34,7 @@ class RoutingDecisionRow(InvestigationsBase):
     turn_index: Mapped[int] = mapped_column(BigInteger, nullable=False)
     frame_id: Mapped[str] = mapped_column(String(128), nullable=False)
     strategy: Mapped[str] = mapped_column(String(16), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False, default="no_match")
     model: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     inventory_digest: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     hints: Mapped[list[dict[str, object]]] = mapped_column(JSON, nullable=False, default=list)
