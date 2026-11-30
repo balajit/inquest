@@ -12,13 +12,14 @@ DEFAULT_ORDER: tuple[EvidenceSource, ...] = (
     EvidenceSource.CODE,
     EvidenceSource.TABLE,
     EvidenceSource.CATALOG,
+    EvidenceSource.CONFIG,
     EvidenceSource.LOG,
     EvidenceSource.ROW,
 )
 """Static families first, then live systems, diagnostic rows last. Rationale:
-pinned checkouts and catalogs answer deterministically and cheaply; live
-search runs next; diagnostic SQL depends on catalog plus terms, so it fans
-out last."""
+pinned checkouts, catalogs, and config snapshots answer deterministically
+and cheaply; live search runs next; diagnostic SQL depends on catalog plus
+terms, so it fans out last."""
 
 
 @traced("evidence.select_sources")

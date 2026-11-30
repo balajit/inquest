@@ -34,6 +34,14 @@ def _gateway_rows() -> list:
         ),
         EvidenceRow(
             tenant_id=TENANT,
+            source=EvidenceSource.CONFIG,
+            datasource_id="shop",
+            ref="application.yaml:server.port",
+            snippet="8080",
+            score=None,
+        ),
+        EvidenceRow(
+            tenant_id=TENANT,
             source=EvidenceSource.LOG,
             datasource_id="logs",
             ref="logs-t-app",
@@ -58,11 +66,12 @@ def test_evidence_retrieve_joins_families() -> None:
         )
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["total"] == 5
+    assert body["total"] == 6
     assert {row["source"] for row in body["entries"]} == {
         "code",
         "table",
         "catalog",
+        "config",
         "log",
         "row",
     }

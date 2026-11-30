@@ -1,5 +1,15 @@
 """C06 ports. Log search first, catalog capture second, diagnostic SQL third."""
 
+from inquest.runtime.config_store import (
+    ConfigDiff,
+    ConfigFlip,
+    ConfigSnapshotError,
+    ConfigSnapshotPort,
+    StoredConfigSnapshot,
+    build_snapshot,
+    config_fingerprint,
+    diff_configs,
+)
 from inquest.runtime.db import (
     CatalogSnapshotPort,
     DatabaseCatalogPort,
@@ -86,6 +96,10 @@ from inquest.runtime.querybank import (
 
 __all__ = [
     "BANK_HARD_CAP",
+    "ConfigDiff",
+    "ConfigFlip",
+    "ConfigSnapshotError",
+    "ConfigSnapshotPort",
     "CrystalAdapter",
     "DatabaseDialect",
     "DatabaseProbeRunner",
@@ -127,6 +141,7 @@ __all__ = [
     "SearchProbeRunner",
     "SqlclAdapter",
     "StoredCatalog",
+    "StoredConfigSnapshot",
     "CatalogSnapshotPort",
     "VerbatimQuery",
     "build_caller_for_server",
@@ -135,11 +150,14 @@ __all__ = [
     "build_ords_adapter",
     "build_search_body",
     "build_search_probe_runner",
+    "build_snapshot",
     "build_sqlcl_adapter",
     "build_stdio_caller",
     "build_template",
     "catalog_fingerprint",
     "close_stdio_caller",
+    "config_fingerprint",
+    "diff_configs",
     "execute_with_retry",
     "fingerprint_tables",
     "map_db_error",

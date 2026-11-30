@@ -21,6 +21,7 @@ def test_registry_snapshot_pins_today_support() -> None:
     registry = build_registry()
     assert registry.modules == (
         "inquest.code_intel.java.boundary",
+        "inquest.code_intel.java.branches",
         "inquest.code_intel.java.db_mapping",
         "inquest.code_intel.python.boundary",
         "inquest.code_intel.python.db_mapping",
@@ -59,8 +60,10 @@ def test_registry_snapshot_pins_today_support() -> None:
     )
     assert registry.messaging == ()
     assert registry.kinds == (
+        "branch",
         "client",
         "column",
+        "condition",
         "config-binding",
         "config-key",
         "datasource",

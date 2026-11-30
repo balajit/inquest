@@ -311,6 +311,46 @@ def _prune_signals(
     )
 
 
+def _fold_signals_onto_unchanged(
+    stored: StoredCatalog,
+    *,
+    counts: dict[str, int],
+    counts_at: datetime | None,
+    outcomes: dict[str, TableOutcome],
+    trends: dict[str, TableOutcome],
+    windows: dict[str, TableWindowFold],
+    missing_fk_targets: tuple[str, ...],
+    now: datetime,
+) -> StoredCatalog | None:
+    """Fold fresh signal maps into a structurally-unchanged snapshot. Pure.
+
+    Returns an updated snapshot when any signal map moved, else None.
+    Structure, fingerprint, and reflected_at never move here; only signal
+    maps plus checked_at advance. Without this fold a structurally-stable
+    estate drops every freshly measured count on the verified-unchanged
+    fast path and serves stale outcomes forever.
+    """
+    if (
+        counts == stored.counts
+        and outcomes == dict(stored.outcomes)
+        and trends == dict(stored.trend_outcomes)
+        and windows == dict(stored.windows)
+        and missing_fk_targets == tuple(stored.missing_fk_targets or ())
+    ):
+        return None
+    return stored.model_copy(
+        update={
+            "counts": counts,
+            "counts_at": counts_at,
+            "outcomes": outcomes,
+            "trend_outcomes": trends,
+            "windows": windows,
+            "missing_fk_targets": missing_fk_targets,
+            "checked_at": now,
+        }
+    )
+
+
 def _merge_tables(
     stored: tuple[TableSchema, ...],
     current: tuple[TableSchema, ...],
@@ -1759,6 +1799,29 @@ class DatabaseCatalogService:
                 request.source.datasource_id,
                 len(tables),
             )
+            # Structure is unchanged, but this read may carry newer signals
+            # than the stored row: fold the merged maps in so a
+            # structurally-stable estate still advances its counts and
+            # clears resolved outcomes instead of serving them stale.
+            folded = _fold_signals_onto_unchanged(
+                stored,
+                counts=served_counts,
+                counts_at=served_counts_at,
+                outcomes=merged_outcomes,
+                trends=dict(pruned_trends),
+                windows=dict(pruned_windows),
+                missing_fk_targets=missing_fk_targets,
+                now=now,
+            )
+            if folded is not None:
+                await self._snapshots.aput(folded)
+                logger.info(
+                    "catalog signals folded tenant_id=%s datasource_id=%s tables=%d",
+                    request.tenant_id,
+                    request.source.datasource_id,
+                    len(tables),
+                )
+                stored = folded
             if self._counts_stale(stored, request, now):
                 refreshed = await self._refresh_counts_inline(request, stored, now)
                 if refreshed is not None:
@@ -1774,6 +1837,7 @@ class DatabaseCatalogService:
                 outcomes=dict(stored.outcomes),
                 trend_outcomes=dict(stored.trend_outcomes),
                 missing_fk_targets=tuple(stored.missing_fk_targets),
+                failures=tuple(failures),
             )
         snapshot = StoredCatalog(
             tenant_id=request.tenant_id,

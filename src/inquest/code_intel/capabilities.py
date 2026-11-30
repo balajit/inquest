@@ -201,6 +201,7 @@ def build_registry() -> CapabilityRegistry:
     """Aggregate every extractor's SUPPORTS. Adding support means adding the extractor."""
     from inquest.code_intel import resources, tables
     from inquest.code_intel.java import boundary as java_boundary
+    from inquest.code_intel.java import branches as java_branches
     from inquest.code_intel.java import db_mapping as java_db_mapping
     from inquest.code_intel.python import boundary as python_boundary
     from inquest.code_intel.python import db_mapping as python_db_mapping
@@ -208,6 +209,7 @@ def build_registry() -> CapabilityRegistry:
     return _merge(
         (
             ("inquest.code_intel.java.boundary", java_boundary.SUPPORTS),
+            ("inquest.code_intel.java.branches", java_branches.SUPPORTS),
             ("inquest.code_intel.java.db_mapping", java_db_mapping.SUPPORTS),
             ("inquest.code_intel.python.boundary", python_boundary.SUPPORTS),
             ("inquest.code_intel.python.db_mapping", python_db_mapping.SUPPORTS),

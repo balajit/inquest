@@ -14,6 +14,7 @@ from inquest.code_intel.tables import TableActivity
 from inquest.code_intel.tokenizer import split_identifiers
 from inquest.registry.model import RepositoryDetails
 from inquest.registry.route_map import RouteMap
+from inquest.routing.evidence import TableEvidence
 from inquest.routing.model import DatasourceRouteSignals, RepoEntry
 from inquest.runtime.signals import hot_tables
 
@@ -257,6 +258,7 @@ def tables_hot(
     activity: Mapping[str, dict[str, TableActivity]] | None,
     datasource_id: str,
     schema: str = "",
+    evidence: Mapping[str, TableEvidence] | None = None,
 ) -> dict[str, object]:
     """Hottest tables for one datasource, bounded with an explicit truncation flag."""
     if not datasource_id:
@@ -272,6 +274,27 @@ def tables_hot(
             key: signal for key, signal in tables.items() if key.casefold().startswith(prefix)
         }
     payload = hot_tables(tables)
+    rows = payload.get("tables")
+    if evidence and isinstance(rows, list):
+        enriched: list[dict[str, object]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                enriched.append(row)
+                continue
+            key = str(row.get("table", "")).casefold()
+            found = evidence.get(key)
+            if found is None:
+                enriched.append(row)
+                continue
+            enriched.append(
+                {
+                    **row,
+                    "row_count": found.row_count,
+                    "outcome": found.outcome,
+                    "stage": found.stage,
+                }
+            )
+        payload = {**payload, "tables": enriched}
     return {"datasource_id": datasource_id, "schema": schema, **payload}
 
 

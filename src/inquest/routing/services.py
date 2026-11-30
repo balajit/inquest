@@ -19,6 +19,12 @@ from inquest.foundation.resiliency import ResiliencyError
 from inquest.foundation.telemetry import timed, traced
 from inquest.registry.model import RepositoryDetails
 from inquest.routing.cache import RouteMapCachePort
+from inquest.routing.evidence import (
+    TableEvidence,
+    TableEvidencePort,
+    evidence_for_table,
+    evidence_from_snapshot,
+)
 from inquest.routing.model import (
     DatasourceRouteSignals,
     DatasourceSignalsPort,
@@ -194,6 +200,7 @@ class RepoGuidingAgent:
         provider: str = "",
         signals: DatasourceSignalsPort | None = None,
         snapshots: SnapshotRowReader | None = None,
+        evidence: TableEvidencePort | None = None,
     ) -> None:
         self._inventory = inventory
         self._llm = llm
@@ -202,15 +209,22 @@ class RepoGuidingAgent:
         self._provider = provider
         self._signals = signals
         self._snapshots = snapshots
+        self._evidence = evidence
 
     async def _live_tool_data(
         self, tenant_id: str, entries: tuple[RepoEntry, ...]
-    ) -> tuple[Mapping[str, DatasourceRouteSignals], dict[str, dict[str, TableActivity]]]:
+    ) -> tuple[
+        Mapping[str, DatasourceRouteSignals],
+        dict[str, dict[str, TableActivity]],
+        dict[str, dict[str, TableEvidence]],
+    ]:
         """Best-effort liveness for the hot tools. Misses read unavailable.
 
         Signals come from the agent-side port; per-table activity comes from
-        snapshot windows for the datasources the inventory names. Either miss
-        degrades the hot tools to explicit errors, never silent empties.
+        snapshot windows for the datasources the inventory names. Evidence
+        joins the same snapshot plus the ledger where a reader is present,
+        snapshot-only otherwise. Either miss degrades the hot tools to
+        explicit errors, never silent empties.
         """
         signals: Mapping[str, DatasourceRouteSignals] = {}
         if self._signals is not None:
@@ -220,22 +234,40 @@ class RepoGuidingAgent:
                 logger.exception("routing signals fault tenant_id=%s", tenant_id)
                 signals = {}
         activity: dict[str, dict[str, TableActivity]] = {}
-        if self._snapshots is not None:
+        table_evidence: dict[str, dict[str, TableEvidence]] = {}
+        if self._snapshots is not None or self._evidence is not None:
             for datasource_id in sorted(
                 {datasource for entry in entries for datasource in entry.datasource_ids}
             ):
-                try:
-                    snapshot = await self._snapshots.aget(tenant_id, datasource_id)
-                except Exception:
-                    logger.exception(
-                        "routing snapshot fault tenant_id=%s datasource_id=%s",
-                        tenant_id,
-                        datasource_id,
-                    )
-                    continue
+                snapshot = None
+                if self._snapshots is not None:
+                    try:
+                        snapshot = await self._snapshots.aget(tenant_id, datasource_id)
+                    except Exception:
+                        logger.exception(
+                            "routing snapshot fault tenant_id=%s datasource_id=%s",
+                            tenant_id,
+                            datasource_id,
+                        )
+                        snapshot = None
                 if snapshot is not None:
                     activity[datasource_id] = activity_from_snapshot(snapshot)
-        return signals, activity
+                if self._evidence is not None:
+                    try:
+                        table_evidence[datasource_id] = dict(
+                            await self._evidence.evidence_for(tenant_id, datasource_id)
+                        )
+                    except Exception:
+                        logger.exception(
+                            "routing evidence fault tenant_id=%s datasource_id=%s",
+                            tenant_id,
+                            datasource_id,
+                        )
+                        if snapshot is not None:
+                            table_evidence[datasource_id] = evidence_from_snapshot(snapshot)
+                elif snapshot is not None:
+                    table_evidence[datasource_id] = evidence_from_snapshot(snapshot)
+        return signals, activity, table_evidence
 
     @traced("routing.route")
     @timed("routing.route")
@@ -278,9 +310,11 @@ class RepoGuidingAgent:
                     request.frame_id,
                 )
                 route_map = None
-        tool_signals, tool_activity = await self._live_tool_data(request.tenant_id, entries)
+        tool_signals, tool_activity, tool_evidence = await self._live_tool_data(
+            request.tenant_id, entries
+        )
         try:
-            system, user = render_routing_prompt(request, entries)
+            system, user = render_routing_prompt(request, entries, tool_evidence or None)
         except Exception:
             logger.exception(
                 "routing fault tenant_id=%s frame_id=%s", request.tenant_id, request.frame_id
@@ -385,6 +419,7 @@ class RepoGuidingAgent:
                         self._registry_details,
                         signals=tool_signals,
                         activity=tool_activity,
+                        evidence=tool_evidence or None,
                     )
                     for call in completion.tool_calls
                 ]
@@ -509,10 +544,18 @@ class RepoGuidingAgent:
         return self._finish_hints(request, digest, model_name, hints)
 
     async def _route_deterministic(
-        self, request: RoutingRequest, entries: tuple[RepoEntry, ...], digest: str, reason: str
+        self,
+        request: RoutingRequest,
+        entries: tuple[RepoEntry, ...],
+        digest: str,
+        reason: str,
+        evidence: Mapping[str, Mapping[str, TableEvidence]] | None = None,
     ) -> RoutingResult:
         """Deterministic fallback and no-LLM path. Always available, always auditable."""
-        result = rank_services(request, entries)
+        if evidence is None:
+            _, _, live_evidence = await self._live_tool_data(request.tenant_id, entries)
+            evidence = live_evidence or None
+        result = rank_services(request, entries, evidence)
         top = result.hints[0].repo_root if result.hints else "-"
         logger.info(
             "routing completed tenant_id=%s frame_id=%s hints=%d top=%s digest=%s "
@@ -536,13 +579,15 @@ class RepoGuidingAgent:
         tenant_id: str,
         hints: tuple[RepoHint, ...],
         signals: Mapping[str, DatasourceRouteSignals] | None = None,
+        evidence: Mapping[str, Mapping[str, TableEvidence]] | None = None,
     ) -> tuple[ScopeHint, ...]:
         """Resolve repo hints to gateway datasource hints.
 
         Order follows repo rank; live signals reorder consult priority without
         narrowing: verified datasources lead, hot breaks ties within equal
         standing, and every hinted datasource stays in the list. Reasons carry
-        the firing signals so the agent can explain the order.
+        the firing signals so the agent can explain the order. Evidence adds
+        meta tokens (rows, counts-guarded, refused) without narrowing.
         """
         if not hints:
             return ()
@@ -562,6 +607,36 @@ class RepoGuidingAgent:
                     reasons.append("verified")
                 if signal.hot:
                     reasons.append("hot")
+                table_map = evidence.get(datasource_id) if evidence else None
+                if table_map and entry.owns:
+                    hits = 0
+                    guarded = False
+                    refused = False
+                    for noun in entry.owns:
+                        head = noun.split(":", 1)[0].strip()
+                        if not head:
+                            continue
+                        if "." in head:
+                            schema, _, table = head.partition(".")
+                            found = evidence_for_table(
+                                table_map, schema.strip() or None, table.strip()
+                            )
+                        else:
+                            found = evidence_for_table(table_map, None, head)
+                        if found is None:
+                            continue
+                        if found.outcome == "refused":
+                            refused = True
+                        elif found.outcome in ("guarded", "timeout"):
+                            guarded = True
+                        elif found.row_count is not None and found.row_count > 0:
+                            hits += 1
+                    if hits:
+                        reasons.append("rows")
+                    if guarded:
+                        reasons.append("counts-guarded")
+                    if refused:
+                        reasons.append("refused")
                 ordered.append(
                     (
                         (
@@ -593,6 +668,9 @@ def build_repo_guiding_agent(
     route_map_cache: RouteMapCachePort | None = None,
     registry_details: tuple[RepositoryDetails, ...] = (),
     provider: str = "",
+    signals: DatasourceSignalsPort | None = None,
+    snapshots: SnapshotRowReader | None = None,
+    evidence: TableEvidencePort | None = None,
 ) -> RepoGuidingAgent:
     """Build the router over an inventory port, with an optional LLM judge."""
     agent = RepoGuidingAgent(
@@ -601,6 +679,9 @@ def build_repo_guiding_agent(
         route_map_cache=route_map_cache,
         registry_details=registry_details,
         provider=provider,
+        signals=signals,
+        snapshots=snapshots,
+        evidence=evidence,
     )
     logger.info("repo guiding agent built llm=%s", "on" if llm is not None else "off")
     return agent

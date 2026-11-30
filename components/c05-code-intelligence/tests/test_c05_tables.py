@@ -252,5 +252,5 @@ def writes() -> str:
 
 def test_service_implements_port() -> None:
     """The builder exposes table linking as a port."""
-    _, _, _, links, _ = build_code_intelligence_services()
+    _, _, _, links, _, _ = build_code_intelligence_services()
     assert isinstance(links, CodeTableLinkPort)

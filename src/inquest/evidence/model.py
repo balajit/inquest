@@ -14,6 +14,7 @@ from typing import Protocol, runtime_checkable
 from pydantic import BaseModel, ConfigDict, Field
 
 from inquest.routing.model import ScopeHint
+from inquest.runtime.config_store import ConfigDiff
 
 
 class EvidenceSource(StrEnum):
@@ -22,6 +23,7 @@ class EvidenceSource(StrEnum):
     CODE = "code"
     TABLE = "table"
     CATALOG = "catalog"
+    CONFIG = "config"
     LOG = "log"
     ROW = "row"
 
@@ -40,7 +42,11 @@ class EvidenceRow(BaseModel):
 
 
 class MissedSource(BaseModel):
-    """One provider family that yielded nothing, with the reason attached."""
+    """One provider family that yielded nothing, or a limitation on what it yielded.
+
+    `partial` is a limitation marker, not an absence: rows were served but a
+    pull postdated the incident timestamp, so currency is unproven.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -48,7 +54,8 @@ class MissedSource(BaseModel):
     datasource_id: str = Field(default="", description="Datasource scoped out, if any.")
     reason: str = Field(
         default="empty",
-        description="Closed vocab: empty, ungranted:<grant-reason>, unconfigured, truncated.",
+        description="Closed vocab: empty, ungranted:<grant-reason>, unconfigured, "
+        "truncated, partial (rows served but stale).",
     )
 
 
@@ -72,7 +79,12 @@ class EvidenceRequest(BaseModel):
 
 
 class EvidenceResult(BaseModel):
-    """Ranked rows plus the misses. Empty rows are valid; absence is not failure."""
+    """Ranked rows plus the misses, plus the config diff when computed.
+
+    The compiler reads entries plus misses and ignores the diff; the loop
+    hands the diff to the classifier. A missing diff means no golden, no
+    store, or no configs — never an error.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -84,6 +96,9 @@ class EvidenceResult(BaseModel):
     )
     misses: tuple[MissedSource, ...] = Field(
         default=(), description="Per-family absence reasons, in consult order."
+    )
+    config_diff: ConfigDiff | None = Field(
+        default=None, description="Golden-vs-current config flips, if computed."
     )
 
     @property

@@ -614,10 +614,15 @@ def test_structure_only_refresh_preserves_last_good_counts(
     assert stored.outcomes == {}
 
 
-def test_unchanged_fingerprint_serves_stored_signals(
+def test_unchanged_fingerprint_folds_fresh_signals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Same fingerprint on rescan touches checked_at and serves stored signals."""
+    """Same fingerprint serves stored counts but folds fresh outcomes.
+
+    A structurally-unchanged rescan whose live read is clean clears the
+    stale guard from both the served result and the persisted snapshot
+    instead of serving it stale forever.
+    """
     now = datetime.now(UTC)
     store = InMemoryCatalogStore([_stored_with_signals(now)])
     service = _service(store=store)
@@ -625,8 +630,14 @@ def test_unchanged_fingerprint_serves_stored_signals(
     result = asyncio.run(service.capture(_request(force_refresh=True)))
     assert result.from_snapshot is True
     assert result.counts == {"orders": 7}
-    assert result.outcomes == {"orders": TableOutcome.GUARDED}
-    assert result.missing_fk_targets == ("ghost.ref",)
+    assert result.outcomes == {}
+    assert result.missing_fk_targets == ()
+    assert result.failures == ()
+    stored = store.get("t", "shop")
+    assert stored is not None
+    assert stored.counts == {"orders": 7}
+    assert stored.outcomes == {}
+    assert stored.missing_fk_targets == ()
 
 
 def test_store_round_trip_with_count_signals_sqlite() -> None:

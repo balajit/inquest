@@ -18,7 +18,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
 import sqlalchemy as sa
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.dialects import sqlite
 
 from inquest.code_intel.catalog import grant_resource_forms
@@ -51,16 +51,33 @@ class PlanReason(StrEnum):
     FK_JOIN = "fk_join"
     RECENCY = "recency"
     EXISTENCE = "existence"
+    WINDOW = "window"
+    MAX_EFFECTIVE = "max_effective"
+    MAX_LEVEL = "max_level"
 
 
 class PlannedFilter(BaseModel):
-    """One equality predicate. Values are scalars only, never interpolated."""
+    """One bound predicate. Tuple values only ride in/between, never scalars."""
 
     model_config = ConfigDict(frozen=True)
 
     column: str = Field(min_length=1, description="Allowlisted column name.")
-    op: Literal["eq"] = Field(default="eq", description="Only equality in v1.")
-    value: str | int | float | bool | None = Field(description="Bound value.")
+    op: Literal["eq", "gte", "lte", "gt", "lt", "in", "between"] = Field(
+        default="eq", description="Comparison shape; in/between take tuples."
+    )
+    value: str | int | float | bool | None | tuple[str | int | float | bool, ...] = Field(
+        description="Bound value; tuple only with in/between."
+    )
+
+    @model_validator(mode="after")
+    def _check_shape(self) -> PlannedFilter:
+        """Pair multi-value ops with non-empty tuples, scalars with scalars."""
+        multi = isinstance(self.value, tuple)
+        if self.op in ("in", "between") and (not multi or not self.value):
+            raise ValueError(f"op {self.op} requires a non-empty tuple value")
+        if self.op not in ("in", "between") and multi:
+            raise ValueError(f"op {self.op} takes a scalar value, not a tuple")
+        return self
 
 
 class PlannedJoin(BaseModel):
@@ -89,8 +106,14 @@ class PlannedQuery(BaseModel):
 
     @property
     def params(self) -> tuple[str | int | float | bool | None, ...]:
-        """Bound values in filter order. Never logged, never stored."""
-        return tuple(f.value for f in self.filters)
+        """Bound values in filter order, tuples flattened. Never logged, never stored."""
+        flattened: list[str | int | float | bool | None] = []
+        for filtr in self.filters:
+            if isinstance(filtr.value, tuple):
+                flattened.extend(filtr.value)
+            else:
+                flattened.append(filtr.value)
+        return tuple(flattened)
 
     @property
     def tables(self) -> tuple[str, ...]:
@@ -120,6 +143,11 @@ class DiagnosticQuestion(BaseModel):
         default=(), description="Code-to-table edges with certainty."
     )
     row_limit: int = Field(default=100, ge=1, description="Row ceiling per query.")
+    as_of: datetime | None = Field(
+        default=None,
+        description="Dormant incident timestamp. Validated in ask; no flashback yet, "
+        "so any set value marks the pull partial instead of time-traveling.",
+    )
 
 
 class PlannedQueryError(ValueError):
@@ -265,6 +293,67 @@ def _is_numeric_term(term: str) -> bool:
         return False
 
 
+_DATE_TERM_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?$")
+
+_COMPARISON_PREFIXES: tuple[tuple[str, Literal["gte", "lte", "gt", "lt"]], ...] = (
+    (">=", "gte"),
+    ("<=", "lte"),
+    (">", "gt"),
+    ("<", "lt"),
+)
+
+_COLUMN_TERM_RE = re.compile(r"[A-Za-z_][\w$]*")
+
+_DATE_TYPE_HINTS = ("date", "time", "timestamp")
+
+_START_HINTS = ("start", "begin", "from", "efftv", "efctv", "effective", "since", "validfrom")
+
+_END_HINTS = ("end", "ended", "expire", "expires", "expiry", "until", "to", "validto")
+
+_LEVEL_HINTS = ("level", "lvl", "hierarchy", "depth")
+
+
+def _is_date_term(term: str) -> bool:
+    """ISO date or datetime terms anchor temporal plans; nothing else does."""
+    return _DATE_TERM_RE.match(term) is not None
+
+
+def _coerce_scalar(text: str) -> str | int:
+    """Integers bind as ints so PK types line up; everything else stays text."""
+    try:
+        return int(text)
+    except ValueError:
+        return text
+
+
+def _split_column(term: str) -> tuple[str | None, str]:
+    """Split an explicit col:expr term; bare terms return (None, term)."""
+    head, sep, tail = term.partition(":")
+    if sep and tail and _COLUMN_TERM_RE.fullmatch(head):
+        return head, tail
+    return None, term
+
+
+def _comparison_filter(column: str, expr: str) -> PlannedFilter | None:
+    """Range, comparison, and list syntax over one resolved column."""
+    if ".." in expr:
+        low, _, high = expr.partition("..")
+        if not low or not high:
+            return None
+        return PlannedFilter(
+            column=column, op="between", value=(_coerce_scalar(low), _coerce_scalar(high))
+        )
+    for prefix, op in _COMPARISON_PREFIXES:
+        if expr.startswith(prefix) and len(expr) > len(prefix):
+            return PlannedFilter(column=column, op=op, value=_coerce_scalar(expr[len(prefix) :]))
+    if "," in expr:
+        values = tuple(_coerce_scalar(part) for part in expr.split(",") if part)
+        if not values:
+            return None
+        return PlannedFilter(column=column, op="in", value=values)
+    return PlannedFilter(column=column, op="eq", value=_coerce_scalar(expr))
+
+
 def _columns_for(schema: TableSchema, cap: int = 12) -> tuple[str, ...]:
     """Projected columns: declared order, capped for snippet discipline."""
     return tuple(column.name for column in schema.columns[:cap]) or (schema.table_ref.table_name,)
@@ -308,13 +397,51 @@ def build_statement(query: PlannedQuery, catalog: dict[str, TableSchema]) -> sa.
     for join in query.joins:
         other = tables[join.table]
         statement = statement.join(other, base.c[join.left_column] == other.c[join.right_column])
-    for filtr in query.filters:
-        statement = statement.where(base.c[filtr.column] == filtr.value)
+    if query.kind is PlanReason.WINDOW:
+        statement = _apply_window(statement, base, query)
+    else:
+        for filtr in query.filters:
+            col = base.c[filtr.column]
+            if filtr.op == "eq":
+                statement = statement.where(col == filtr.value)
+            elif filtr.op == "gte":
+                statement = statement.where(col >= filtr.value)
+            elif filtr.op == "lte":
+                statement = statement.where(col <= filtr.value)
+            elif filtr.op == "gt":
+                statement = statement.where(col > filtr.value)
+            elif filtr.op == "lt":
+                statement = statement.where(col < filtr.value)
+            elif filtr.op == "in":
+                values = filtr.value if isinstance(filtr.value, tuple) else (filtr.value,)
+                statement = statement.where(col.in_(values))
+            elif filtr.op == "between" and isinstance(filtr.value, tuple) and len(filtr.value) == 2:
+                statement = statement.where(col.between(filtr.value[0], filtr.value[1]))
+            else:
+                raise PlannedQueryError(f"unrenderable filter op: {filtr.op}")
     for column in query.order_by:
         if column in base.c:
             expression = base.c[column]
             statement = statement.order_by(expression.desc() if query.order_desc else expression)
     return statement.limit(query.limit)
+
+
+def _apply_window(statement: sa.Select[Any], base: sa.Table, query: PlannedQuery) -> sa.Select[Any]:
+    """Render the window shape: start <= t AND (end >= t OR end IS NULL).
+
+    The two carrier filters hold the same incident-time value; the OR arm is
+    structural, not a third filter, so it cannot drift from the window bounds.
+    """
+    if len(query.filters) != 2:
+        raise PlannedQueryError("malformed window plan: expected start and end filters")
+    start, end = query.filters
+    value = start.value
+    return statement.where(
+        sa.and_(
+            base.c[start.column] <= value,
+            sa.or_(base.c[end.column] >= value, base.c[end.column].is_(None)),
+        )
+    )
 
 
 def build_template(query: PlannedQuery, catalog: dict[str, TableSchema]) -> str:
@@ -374,6 +501,13 @@ def _candidate_tables(
     lowered_terms = [term.lower() for term in terms if term]
     if not lowered_terms:
         return []
+    date_terms = [term for term in terms if term and _is_date_term(term)]
+    match_terms = list(lowered_terms)
+    for term in lowered_terms:
+        head, sep, _ = term.partition(":")
+        if sep and head and head not in match_terms:
+            match_terms.append(head)
+    syntax_only = all(_has_syntax(term) or _is_date_term(term) for term in lowered_terms)
     ordered: list[TableSchema] = []
     seen: set[tuple[str, str]] = set()
     for operation in touchpoints:
@@ -389,43 +523,194 @@ def _candidate_tables(
         if key in seen:
             continue
         if lowered_terms and not any(
-            term in schema.table_ref.table_name.lower() for term in lowered_terms
+            term in schema.table_ref.table_name.lower() for term in match_terms
         ):
-            continue
+            if not (date_terms and _date_columns(schema)) and not syntax_only:
+                continue
         seen.add(key)
         ordered.append(schema)
-    lowered = lowered_terms
+    lowered = match_terms
     for schema in catalog:
         name = schema.table_ref.table_name
         key = (schema.table_ref.schema_name or "", name)
         if key in seen:
             continue
         haystack = f"{name} {' '.join(column.name for column in schema.columns)}".lower()
-        if any(term and term in haystack for term in lowered):
+        if any(term and term in haystack for term in lowered) or (
+            date_terms and _date_columns(schema)
+        ):
             seen.add(key)
             ordered.append(schema)
     return ordered
 
 
 def _filters_for(schema: TableSchema, terms: tuple[str, ...]) -> list[PlannedFilter]:
-    """Bind numeric terms to name-matched columns, else to a single-column PK."""
-    numeric = [term for term in terms if _is_numeric_term(term)]
-    if not numeric:
-        return []
-    lowered = [term.lower() for term in terms if not _is_numeric_term(term)]
+    """Bind plain numerics (legacy), then col:expr and bare syntax, in term order.
+
+    Legacy shape is preserved byte-for-byte for plain inputs: numeric terms bind
+    name-matched columns else the single-column PK. Date terms never become
+    filters; they anchor temporal plans at the plan level instead.
+    """
     columns = [column.name for column in schema.columns]
-    for column in columns:
-        if any(term and term in column.lower() for term in lowered):
-            try:
-                return [PlannedFilter(column=column, value=int(numeric[0]))]
-            except ValueError:
-                return [PlannedFilter(column=column, value=numeric[0])]
-    if len(schema.primary_key) == 1:
-        try:
+    lowered = {column.casefold(): column for column in columns}
+
+    def resolve_column(name: str | None, hints: list[str]) -> str | None:
+        if name is not None:
+            if name.casefold() in lowered:
+                return lowered[name.casefold()]
+            for column in columns:
+                if name.lower() in column.lower():
+                    return column
+            return None
+        for column in columns:
+            if any(hint and hint in column.lower() for hint in hints):
+                return column
+        return None
+
+    numeric = [term for term in terms if _is_numeric_term(term)]
+    if numeric:
+        plain_names = [
+            term.lower()
+            for term in terms
+            if not _is_numeric_term(term)
+            and not _is_date_term(term)
+            and ":" not in term
+            and not _has_syntax(term)
+        ]
+        column = resolve_column(None, plain_names)
+        if column is not None:
+            return [PlannedFilter(column=column, value=int(numeric[0]))]
+        if len(schema.primary_key) == 1:
             return [PlannedFilter(column=schema.primary_key[0], value=int(numeric[0]))]
-        except ValueError:
-            return [PlannedFilter(column=schema.primary_key[0], value=numeric[0])]
+        return []
+    for term in terms:
+        if not term or _is_date_term(term):
+            continue
+        column_name, expr = _split_column(term)
+        if column_name is not None:
+            column = resolve_column(column_name, [])
+            if column is None:
+                continue
+            if _has_syntax(expr):
+                filtr = _comparison_filter(column, expr)
+                if filtr is not None:
+                    return [filtr]
+                continue
+            return [PlannedFilter(column=column, value=_coerce_scalar(expr))]
+        if _has_syntax(term) and len(schema.primary_key) == 1:
+            filtr = _comparison_filter(schema.primary_key[0], term)
+            if filtr is not None:
+                return [filtr]
     return []
+
+
+def _has_syntax(term: str) -> bool:
+    """Range, comparison, or list syntax; plain and date terms return False."""
+    return (
+        ".." in term
+        or "," in term
+        or term[:2] in (">=", "<=")
+        or (len(term) > 1 and term[0] in (">", "<"))
+    )
+
+
+def _date_columns(schema: TableSchema) -> list[str]:
+    """Date-typed columns in declared order. Types, not names, decide."""
+    return [
+        column.name
+        for column in schema.columns
+        if any(hint in column.data_type.lower() for hint in _DATE_TYPE_HINTS)
+    ]
+
+
+def _role_column(names: list[str], hints: tuple[str, ...]) -> str | None:
+    """First column matching the hint set. Short hints match whole snake tokens
+    ("sender" never matches "end", "photo" never matches "to"); longer hints
+    also match anchored prefixes ("started_at" is a start, "ended_at" is an
+    end) and joined compounds ("effectivedate", "asof")."""
+    hint_set = set(hints)
+    for name in names:
+        tokens = name.casefold().split("_")
+        if hint_set.intersection(tokens):
+            return name
+        if any(len(hint) >= 4 and token.startswith(hint) for hint in hints for token in tokens):
+            return name
+        joined = "".join(tokens)
+        if any(len(hint) > 4 and hint in joined for hint in hints):
+            return name
+    return None
+
+
+def _temporal_anchors(
+    schema: TableSchema,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """(start, end, effective, level) columns by name heuristic, else Nones.
+
+    Effective falls back to the start column, then the first date column, so a
+    single effective-dated table still anchors. Level never falls back: without
+    a level-like column there is no winner to pick, and the MAX_LEVEL plan is
+    refused rather than guessed.
+    """
+    dated = _date_columns(schema)
+    if not dated:
+        return None, None, None, None
+    start = _role_column(dated, _START_HINTS)
+    end = _role_column(dated, _END_HINTS)
+    effective = _role_column(dated, ("efftv", "efctv", "effective", "asof")) or start or dated[0]
+    level = _role_column([column.name for column in schema.columns], _LEVEL_HINTS)
+    return start, end, effective, level
+
+
+def _temporal_plans(schema: TableSchema, date_term: str, row_limit: int) -> list[PlannedQuery]:
+    """Window, max-effective, and max-level plans off one incident-time term.
+
+    WINDOW fires on a start/end pair (open-ended rows included via the NULL
+    arm — without it the current rows triage usually wants are excluded).
+    MAX_EFFECTIVE fires on any effective anchor. MAX_LEVEL needs a level-like
+    column plus the anchor; without the level column the plan does not exist.
+    """
+    name = schema.table_ref.table_name
+    columns = _columns_for(schema)
+    start, end, effective, level = _temporal_anchors(schema)
+    plans: list[PlannedQuery] = []
+    if start is not None and end is not None:
+        plans.append(
+            PlannedQuery(
+                kind=PlanReason.WINDOW,
+                table=name,
+                columns=columns,
+                filters=(
+                    PlannedFilter(column=start, op="lte", value=date_term),
+                    PlannedFilter(column=end, op="gte", value=date_term),
+                ),
+                limit=min(row_limit, 100),
+            )
+        )
+    if effective is not None:
+        plans.append(
+            PlannedQuery(
+                kind=PlanReason.MAX_EFFECTIVE,
+                table=name,
+                columns=columns,
+                filters=(PlannedFilter(column=effective, op="lte", value=date_term),),
+                order_by=(effective,),
+                order_desc=True,
+                limit=1,
+            )
+        )
+    if level is not None and effective is not None:
+        plans.append(
+            PlannedQuery(
+                kind=PlanReason.MAX_LEVEL,
+                table=name,
+                columns=columns,
+                filters=(PlannedFilter(column=effective, op="lte", value=date_term),),
+                order_by=(level, effective),
+                order_desc=True,
+                limit=1,
+            )
+        )
+    return plans
 
 
 def plan_queries(
@@ -444,12 +729,24 @@ def plan_queries(
     )
     candidates = _candidate_tables(terms, touchpoints, catalog)
     index = _qualified_table_index(catalog)
+    date_terms = [term for term in terms if term and _is_date_term(term)]
+    anchor_term = date_terms[0] if date_terms else None
     plans: list[PlannedQuery] = []
     for schema in candidates:
         if len(plans) >= max_queries:
             break
         name = schema.table_ref.table_name
         columns = _columns_for(schema)
+        emitted = False
+        if anchor_term is not None:
+            temporal = _temporal_plans(schema, anchor_term, row_limit)
+            emitted = bool(temporal)
+            for plan in temporal:
+                if len(plans) >= max_queries:
+                    break
+                plans.append(plan)
+            if len(plans) >= max_queries:
+                break
         filters = _filters_for(schema, terms)
         if filters:
             plans.append(
@@ -484,7 +781,7 @@ def plan_queries(
             )
             plans.append(joined)
             break
-        if joined is None and len(plans) < max_queries:
+        if joined is None and not emitted and len(plans) < max_queries:
             order: tuple[str, ...] = schema.primary_key[:1]
             plans.append(
                 PlannedQuery(
@@ -531,6 +828,12 @@ class DiagnosticRow(BaseModel):
     snippet: str = Field(
         default="", description="Scalar columns rendered; full values by contract."
     )
+    evaluated_at: datetime | None = Field(
+        default=None, description="When this row was read; honesty marker, not data."
+    )
+    version: str | None = Field(
+        default=None, description="Row version marker when the dialect exposes one."
+    )
 
 
 class DiagnosticEvidence(BaseModel):
@@ -540,6 +843,10 @@ class DiagnosticEvidence(BaseModel):
 
     rows: tuple[DiagnosticRow, ...] = Field(default=())
     truncated: bool = Field(default=False, description="True when row or byte ceilings cut.")
+    partial: bool = Field(
+        default=False, description="True when no-flashback replay cannot prove currency."
+    )
+    note: str = Field(default="", description="Why partial; empty when observed.")
 
 
 def catalog_fingerprint(catalog: Sequence[TableSchema]) -> str:
@@ -646,6 +953,9 @@ class DiagnosticRunner:
 
         config = self._config
         limit = min(row_limit or config.row_limit, config.row_limit)
+        _check_as_of(question)
+        asked_at = datetime.now(UTC)
+        is_partial, partial_note = _partial_for(question, asked_at)
         logger.debug(
             "diagnostic ask requested tenant_id=%s datasource_ids=%s terms=%d verbatim=%s",
             question.tenant_id,
@@ -734,7 +1044,13 @@ class DiagnosticRunner:
                     question.tenant_id, query_id, datetime.now(UTC), fingerprint
                 )
                 rows, cut = _render_rows(
-                    result.rows, plan, source.datasource_id, limit, config.max_bytes
+                    result.rows,
+                    plan,
+                    source.datasource_id,
+                    limit,
+                    config.max_bytes,
+                    asked_at,
+                    _version_column(plan),
                 )
                 truncated = truncated or cut or result.truncated
                 gathered.extend(_dedupe_rows(rows, seen))
@@ -750,7 +1066,9 @@ class DiagnosticRunner:
             min(len(gathered), limit),
             truncated,
         )
-        return DiagnosticEvidence(rows=tuple(gathered[:limit]), truncated=truncated)
+        return DiagnosticEvidence(
+            rows=tuple(gathered[:limit]), truncated=truncated, partial=is_partial, note=partial_note
+        )
 
     def _gate_tables(
         self,
@@ -820,6 +1138,9 @@ class DiagnosticRunner:
         from inquest.foundation.mcp import McpExecutionError
 
         validate_select_only(verbatim_sql)
+        _check_as_of(question)
+        asked_at = datetime.now(UTC)
+        is_partial, partial_note = _partial_for(question, asked_at)
         tables = _tables_in_sql(verbatim_sql)
         if not tables:
             raise PlannedQueryError("verbatim SQL references no tables")
@@ -849,15 +1170,44 @@ class DiagnosticRunner:
                         datasource_id=source.datasource_id,
                         ref=tables[0],
                         snippet=str(exc),
+                        evaluated_at=asked_at,
                     )
                 )
                 continue
             rows, cut = _render_verbatim(
-                result.rows, source.datasource_id, tables[0], limit, self._config.max_bytes
+                result.rows,
+                source.datasource_id,
+                tables[0],
+                limit,
+                self._config.max_bytes,
+                asked_at,
             )
             truncated = truncated or cut or result.truncated
             gathered.extend(rows)
-        return DiagnosticEvidence(rows=tuple(gathered[:limit]), truncated=truncated)
+        return DiagnosticEvidence(
+            rows=tuple(gathered[:limit]), truncated=truncated, partial=is_partial, note=partial_note
+        )
+
+
+def _check_as_of(question: DiagnosticQuestion) -> None:
+    """Fail fast on unusable incident timestamps; flashback stays dormant."""
+    if question.as_of is None:
+        return
+    if question.as_of.tzinfo is None or question.as_of.utcoffset() is None:
+        raise PlannedQueryError("as_of must carry timezone info")
+    if question.as_of > datetime.now(UTC):
+        raise PlannedQueryError("as_of must not be in the future")
+
+
+def _partial_for(question: DiagnosticQuestion, asked_at: datetime) -> tuple[bool, str]:
+    """No flashback means an incident timestamp degrades to partial, never proof."""
+    if question.as_of is None:
+        return False, ""
+    return True, (
+        "no-flashback replay: rows evaluated at "
+        f"{asked_at.isoformat()}, incident time {question.as_of.isoformat()}; "
+        "re-run with flashback when available"
+    )
 
 
 def _tables_in_sql(sql: str) -> tuple[str, ...]:
@@ -870,12 +1220,26 @@ def _tables_in_sql(sql: str) -> tuple[str, ...]:
     return tuple(ordered)
 
 
+def _version_column(plan: PlannedQuery) -> str | None:
+    """Anchor column whose row value versions the observation.
+
+    Single-anchor top-1 plans (max-effective, max-level) version on the anchor;
+    windows span two bounds with no single version, so they carry only the
+    read timestamp.
+    """
+    if plan.kind in (PlanReason.MAX_EFFECTIVE, PlanReason.MAX_LEVEL) and plan.filters:
+        return plan.filters[0].column
+    return None
+
+
 def _render_rows(
     rows: Sequence[dict[str, str | int | float | bool | None]],
     plan: PlannedQuery,
     datasource_id: str,
     limit: int,
     max_bytes: int,
+    evaluated_at: datetime,
+    version_column: str | None = None,
 ) -> tuple[list[DiagnosticRow], bool]:
     """Map MCP rows onto diagnostic rows. Full values by contract."""
     import json as _json
@@ -890,12 +1254,27 @@ def _render_rows(
                 break
         ref = f"{plan.table}:{pk}" if pk else plan.table
         snippet = ", ".join(f"{key}={value}" for key, value in entry.items())
-        rendered.append(DiagnosticRow(datasource_id=datasource_id, ref=ref, snippet=snippet))
-    payload = _json.dumps([row.model_dump() for row in rendered]).encode("utf-8")
+        snippet = f"{snippet}, evaluated_at={evaluated_at.isoformat()}"
+        version: str | None = None
+        if version_column is not None:
+            marker = entry.get(version_column)
+            if marker is not None:
+                version = str(marker)
+                snippet = f"{snippet}, version={version}"
+        rendered.append(
+            DiagnosticRow(
+                datasource_id=datasource_id,
+                ref=ref,
+                snippet=snippet,
+                evaluated_at=evaluated_at,
+                version=version,
+            )
+        )
+    payload = _json.dumps([row.model_dump(mode="json") for row in rendered]).encode("utf-8")
     truncated = len(rows) > limit
     while len(payload) > max_bytes and rendered:
         rendered.pop()
-        payload = _json.dumps([row.model_dump() for row in rendered]).encode("utf-8")
+        payload = _json.dumps([row.model_dump(mode="json") for row in rendered]).encode("utf-8")
         truncated = True
     return rendered, truncated
 
@@ -906,22 +1285,25 @@ def _render_verbatim(
     table: str,
     limit: int,
     max_bytes: int,
+    evaluated_at: datetime,
 ) -> tuple[list[DiagnosticRow], bool]:
-    """Map verbatim rows onto diagnostic rows keyed by the referenced table."""
+    """Map verbatim rows keyed by the referenced table."""
     import json as _json
 
     rendered = [
         DiagnosticRow(
             datasource_id=datasource_id,
             ref=table,
-            snippet=", ".join(f"{key}={value}" for key, value in entry.items()),
+            snippet=f"{', '.join(f'{key}={value}' for key, value in entry.items())}, "
+            f"evaluated_at={evaluated_at.isoformat()}",
+            evaluated_at=evaluated_at,
         )
         for entry in rows[:limit]
     ]
-    payload = _json.dumps([row.model_dump() for row in rendered]).encode("utf-8")
+    payload = _json.dumps([row.model_dump(mode="json") for row in rendered]).encode("utf-8")
     truncated = len(rows) > limit
     while len(payload) > max_bytes and rendered:
         rendered.pop()
-        payload = _json.dumps([row.model_dump() for row in rendered]).encode("utf-8")
+        payload = _json.dumps([row.model_dump(mode="json") for row in rendered]).encode("utf-8")
         truncated = True
     return rendered, truncated

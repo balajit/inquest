@@ -170,10 +170,79 @@ def _reclaim_partial(dest: Path) -> None:
         logger.warning("clone reclaim failed dest-set=%s", bool(dest), exc_info=True)
 
 
+def _normalize_origin(url: str) -> str:
+    """Scheme/case-insensitive origin key. github.com paths fold to lowercase.
+
+    Provider identity for GitHub is case-insensitive (org and repo names are
+    not case-distinct), so `Org/Repo` and `org/repo` must compare equal even
+    though the stored origin was lowercased at first clone. Other hosts keep
+    path case since case-sensitivity there is unconfirmed.
+    """
+    text = url.strip()
+    for scheme in ("https://", "http://", "git://", "ssh://"):
+        if text.lower().startswith(scheme):
+            text = text[len(scheme) :]
+            break
+    if "@" in text.split("/", 1)[0]:
+        text = text.split("@", 1)[1]
+    text = text.rstrip("/")
+    if text.endswith(".git"):
+        text = text[: -len(".git")]
+    host, _, path = text.partition("/")
+    host = host.lower()
+    if host == "github.com":
+        path = path.lower()
+    return f"{host}/{path}"
+
+
 def _origin_matches(dest: Path, remote_url: str) -> bool:
-    """True when the existing checkout already tracks this remote."""
+    """True when the existing checkout already tracks this remote.
+
+    Compares the exact stored origin first, then a normalized form so a
+    display-case variant of the same GitHub remote (`Org/Repo` vs the
+    lowercased origin recorded at first clone) still resolves to a refresh
+    instead of a spurious "destination is not an empty checkout" failure.
+    """
     result = _run_git(["-C", str(dest), "config", "--get", "remote.origin.url"], 15.0)
-    return result.returncode == 0 and result.stdout.strip() == remote_url
+    if result.returncode != 0:
+        return False
+    stored = result.stdout.strip()
+    if stored == remote_url:
+        return True
+    return _normalize_origin(stored) == _normalize_origin(remote_url)
+
+
+def _scrub_persisted_auth(dest: Path) -> None:
+    """Remove any auth header `-c` flags wrote into the checkout's local config.
+
+    `git clone -c http.extraHeader=...` persists that setting into the new
+    repo's `.git/config` despite the per-call intent (see `_auth_config`),
+    so every later `fetch -c http.extraHeader=...` on that checkout sends
+    the header twice and GitHub rejects it with a 400. Best-effort and
+    idempotent: a checkout with no persisted header is left untouched.
+    """
+    _run_git(["-C", str(dest), "config", "--local", "--unset-all", "http.extraHeader"], 15.0)
+
+
+def _remote_head_sha(
+    dest: Path, branch: str | None, token: SecretStr | None, timeout_s: float
+) -> str | None:
+    """Remote HEAD sha via `ls-remote`. None when it cannot be determined."""
+    ref = f"refs/heads/{branch}" if branch else "HEAD"
+    args = ["-C", str(dest), *_auth_config(token), "ls-remote", "origin", ref]
+    result = _run_git(args, min(timeout_s, 15.0))
+    if result.returncode != 0:
+        return None
+    fields = result.stdout.strip().splitlines()[0].split() if result.stdout.strip() else []
+    return fields[0] if fields else None
+
+
+def _local_head_sha(dest: Path, timeout_s: float) -> str | None:
+    """Local HEAD sha. None when it cannot be read; never raises."""
+    try:
+        return _revision(dest, min(timeout_s, 15.0))
+    except CloneError:
+        return None
 
 
 def _checkout_broken(dest: Path) -> bool:
@@ -281,10 +350,14 @@ class GitCliCloner:
         if not remote_url.strip():
             raise CloneFailed("remote URL is blank")
         if dest.exists() and (dest / ".git").is_dir() and _origin_matches(dest, remote_url):
+            _scrub_persisted_auth(dest)
             if _checkout_broken(dest):
                 logger.warning("repo checkout broken, recloning dest-set=%s", bool(dest))
                 _reclaim_tree(dest)
             else:
+                skip = self._skip_if_unchanged(dest, branch, token, timeout_s)
+                if skip is not None:
+                    return skip
                 return self._refresh(dest, branch, token, timeout_s)
         if dest.exists() and not (dest / ".git").is_dir():
             _reclaim_partial(dest)
@@ -303,10 +376,27 @@ class GitCliCloner:
         except OSError as exc:
             _reclaim_partial(tmp_dest)
             raise CloneFailed(f"clone publish failed: {dest.name}") from exc
+        _scrub_persisted_auth(dest)
         resolved = branch or _default_branch(dest, timeout_s)
         sha = _revision(dest, timeout_s)
         logger.info("repo cloned dest-set=%s branch=%s", bool(dest), resolved)
         return CloneResult(dest=dest, revision_sha=sha, branch=resolved)
+
+    def _skip_if_unchanged(
+        self, dest: Path, branch: str | None, token: SecretStr | None, timeout_s: float
+    ) -> CloneResult | None:
+        """Reuse the checkout as-is when remote and local HEAD already match.
+
+        Best-effort and fails open: any unreadable sha falls through to the
+        normal fetch-reset refresh, which stays correct either way.
+        """
+        remote_sha = _remote_head_sha(dest, branch, token, timeout_s)
+        local_sha = _local_head_sha(dest, timeout_s)
+        if remote_sha is None or local_sha is None or remote_sha != local_sha:
+            return None
+        resolved = branch or _default_branch(dest, timeout_s)
+        logger.info("repo checkout reused dest-set=%s branch=%s", bool(dest), resolved)
+        return CloneResult(dest=dest, revision_sha=local_sha, branch=resolved)
 
     def _refresh(
         self, dest: Path, branch: str | None, token: SecretStr | None, timeout_s: float

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from inquest.profiles import (
     DispatchIntent,
     DispatchTarget,
@@ -22,8 +24,10 @@ from tests.doubles import (
     PresetAdvisories,
     PresetProfiles,
     RecordingDispatch,
+    ScriptedConfigSnapshots,
     ScriptedProbePort,
     assert_advisory_port_contract,
+    assert_config_snapshot_port_contract,
     assert_dispatch_port_contract,
     assert_grant_port_contract,
     assert_probe_port_contract,
@@ -91,3 +95,26 @@ def test_advisory_port_contract() -> None:
     """Service and preset fake attach and list in order."""
     assert_advisory_port_contract(lambda: (AdvisoryService(_active_profiles()), "t", "checkout"))
     assert_advisory_port_contract(lambda: (PresetAdvisories(_active_profiles()), "t", "checkout"))
+
+
+def test_config_snapshot_port_contract() -> None:
+    """Real store and scripted fake share capture/get/diff/promote semantics."""
+    from inquest.foundation.persistence import DatabaseName, EnginePool, InvestigationsBase
+    from inquest.runtime.persistence.stores import DbConfigSnapshotStore
+
+    assert_config_snapshot_port_contract(ScriptedConfigSnapshots)
+
+    pool = EnginePool(
+        metadata_dsn="sqlite+aiosqlite:///:memory:",
+        investigations_dsn="sqlite+aiosqlite:///:memory:",
+    )
+
+    async def _setup() -> None:
+        async with pool.engine(DatabaseName.INVESTIGATIONS).begin() as conn:
+            await conn.run_sync(InvestigationsBase.metadata.create_all)
+
+    asyncio.run(_setup())
+    try:
+        assert_config_snapshot_port_contract(lambda: DbConfigSnapshotStore(pool))
+    finally:
+        asyncio.run(pool.dispose())

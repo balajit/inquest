@@ -54,7 +54,7 @@ def assemble_graph(
     documents: list[CodeFactsDocument], symbols: list[CodeSymbol], facts: CodeFactsResult
 ) -> CodeGraphResult:
     """Assemble through the service, mirroring production composition."""
-    _, _, graph, _, _ = build_code_intelligence_services()
+    _, _, graph, _, _, _ = build_code_intelligence_services()
     _ = documents
     return graph.assemble(
         CodeGraphRequest(
@@ -121,13 +121,13 @@ def test_duplicate_facts_emit_one_edge() -> None:
     facts = resolve_facts(documents, symbols, scope)
     (call,) = facts.calls
     request = CodeGraphRequest(scope=scope, symbols=symbols, calls=[call, call], accesses=[])
-    _, _, graph, _, _ = build_code_intelligence_services()
+    _, _, graph, _, _, _ = build_code_intelligence_services()
     assert len(graph.assemble(request).edges) == 1
 
 
 def test_service_implements_port() -> None:
     """The builder exposes graph assembly as a port."""
-    _, _, graph, _, _ = build_code_intelligence_services()
+    _, _, graph, _, _, _ = build_code_intelligence_services()
     assert isinstance(graph, CodeGraphPort)
 
 
@@ -170,7 +170,7 @@ def test_sidecar_adds_external_names() -> None:
             )
         ],
     )
-    _, _, graph, _, _ = build_code_intelligence_services()
+    _, _, graph, _, _, _ = build_code_intelligence_services()
     result = graph.assemble(
         CodeGraphRequest(
             scope=scope, symbols=symbols, calls=facts.calls, accesses=[], sidecars=[sidecar]
@@ -205,7 +205,7 @@ def test_sidecar_conflict_keeps_parsed() -> None:
         ],
         edges=[],
     )
-    _, _, graph, _, _ = build_code_intelligence_services()
+    _, _, graph, _, _, _ = build_code_intelligence_services()
     result = graph.assemble(
         CodeGraphRequest(
             scope=scope, symbols=symbols, calls=facts.calls, accesses=[], sidecars=[sidecar]
@@ -223,7 +223,7 @@ def test_sidecar_scope_mismatch_fails_closed() -> None:
         symbols=[],
         edges=[],
     )
-    _, _, graph, _, _ = build_code_intelligence_services()
+    _, _, graph, _, _, _ = build_code_intelligence_services()
     with pytest.raises(ValueError, match="sidecar scope"):
         graph.assemble(
             CodeGraphRequest(
@@ -260,7 +260,7 @@ def test_sidecar_containment_is_derived_not_shipped() -> None:
             )
         ],
     )
-    _, _, graph, _, _ = build_code_intelligence_services()
+    _, _, graph, _, _, _ = build_code_intelligence_services()
     result = graph.assemble(
         CodeGraphRequest(
             scope=scope, symbols=symbols, calls=facts.calls, accesses=[], sidecars=[sidecar]

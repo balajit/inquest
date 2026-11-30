@@ -17,7 +17,7 @@ ranked hits, graphs, and code-to-table links.
 - **Ships-as:** library. No routes, no persistence, no outbound clients.
 - **Interfaces:** `interface.py` gains one port per build step
   (`CodeSearchPort`, `CodeFactsPort`, `CodeGraphPort`,
-  `CodeTableLinkPort`, `CodeTraversalPort`). Requests and results
+  `CodeTableLinkPort`, `CodeTraversalPort`, `CodeBranchPort`). Requests and results
   are never shared across ports.
 
 ## Physical mapping
@@ -25,7 +25,8 @@ ranked hits, graphs, and code-to-table links.
 Production code lives under `src/inquest/code_intel/` (navigation only;
 this component owns it per the manifest's `core_package`). Generic pipeline
 modules sit at that level; language specifics live in `java/` and `python/`
-subdirectories, each with `grammar.py`, `symbols.py`, and `facts.py`.
+subdirectories, each with `grammar.py`, `symbols.py`, and `facts.py`
+(`java/` also carries `branches.py` for branch-condition extraction).
 This directory holds the contract surface: `README.md`, `manifest.py`,
 `interface.py`, `config.py`, and `tests/`.
 

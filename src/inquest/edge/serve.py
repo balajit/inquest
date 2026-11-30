@@ -105,6 +105,7 @@ def create_dev_app() -> FastAPI:
     from inquest.runtime.checkout import read_checkout
     from inquest.runtime.elastic import build_caller
     from inquest.runtime.services import (
+        build_config_snapshot_store,
         build_db_database_catalog_service,
         build_elastic_log_search_service,
     )
@@ -134,6 +135,7 @@ def create_dev_app() -> FastAPI:
         ("code.read", repo_ref),
         ("log.read", log_index),
         ("db.read", table_datasource),
+        ("config.read", repo_ref),
     ):
         grants.issue(
             Grant(
@@ -176,6 +178,7 @@ def create_dev_app() -> FastAPI:
             scope=RevisionScope(repo_ref=repo_ref, revision="dev"),
             table_datasource_id=table_datasource,
             log_index=log_index,
+            config=build_config_snapshot_store(pool),
         )
     )
     services = EdgeServices(
@@ -256,6 +259,7 @@ def create_dev_app() -> FastAPI:
         signals=DbSignalsStore(pool),
         verifier=_datasource_store,
         retention_days=operator_config.stats_retention_days,
+        configs=build_config_snapshot_store(pool),
     )
     app.state.poller_deps = poller_deps
 
@@ -263,10 +267,15 @@ def create_dev_app() -> FastAPI:
     async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
         poller_task: asyncio.Task[None] | None = None
         try:
-            from inquest.foundation.persistence.migration import upgrade_chains_to_head
+            from inquest.foundation.persistence.migration import (
+                describe_drift,
+                upgrade_chains_to_head,
+            )
 
             os.environ["INQUEST_PERSISTENCE_METADATA_DSN"] = metadata_dsn
             os.environ["INQUEST_PERSISTENCE_INVESTIGATIONS_DSN"] = investigations_dsn
+            for line in await describe_drift(pool):
+                logger.warning("database drift detected drift=%s", line)
             await asyncio.to_thread(upgrade_chains_to_head)
             for name, base in (
                 (DatabaseName.METADATA, MetadataBase),
@@ -275,8 +284,15 @@ def create_dev_app() -> FastAPI:
                 async with pool.engine(name).begin() as conn:
                     await conn.run_sync(base.metadata.create_all)
         except Exception as exc:
+            from inquest.foundation.persistence.migration import describe_drift as _describe_drift
+
+            drift = "; ".join(await _describe_drift(pool))
             raise RuntimeError(
-                f"backend boot failed: {type(exc).__name__}: {exc} (hint: run bin/dev-up first)"
+                f"backend boot failed: {type(exc).__name__}: {exc} "
+                f"(hint: run bin/dev-up first; drift: {drift or 'none detected'}; "
+                f"if tables already match the models, verify then stamp the "
+                f"applied revision, never stamp past migrations that create "
+                f"missing tables)"
             ) from exc
         try:
             from inquest.operator.org_capture import sweep_ephemeral_checkouts

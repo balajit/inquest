@@ -34,6 +34,12 @@ from inquest.foundation.telemetry import timed, traced
 from inquest.profiles.grants import GrantPort
 from inquest.routing.model import ScopeHint
 from inquest.runtime.checkout import CheckoutCorpus
+from inquest.runtime.config_store import (
+    ConfigDiff,
+    ConfigSnapshotError,
+    ConfigSnapshotPort,
+    build_snapshot,
+)
 from inquest.runtime.db import (
     DatabaseCatalogPort,
     DatabaseCatalogRequest,
@@ -48,6 +54,7 @@ logger = get_logger(__name__)
 
 _PROVIDER_ERRORS = (
     ResiliencyError,
+    ConfigSnapshotError,
     DatasourceError,
     DatasourceRefusedError,
     LogSearchError,
@@ -69,6 +76,7 @@ class GatewayProviders:
     catalog: DatabaseCatalogPort
     corpus: CheckoutCorpus
     scope: RevisionScope
+    config: ConfigSnapshotPort | None = None
     table_datasource_id: str = "default"
     log_index: str = "app"
     catalog_sources: tuple[DatasourceRef, ...] = ()
@@ -367,6 +375,90 @@ class FannedOutEvidenceGateway:
             return [], MissedSource(source=EvidenceSource.CATALOG, reason="empty"), truncated
         return rows, None, truncated
 
+    @traced("evidence.config.collect")
+    @timed("evidence.config.collect")
+    async def _collect_config(
+        self, request: EvidenceRequest
+    ) -> tuple[list[EvidenceRow], MissedSource | None, bool]:
+        """Serve merged config entries keyed by path. Per-row grants gate values.
+
+        Capture-on-read: the checkout corpus merges through the snapshot
+        store first, so every pull diffs against a persisted capture instead
+        of re-deriving the baseline. Store write failures map to misses, and
+        a missing store maps to unconfigured; the pull never errors here.
+        """
+        providers = self._providers
+        scope = providers.scope.repo_ref
+        if request.datasource_ids is not None and scope not in set(request.datasource_ids):
+            return [], MissedSource(source=EvidenceSource.CONFIG, reason="empty"), False
+        store = providers.config
+        if store is None:
+            return [], MissedSource(source=EvidenceSource.CONFIG, reason="unconfigured"), False
+        if not providers.corpus.configs:
+            return [], MissedSource(source=EvidenceSource.CONFIG, reason="empty"), False
+        try:
+            stored = await store.acapture(request.tenant_id, scope, providers.corpus.configs)
+        except _PROVIDER_ERRORS as exc:
+            logger.warning(
+                "evidence config failed tenant_id=%s kind=%s",
+                request.tenant_id,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            return [], _miss_for(EvidenceSource.CONFIG, exc, scope), False
+        entries = [
+            entry
+            for entry in stored.entries
+            if _keeps(f"{entry.source_path}:{entry.key}", entry.value, request.query)
+        ]
+        if not entries:
+            return [], MissedSource(source=EvidenceSource.CONFIG, reason="empty"), False
+        allowed: list[EvidenceRow] = []
+        refused: list[str] = []
+        refused_reason = ""
+        for entry in entries:
+            verdict = providers.grants.check(request.tenant_id, "config.read", scope, entry.key)
+            if verdict.allow:
+                allowed.append(
+                    EvidenceRow(
+                        tenant_id=request.tenant_id,
+                        source=EvidenceSource.CONFIG,
+                        datasource_id=scope,
+                        ref=f"{entry.source_path}:{entry.key}",
+                        snippet=entry.value,
+                    )
+                )
+            else:
+                refused.append(entry.key)
+                if not refused_reason:
+                    refused_reason = verdict.reason.value
+        if not allowed:
+            logger.warning(
+                "evidence config refused tenant_id=%s scope=%s keys=%s reason=%s",
+                request.tenant_id,
+                scope,
+                bounded(refused),
+                refused_reason,
+            )
+            return (
+                [],
+                MissedSource(
+                    source=EvidenceSource.CONFIG,
+                    reason=f"ungranted:{refused_reason}",
+                    datasource_id=scope,
+                ),
+                False,
+            )
+        if refused:
+            logger.warning(
+                "evidence config partial tenant_id=%s scope=%s refused=%s kept=%d",
+                request.tenant_id,
+                scope,
+                bounded(refused),
+                len(allowed),
+            )
+        return allowed, None, False
+
     @traced("evidence.log.collect")
     @timed("evidence.log.collect")
     async def _collect_log(
@@ -488,6 +580,12 @@ class FannedOutEvidenceGateway:
         ]
         if not rows:
             return [], MissedSource(source=EvidenceSource.ROW, reason="empty"), False
+        if result.partial:
+            return (
+                rows,
+                MissedSource(source=EvidenceSource.ROW, reason="partial"),
+                result.truncated,
+            )
         return rows, None, result.truncated
 
     @traced("evidence.retrieve")
@@ -509,10 +607,12 @@ class FannedOutEvidenceGateway:
             EvidenceSource.CODE: self._collect_code,
             EvidenceSource.TABLE: self._collect_table,
             EvidenceSource.CATALOG: self._collect_catalog,
+            EvidenceSource.CONFIG: self._collect_config,
             EvidenceSource.LOG: self._collect_log,
             EvidenceSource.ROW: self._collect_row,
         }
         outcomes = await asyncio.gather(*(collectors[source](request) for source in order))
+        config_diff = await self._config_diff_for(request, order)
         by_source: dict[EvidenceSource, list[EvidenceRow]] = {}
         misses: list[MissedSource] = []
         family_truncated = False
@@ -546,7 +646,54 @@ class FannedOutEvidenceGateway:
             truncated=truncated,
             limitation_code="truncated" if truncated else "",
             misses=tuple(misses),
+            config_diff=config_diff,
         )
+
+    async def _config_diff_for(
+        self, request: EvidenceRequest, order: tuple[EvidenceSource, ...]
+    ) -> ConfigDiff | None:
+        """Golden-vs-current flips for the classifier. Best effort, never blocking.
+
+        The collector already captured current state this pull, so the current
+        fingerprint rebuilds purely from the corpus — no second capture, no
+        port growth. An empty diff means the pinned golden matches current;
+        None means no golden, no store, or no configs. Diff failures degrade
+        to None with a log line; rows never depend on the diff.
+        """
+        providers = self._providers
+        store = providers.config
+        if EvidenceSource.CONFIG not in order or store is None:
+            return None
+        scope = providers.scope.repo_ref
+        if request.datasource_ids is not None and scope not in set(request.datasource_ids):
+            return None
+        if not providers.corpus.configs:
+            return None
+        try:
+            pinned = await store.aget(request.tenant_id, scope)
+            if pinned is None or not pinned.is_golden:
+                return None
+            current_fp = build_snapshot(
+                request.tenant_id, scope, providers.corpus.configs
+            ).fingerprint
+            if current_fp == pinned.fingerprint:
+                return ConfigDiff(
+                    tenant_id=request.tenant_id,
+                    scope=scope,
+                    old_fingerprint=pinned.fingerprint,
+                    new_fingerprint=pinned.fingerprint,
+                    flips=(),
+                )
+            return await store.adiff(request.tenant_id, scope, pinned.fingerprint, current_fp)
+        except _PROVIDER_ERRORS as exc:
+            logger.warning(
+                "evidence config diff failed tenant_id=%s scope=%s kind=%s",
+                request.tenant_id,
+                scope,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            return None
 
 
 def build_fanned_out_gateway(
@@ -556,7 +703,7 @@ def build_fanned_out_gateway(
 ) -> FannedOutEvidenceGateway:
     """Build the fanned-out gateway. Wraps retrieve with ledger accounting."""
     service = FannedOutEvidenceGateway(providers, config or EvidenceGatewayConfig())
-    logger.info("evidence fanned-out gateway built families=code,table,catalog,log,row")
+    logger.info("evidence fanned-out gateway built families=code,table,catalog,config,log,row")
     if ledger is None:
         return service
     service.retrieve = budgeted(ledger, operation="evidence.retrieve")(service.retrieve)  # type: ignore[assignment]

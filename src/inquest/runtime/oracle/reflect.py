@@ -233,9 +233,14 @@ def _coerce_long(data_type: str) -> str:
     return data_type
 
 
-def _quoted(identifier: str) -> str:
-    """Quote one identifier, doubling embedded quotes."""
-    return '"' + identifier.replace('"', '""') + '"'
+def _ident(identifier: str) -> str:
+    """Unquoted Oracle identifier. Unquoted folds to upper-case in Oracle.
+
+    No quotes by intent: the estate uses standard upper-case objects and
+    quoted lower-case names caused ORA-00942 on COUNT/MAX probes while
+    unquoted probes succeeded.
+    """
+    return identifier
 
 
 def _read_names(conn: Connection, sql: str, owner: str, *, what: str) -> tuple[list[str], bool]:
@@ -521,8 +526,8 @@ def _reflect_one(
                 def run_slice_count(p: TablePartition = part) -> object:
                     return conn.execute(
                         text(
-                            f"SELECT COUNT(*) FROM {_quoted(owner)}.{_quoted(name)}"
-                            f" PARTITION ({_quoted(p.name)})"
+                            f"SELECT COUNT(*) FROM {_ident(owner)}.{_ident(name)}"
+                            f" PARTITION ({_ident(p.name)})"
                         )
                     ).scalar()
 
@@ -541,7 +546,7 @@ def _reflect_one(
 
             def run_full_count() -> object:
                 return conn.execute(
-                    text(f"SELECT COUNT(*) FROM {_quoted(owner)}.{_quoted(name)}")
+                    text(f"SELECT COUNT(*) FROM {_ident(owner)}.{_ident(name)}")
                 ).scalar()
 
             row_count, count_outcome = count_exact_table(run_full_count, eff)
@@ -552,7 +557,7 @@ def _reflect_one(
 
             def run_max_probe() -> object:
                 return conn.execute(
-                    text(f"SELECT MAX({_quoted(event_time)}) FROM {_quoted(owner)}.{_quoted(name)}")
+                    text(f"SELECT MAX({_ident(event_time)}) FROM {_ident(owner)}.{_ident(name)}")
                 ).scalar()
 
             probed, probe_outcome = probe_event_time_max(run_max_probe, eff)
@@ -563,7 +568,7 @@ def _reflect_one(
     except Exception as exc:
         if _is_auth_fatal(exc):
             raise
-        logger.warning("oracle counts guarded owner=%s table=%s", owner, name, exc_info=True)
+        logger.error("oracle counts guarded owner=%s table=%s", owner, name, exc_info=True)
         outcome = _combine_outcomes(outcome, TableOutcome.GUARDED)
         if stage is None:
             stage = FailureStage.COUNTS

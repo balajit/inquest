@@ -13,9 +13,11 @@ from inquest.code_intel.model import ForeignKeyRef
 from inquest.runtime.db import (
     ORACLE_TEMPORAL_TYPES,
     POSTGRES_TEMPORAL_TYPES,
+    DatabaseDialect,
     ReflectedColumn,
     ReflectedKind,
     ReflectedTable,
+    StoredCatalog,
     TableOutcome,
     TablePartition,
     classify_event_time,
@@ -284,3 +286,72 @@ def test_resolve_synonyms_marks_unresolved_guarded() -> None:
     assert tables[1].outcome is TableOutcome.OK
     assert tables[2].outcome is TableOutcome.GUARDED
     assert tables[3].outcome is TableOutcome.GUARDED
+
+
+def _stored_snapshot_for_fold() -> StoredCatalog:
+    from datetime import UTC, datetime
+
+    now = datetime.now(UTC)
+    return StoredCatalog(
+        tenant_id="t",
+        datasource_id="shop",
+        dialect=DatabaseDialect.ORACLE,
+        fingerprint="fp-1",
+        tables=(),
+        counts={},
+        counts_at=None,
+        outcomes={"billing.orders": TableOutcome.GUARDED},
+        trend_outcomes={},
+        windows={},
+        missing_fk_targets=(),
+        reflected_at=now,
+        checked_at=now,
+    )
+
+
+def test_fold_signals_unchanged_returns_none_when_idle() -> None:
+    """Identical signal maps mean no write; the atouch already stamped the read."""
+    from inquest.runtime.db import _fold_signals_onto_unchanged
+
+    stored = _stored_snapshot_for_fold()
+    assert (
+        _fold_signals_onto_unchanged(
+            stored,
+            counts=dict(stored.counts),
+            counts_at=stored.counts_at,
+            outcomes=dict(stored.outcomes),
+            trends=dict(stored.trend_outcomes),
+            windows=dict(stored.windows),
+            missing_fk_targets=tuple(stored.missing_fk_targets),
+            now=stored.checked_at,
+        )
+        is None
+    )
+
+
+def test_fold_signals_unchanged_advances_counts_and_clears_outcomes() -> None:
+    """Fresh counts land and resolved guards clear while structure never moves."""
+    from datetime import UTC, datetime
+
+    from inquest.runtime.db import _fold_signals_onto_unchanged
+
+    stored = _stored_snapshot_for_fold()
+    now = datetime.now(UTC)
+    updated = _fold_signals_onto_unchanged(
+        stored,
+        counts={"billing.orders": 7},
+        counts_at=now,
+        outcomes={},
+        trends={},
+        windows=dict(stored.windows),
+        missing_fk_targets=(),
+        now=now,
+    )
+    assert updated is not None
+    assert updated.counts == {"billing.orders": 7}
+    assert updated.counts_at == now
+    assert updated.outcomes == {}
+    assert updated.fingerprint == stored.fingerprint
+    assert updated.reflected_at == stored.reflected_at
+    assert updated.tables == stored.tables
+    assert updated.checked_at == now

@@ -21,7 +21,11 @@ from inquest.runtime.diagnostics import DiagnosticRunner
 from inquest.runtime.elastic import ElasticLogSearchService, SearchCaller
 from inquest.runtime.logs import InMemoryLogSearchService
 from inquest.runtime.mcp import McpQueryPort
-from inquest.runtime.persistence.stores import DbCatalogStore, DbQueryBankStore
+from inquest.runtime.persistence.stores import (
+    DbCatalogStore,
+    DbConfigSnapshotStore,
+    DbQueryBankStore,
+)
 from inquest.runtime.querybank import QueryBankPort
 
 logger = get_logger(__name__)
@@ -104,3 +108,9 @@ def build_db_query_bank_store(pool: EnginePool) -> DbQueryBankStore:
     """Build the query bank backed by the investigations database."""
     logger.info("query bank store built")
     return DbQueryBankStore(pool)
+
+
+def build_config_snapshot_store(pool: EnginePool) -> DbConfigSnapshotStore:
+    """Build the config snapshot store backed by the investigations database."""
+    logger.info("config snapshot store built")
+    return DbConfigSnapshotStore(pool)

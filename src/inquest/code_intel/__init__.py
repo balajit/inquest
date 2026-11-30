@@ -7,6 +7,16 @@ Generic modules dispatch to language modules with lazy imports; language
 modules import shared scaffolding from generic modules.
 """
 
+from inquest.code_intel.branches import (
+    BranchDocument,
+    BranchFact,
+    BranchRequest,
+    BranchResult,
+    CodeBranchPort,
+    CodeBranchService,
+    ComboRow,
+    resolve_branches,
+)
 from inquest.code_intel.catalog import (
     AnalyzedTable,
     DatasourceCatalog,
@@ -113,7 +123,14 @@ from inquest.code_intel.traversal import (
 
 __all__ = [
     "AnalyzedTable",
+    "BranchDocument",
+    "BranchFact",
+    "BranchRequest",
+    "BranchResult",
     "CallEdge",
+    "CodeBranchPort",
+    "CodeBranchService",
+    "ComboRow",
     "CodeFactsDocument",
     "CodeFactsPort",
     "CodeFactsRequest",
@@ -193,6 +210,7 @@ __all__ = [
     "query_terms",
     "rank_hubs",
     "rank_key_tables",
+    "resolve_branches",
     "resolve_facts",
     "search_documents",
     "split_identifiers",

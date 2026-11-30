@@ -25,6 +25,7 @@ from inquest.reasoning.model import (
     ClaimDraft,
     ClaimProposal,
     CompileRequest,
+    FaultCause,
     MemoryWriteProposal,
     ProvabilityStatus,
     TurnRequest,
@@ -730,6 +731,52 @@ def test_route_hint_degrades_to_unsigned_when_signals_fail() -> None:
             assert result.action is AgentAction.ABSTAIN
             assert [hint.datasource_id for hint in result.scope_hints] == ["shop"]
             assert router.seen == [None]
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_completed_turn_carries_classification() -> None:
+    """Classify-then-prompt: the planner renders the verdict; replay returns it recorded."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            provider = ScriptedProvider(_complete("abstain", done=False))
+            service, _, _, _ = _service(
+                provider,
+                pool,
+                rows=(_row(EvidenceSource.LOG, "hop-2", "session is null after hop 2"),),
+            )
+            result = await service.run_turn(_request())
+            assert result.action is AgentAction.ABSTAIN
+            assert result.classification is not None
+            assert result.classification.primary is FaultCause.SESSION
+            assert result.classification.primary_facts == ("hop-2",)
+            prompt = provider.executed[0].messages[-1].content
+            assert "classification: primary=session facts=hop-2" in prompt
+            replayed = await service.run_turn(_request())
+            assert replayed.classification == result.classification
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_halted_turn_carries_no_classification() -> None:
+    """A provider halt drafts nothing and classifies nothing."""
+
+    async def scenario() -> None:
+        pool = await _pool()
+        try:
+            service, _, _, _ = _service(
+                ScriptedProvider("", failure=ResiliencyError(FailureKind.TIMEOUT, "down")),
+                pool,
+            )
+            result = await service.run_turn(_request())
+            assert result.action is AgentAction.ABSTAIN and result.done is True
+            assert result.classification is None
         finally:
             await pool.dispose()
 

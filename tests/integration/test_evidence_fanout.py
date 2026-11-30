@@ -22,11 +22,12 @@ from tests.doubles import AllowAllGrants, DenyAllGrants, ScriptedCatalog
 from tests.integration.conftest import TENANT, running_server
 
 
-def _fanout_app(grants=None):  # type: ignore[no-untyped-def]
+def _fanout_providers(grants=None, config=None, corpus=None):  # type: ignore[no-untyped-def]
     grants = grants or AllowAllGrants()
-    root = Path(__file__).resolve().parents[1] / "fixtures" / "c05" / "sample-python"
-    corpus = read_checkout(root)
-    providers = GatewayProviders(
+    if corpus is None:
+        root = Path(__file__).resolve().parents[1] / "fixtures" / "c05" / "sample-python"
+        corpus = read_checkout(root)
+    return GatewayProviders(
         grants=grants,
         code_search=CodeSearchService(),
         code_facts=CodeFactsService(),
@@ -57,6 +58,7 @@ def _fanout_app(grants=None):  # type: ignore[no-untyped-def]
         scope=RevisionScope(repo_ref="checkout", revision="worktree"),
         table_datasource_id="shop",
         log_index="app",
+        config=config,
         catalog_sources=(
             DatasourceRef(
                 datasource_id="shop",
@@ -65,6 +67,11 @@ def _fanout_app(grants=None):  # type: ignore[no-untyped-def]
             ),
         ),
     )
+
+
+def _fanout_app(grants=None, config=None, corpus=None):  # type: ignore[no-untyped-def]
+    root = Path(__file__).resolve().parents[1] / "fixtures" / "c05" / "sample-python"
+    providers = _fanout_providers(grants=grants, config=config, corpus=corpus)
     return create_app(
         EdgeServices(
             code_search=CodeSearchService(),
@@ -106,3 +113,37 @@ def test_evidence_fanout_refusal_stays_a_miss() -> None:
     assert body["entries"] == []
     code_misses = [m for m in body["misses"] if m["source"] == "code"]
     assert code_misses and code_misses[0]["reason"].startswith("ungranted:")
+
+
+def test_evidence_fanout_serves_config_family(snapshot_pool) -> None:  # type: ignore[no-untyped-def]
+    """CONFIG rows cite path:key with masked secrets over a real snapshot store.
+
+    Direct gateway proof: the HTTP retrieve route 503s without auth services
+    on pristine HEAD too, so this exercises the real store plus real fanout
+    without the broken route layer.
+    """
+    import asyncio
+
+    from inquest.code_intel.resources import CodeConfigDocument
+    from inquest.evidence.model import EvidenceRequest
+    from inquest.runtime.checkout import CheckoutCorpus
+    from inquest.runtime.persistence.stores import DbConfigSnapshotStore
+
+    corpus = CheckoutCorpus(
+        configs=(
+            CodeConfigDocument(
+                path="application.yaml",
+                text="checkout:\n  limit: 25\ndb:\n  password: s3cret\n",
+            ),
+        )
+    )
+    providers = _fanout_providers(config=DbConfigSnapshotStore(snapshot_pool), corpus=corpus)
+    gateway = FannedOutEvidenceGateway(providers)
+    result = asyncio.run(gateway.retrieve(EvidenceRequest(tenant_id=TENANT, query="application")))
+    assert not [m for m in result.misses if m.source == "config"], result.misses
+    config_rows = [row for row in result.entries if row.source == "config"]
+    assert config_rows
+    by_ref = {row.ref: row.snippet for row in config_rows}
+    assert by_ref["application.yaml:checkout.limit"] == "25"
+    assert by_ref["application.yaml:db.password"] == "***"
+    assert not any("s3cret" in row.snippet for row in config_rows)

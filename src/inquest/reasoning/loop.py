@@ -19,11 +19,18 @@ from inquest.foundation.logging import get_logger
 from inquest.foundation.resiliency import AuthFailedError, FailureKind, ResiliencyError
 from inquest.foundation.telemetry import timed, traced
 from inquest.profiles.model import ProfilePort, TenantProfile
+from inquest.reasoning.classifier import (
+    _citable_refs,
+    attach_classification,
+    build_replay_record,
+    classify,
+)
 from inquest.reasoning.config import ReasoningConfig
 from inquest.reasoning.model import (
     AgentAction,
     ClaimDraft,
     ClaimProposal,
+    ClassificationResult,
     CompiledContext,
     CompileRequest,
     ContextCompilerPort,
@@ -121,26 +128,6 @@ def render_prompt(compiled: CompiledContext) -> str:
     return "\n".join(lines)
 
 
-def _citable_refs(compiled: CompiledContext) -> set[str]:
-    """Every ref the loop pulled this turn: section refs plus merged members.
-
-    Merged member rows contributed excerpts to their group, so citing them is
-    as honest as citing the anchor. Tags are loop-constructed
-    "family:datasource:ref"; malformed tags are skipped, never trusted.
-    """
-    allowed: set[str] = set()
-    for section in compiled.sections:
-        if not section.citable:
-            continue
-        if section.ref:
-            allowed.add(section.ref)
-        for tag in section.merged:
-            parts = tag.split(":", 2)
-            if len(parts) == 3 and parts[2]:
-                allowed.add(parts[2])
-    return allowed
-
-
 def summarize_provability(claims: list[ClaimDraft]) -> dict[str, int]:
     """Count claims by provability status. Pure function for the run account."""
     summary = {"cited": 0, "partial": 0, "uncited": 0}
@@ -212,6 +199,7 @@ class TurnLoopService:
                 done=replayed.done,
                 note=replayed.note,
                 claim=claim,
+                classification=replayed.classification,
             )
         turns = await self._turns.list_for_investigation(
             request.tenant_id, request.investigation_id
@@ -255,6 +243,9 @@ class TurnLoopService:
                 limit=request.limit,
             )
         )
+        replay = build_replay_record(evidence)
+        classification = classify(compiled, replay, evidence.config_diff)
+        compiled = attach_classification(compiled, classification, request.tenant_id)
         prompt = ProviderPrompt(
             tenant_id=request.tenant_id,
             messages=(
@@ -284,6 +275,7 @@ class TurnLoopService:
             scope_hints=hints,
             routing_strategy=routing_strategy,
             repo_hints=repo_hints,
+            classification=classification,
         )
 
     def _finish(
@@ -296,6 +288,7 @@ class TurnLoopService:
         scope_hints: tuple[ScopeHint, ...] = (),
         routing_strategy: str = "",
         repo_hints: tuple[RepoHint, ...] = (),
+        classification: ClassificationResult | None = None,
     ) -> TurnResult:
         """Build the terminal result. Logs once, where the context is richest."""
         logger.info(
@@ -319,6 +312,7 @@ class TurnLoopService:
             scope_hints=scope_hints,
             repo_hints=repo_hints,
             routing_strategy=routing_strategy,
+            classification=classification,
         )
 
     async def _halt(
@@ -374,6 +368,7 @@ class TurnLoopService:
         scope_hints: tuple[ScopeHint, ...] = (),
         routing_strategy: str = "",
         repo_hints: tuple[RepoHint, ...] = (),
+        classification: ClassificationResult | None = None,
     ) -> TurnResult:
         """Parse one action and execute it. Malformed proposals refuse-and-continue."""
         try:
@@ -391,6 +386,7 @@ class TurnLoopService:
                 scope_hints,
                 routing_strategy,
                 repo_hints,
+                classification,
             )
         handler = {
             AgentAction.PULL_EVIDENCE.value: self._do_pull,
@@ -408,6 +404,7 @@ class TurnLoopService:
                 scope_hints,
                 routing_strategy,
                 repo_hints,
+                classification,
             )
         return await handler(
             request,
@@ -419,6 +416,7 @@ class TurnLoopService:
             scope_hints,
             routing_strategy,
             repo_hints,
+            classification,
         )
 
     async def _transcribe(self, request: TurnRequest, completion: ProviderCompletion) -> None:
@@ -442,6 +440,7 @@ class TurnLoopService:
         scope_hints: tuple[ScopeHint, ...] = (),
         routing_strategy: str = "",
         repo_hints: tuple[RepoHint, ...] = (),
+        classification: ClassificationResult | None = None,
     ) -> TurnResult:
         """Record a turn with no claim. Transcript first, turn row second."""
         await self._transcribe(request, completion)
@@ -456,10 +455,19 @@ class TurnLoopService:
             note=note,
             tokens_used=completion.tokens_used,
             turn_key=f"{request.investigation_id}:{request.turn_index}",
+            classification=classification,
         )
         await self._turns.record(record)
         return self._finish(
-            request, action, done, note, None, scope_hints, routing_strategy, repo_hints
+            request,
+            action,
+            done,
+            note,
+            None,
+            scope_hints,
+            routing_strategy,
+            repo_hints,
+            classification,
         )
 
     async def _do_abstain(
@@ -473,6 +481,7 @@ class TurnLoopService:
         scope_hints: tuple[ScopeHint, ...] = (),
         routing_strategy: str = "",
         repo_hints: tuple[RepoHint, ...] = (),
+        classification: ClassificationResult | None = None,
     ) -> TurnResult:
         """Abstain with optional done. The only action that can stop the run."""
         _ = (compiled, planner, working)
@@ -486,6 +495,7 @@ class TurnLoopService:
             scope_hints,
             routing_strategy,
             repo_hints,
+            classification,
         )
 
     async def _do_pull(
@@ -499,6 +509,7 @@ class TurnLoopService:
         scope_hints: tuple[ScopeHint, ...] = (),
         routing_strategy: str = "",
         repo_hints: tuple[RepoHint, ...] = (),
+        classification: ClassificationResult | None = None,
     ) -> TurnResult:
         """Execute an agent-requested pull. Refs join visited; content next turn."""
         _ = (compiled, working)
@@ -514,6 +525,7 @@ class TurnLoopService:
                 scope_hints,
                 routing_strategy,
                 repo_hints,
+                classification,
             )
         if not proposal.query_terms:
             return await self._record_simple(
@@ -525,6 +537,7 @@ class TurnLoopService:
                 scope_hints,
                 routing_strategy,
                 repo_hints,
+                classification,
             )
         extra = await self._evidence.retrieve(
             EvidenceRequest(
@@ -561,6 +574,7 @@ class TurnLoopService:
         scope_hints: tuple[ScopeHint, ...] = (),
         routing_strategy: str = "",
         repo_hints: tuple[RepoHint, ...] = (),
+        classification: ClassificationResult | None = None,
     ) -> TurnResult:
         """Apply a validated memory write. Forbidden keys never reach storage."""
         _ = (compiled, working)
@@ -576,6 +590,7 @@ class TurnLoopService:
                 scope_hints,
                 routing_strategy,
                 repo_hints,
+                classification,
             )
         if proposal.region == "planner":
             known = {item.id for item in working}
@@ -719,6 +734,7 @@ class TurnLoopService:
         scope_hints: tuple[ScopeHint, ...] = (),
         routing_strategy: str = "",
         repo_hints: tuple[RepoHint, ...] = (),
+        classification: ClassificationResult | None = None,
     ) -> TurnResult:
         """Draft one claim. Citations outside this turn's evidence are dropped, noted."""
         _ = working
@@ -734,6 +750,7 @@ class TurnLoopService:
                 scope_hints,
                 routing_strategy,
                 repo_hints,
+                classification,
             )
         allowed = _citable_refs(compiled)
         kept = [cite for cite in proposal.citations if cite.ref in allowed]
@@ -784,6 +801,7 @@ class TurnLoopService:
             note=note,
             tokens_used=completion.tokens_used,
             turn_key=f"{request.investigation_id}:{request.turn_index}",
+            classification=classification,
         )
         await self._turns.record(record)
         return self._finish(
@@ -795,6 +813,7 @@ class TurnLoopService:
             scope_hints,
             routing_strategy,
             repo_hints,
+            classification,
         )
 
     async def _route_hint(

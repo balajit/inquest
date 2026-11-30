@@ -24,6 +24,7 @@ class _ListHandler(_stdlib_logging.Handler):
 
 
 _LOGGERS = [
+    "inquest.code_intel.branches",
     "inquest.code_intel.catalog",
     "inquest.code_intel.db_mapping",
     "inquest.code_intel.java.entity_binding",
@@ -58,6 +59,7 @@ _LOGGERS = [
     "inquest.intake.lookup",
     "inquest.intake.accept",
     "inquest.intake.vocabulary",
+    "inquest.routing.evidence",
     "inquest.routing.services",
     "inquest.routing.signals",
     "inquest.routing.persistence.repositories",
@@ -162,6 +164,57 @@ def test_signals_reader_logs_request_and_landmark(
     assert any("signals requested" in line and "tenant_id=t" in line for line in debugs)
     assert any(
         "signals answered" in line and "tenant_id=t" in line and "datasources=0" in line
+        for line in infos
+    )
+
+
+def test_evidence_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Evidence fetch logs DEBUG plus a terminal INFO with table counts, never content."""
+    import asyncio
+    from datetime import UTC, datetime
+
+    from inquest.code_intel.model import ColumnSchema, TableRef, TableSchema
+    from inquest.routing.evidence import DbTableEvidenceReader
+    from inquest.runtime.db import DatabaseDialect, StoredCatalog
+    from tests.doubles.catalog_ports import PresetSnapshots, ScriptedTableFailures
+
+    async def scenario() -> None:
+        now = datetime.now(UTC)
+        snapshot = StoredCatalog(
+            tenant_id="t",
+            datasource_id="shop",
+            dialect=DatabaseDialect.POSTGRESQL,
+            fingerprint="fp-1",
+            tables=(
+                TableSchema(
+                    table_ref=TableRef(datasource_id="shop", table_name="orders"),
+                    columns=(ColumnSchema(name="id", data_type="TEXT"),),
+                ),
+            ),
+            counts={"orders": 7},
+            reflected_at=now,
+            checked_at=now,
+        )
+        reader = DbTableEvidenceReader(PresetSnapshots(snapshot), ScriptedTableFailures())
+        joined = await reader.evidence_for("t", "shop")
+        assert joined["orders"].row_count == 7
+        assert await reader.evidence_for("t", "ghost") == {}
+
+    asyncio.run(scenario())
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any(
+        "evidence requested" in line and "tenant_id=t" in line and "datasource_id=shop" in line
+        for line in debugs
+    )
+    assert any(
+        "evidence answered" in line
+        and "tenant_id=t" in line
+        and "datasource_id=shop" in line
+        and "tables=1" in line
+        and "scored=1" in line
         for line in infos
     )
 
@@ -323,6 +376,33 @@ def test_facts_logs_parse_summary_at_trace(
     assert result.calls == []
     traces = _messages(_logs, TRACE)
     assert any("corpus parsed" in line and "files=1" in line for line in traces)
+
+
+def test_branches_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Branch extraction emits input detail at DEBUG and the landmark at INFO."""
+    from inquest.code_intel.branches import (
+        BranchDocument,
+        BranchRequest,
+        CodeBranchService,
+    )
+    from inquest.code_intel.model import RevisionScope
+
+    result = CodeBranchService().resolve(
+        BranchRequest(
+            scope=RevisionScope(repo_ref="shop", revision="a1b2c3d"),
+            documents=[BranchDocument(path="A.java", text="class A {}\n")],
+        )
+    )
+    assert result.facts == []
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any("branch request received" in line and "repo_ref=shop" in line for line in debugs)
+    assert any(
+        "branches resolved" in line and "repo_ref=shop" in line and "facts=0" in line
+        for line in infos
+    )
 
 
 def test_profile_transition_warning_carries_edge(
@@ -2126,3 +2206,95 @@ def test_clone_run_store_logs_request_and_landmark(
         for line in debugs
     )
     assert any("clone runs requeued" in line and "tenant_id=t" in line for line in warnings)
+
+
+def test_config_snapshot_store_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """Config capture logs one DEBUG plus one terminal INFO with ids, never values."""
+    import asyncio
+
+    from inquest.code_intel.resources import CodeConfigDocument
+    from inquest.foundation.persistence import DatabaseName, EnginePool, InvestigationsBase
+    from inquest.runtime.persistence.stores import DbConfigSnapshotStore
+
+    async def scenario() -> None:
+        pool = EnginePool(
+            metadata_dsn="sqlite+aiosqlite:///:memory:",
+            investigations_dsn="sqlite+aiosqlite:///:memory:",
+        )
+        async with pool.engine(DatabaseName.INVESTIGATIONS).begin() as conn:
+            await conn.run_sync(InvestigationsBase.metadata.create_all)
+        try:
+            store = DbConfigSnapshotStore(pool)
+            docs = (
+                CodeConfigDocument(
+                    path="application.yaml",
+                    text="server:\n  port: 8080\ndb:\n  password: s3cret\n",
+                ),
+            )
+            stored = await store.acapture("t", "shop", docs)
+            assert stored.entry_count == 2
+            assert await store.aget("t", "shop") == stored
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any(
+        "config row stored" in line and "tenant_id=t" in line and "scope=shop" in line
+        for line in debugs
+    )
+    assert any(
+        "config snapshot captured" in line and "tenant_id=t" in line and "scope=shop" in line
+        for line in infos
+    )
+    assert not any("s3cret" in record.getMessage() for record in _logs)
+
+
+def test_config_collect_logs_request_and_landmark(
+    _logs: list[_stdlib_logging.LogRecord],
+) -> None:
+    """CONFIG collection logs DEBUG plus terminal INFO with counts, never values."""
+    import asyncio
+
+    from inquest.code_intel.facts import CodeFactsService
+    from inquest.code_intel.model import RevisionScope
+    from inquest.code_intel.resources import CodeConfigDocument
+    from inquest.code_intel.search import CodeSearchService
+    from inquest.code_intel.tables import CodeTableLinkService
+    from inquest.evidence.fanout import FannedOutEvidenceGateway, GatewayProviders
+    from inquest.evidence.model import EvidenceRequest, EvidenceSource
+    from inquest.runtime.checkout import CheckoutCorpus
+    from inquest.runtime.logs import InMemoryLogSearchService
+    from tests.doubles import AllowAllGrants, ScriptedCatalog, ScriptedConfigSnapshots
+
+    providers = GatewayProviders(
+        grants=AllowAllGrants(),
+        code_search=CodeSearchService(),
+        code_facts=CodeFactsService(),
+        code_tables=CodeTableLinkService(),
+        log_search=InMemoryLogSearchService(),
+        catalog=ScriptedCatalog(),
+        corpus=CheckoutCorpus(
+            configs=(
+                CodeConfigDocument(
+                    path="application.yaml",
+                    text="server:\n  port: 8080\ndb:\n  password: s3cret\n",
+                ),
+            )
+        ),
+        scope=RevisionScope(repo_ref="checkout", revision="rev-1"),
+        config=ScriptedConfigSnapshots(),
+    )
+    gateway = FannedOutEvidenceGateway(providers)
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.CONFIG,)))
+    )
+    assert result.total == 2
+    debugs = _messages(_logs, _stdlib_logging.DEBUG)
+    infos = _messages(_logs, _stdlib_logging.INFO)
+    assert any("evidence fanout requested" in line and "tenant_id=t" in line for line in debugs)
+    assert any("evidence fanout retrieved" in line and "rows=2" in line for line in infos)
+    assert not any("s3cret" in record.getMessage() for record in _logs)

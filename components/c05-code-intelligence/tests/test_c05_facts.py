@@ -149,7 +149,7 @@ def test_field_writes_and_reads() -> None:
 
 def test_service_implements_port_and_skips_unknown_suffixes() -> None:
     """The builder exposes facts; non-Java documents contribute nothing."""
-    _, facts, _, _, _ = build_code_intelligence_services()
+    _, facts, _, _, _, _ = build_code_intelligence_services()
     assert isinstance(facts, CodeFactsPort)
     request = CodeFactsRequest(
         scope=_scope(),

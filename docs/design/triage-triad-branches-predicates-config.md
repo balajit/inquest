@@ -39,7 +39,7 @@ A new module `src/inquest/code_intel/branches.py` owns `BranchFact`, `BranchRequ
 
 ### D3: `as_of` rides as a dormant, validated field
 
-`DiagnosticQuestion` gains `as_of: datetime | None = None`, validated (UTC, not future) and ignored by `build_final` until the DBA confirms flashback. Rows always carry `evaluated_at` plus the row's version markers (`EFCTV_DT`, `ORA_ROWSCIND` where the dialect exposes it). When `evaluated_at` postdates the incident timestamp and the row version differs, the verdict is `PARTIAL` with `next_probe: flashback-replay`, never a confident DATA/CODE claim. This is version-pinned behavior, not env-switched: in-flight rows keep their version, new rows take current, and no environment variable changes predicate semantics. Rejected: blocking the slice on flashback. The predicate shapes are identical either way; only the statement wrapper changes later.
+`DiagnosticQuestion` gains `as_of: datetime | None = None`, validated (UTC, not future) and ignored by `build_final` until the DBA confirms flashback. Rows always carry `evaluated_at` plus the row's version markers (`EFCTV_DT`, `ORA_ROWSCN` where the dialect exposes it). When `evaluated_at` postdates the incident timestamp and the row version differs, the verdict is `PARTIAL` with `next_probe: flashback-replay`, never a confident DATA/CODE claim. This is version-pinned behavior, not env-switched: in-flight rows keep their version, new rows take current, and no environment variable changes predicate semantics. Rejected: blocking the slice on flashback. The predicate shapes are identical either way; only the statement wrapper changes later.
 
 ### D4: CONFIG snapshots persist in runtime, mirroring the catalog snapshot
 

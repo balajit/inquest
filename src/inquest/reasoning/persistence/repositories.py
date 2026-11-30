@@ -9,6 +9,7 @@ from inquest.foundation.logging import get_logger
 from inquest.reasoning.model import (
     AgentAction,
     ClaimDraft,
+    ClassificationResult,
     MemoryEntry,
     ProvabilityStatus,
     TurnRecord,
@@ -36,6 +37,9 @@ def _turn_to_domain(row: ReasoningTurnRow) -> TurnRecord:
         error_kind=row.error_kind or "",
         tokens_used=int(row.tokens_used),
         turn_key=row.turn_key,
+        classification=ClassificationResult.model_validate(row.classification)
+        if row.classification is not None
+        else None,
     )
 
 
@@ -90,6 +94,9 @@ class TurnRepository:
                 error_kind=entry.error_kind or None,
                 tokens_used=entry.tokens_used,
                 turn_key=entry.turn_key,
+                classification=entry.classification.model_dump(mode="json")
+                if entry.classification is not None
+                else None,
             )
         )
         await self._session.flush()

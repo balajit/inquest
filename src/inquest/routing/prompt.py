@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from inquest.foundation.llm.core.model import ChatMessage, ChatRole, LlmTool
+from inquest.routing.evidence import TableEvidence, evidence_for_table
 from inquest.routing.model import RepoEntry, RoutingRequest
 
 SYSTEM_PROMPT = (
@@ -124,13 +127,59 @@ def render_repo_line(entry: RepoEntry) -> str:
     return head + _truncate_tail(work_part, budget) + resp_part + paths_part
 
 
+def _evidence_meta(
+    entry: RepoEntry,
+    evidence: Mapping[str, Mapping[str, TableEvidence]] | None,
+) -> str:
+    """Bounded meta counts for one repo's owns. Empty when nothing evidenced."""
+    if not evidence or not entry.owns or not entry.datasource_ids:
+        return ""
+    rows = guarded = refused = 0
+    for noun in entry.owns:
+        head = noun.split(":", 1)[0].strip()
+        if not head:
+            continue
+        if "." in head:
+            schema, _, table = head.partition(".")
+            schema_name: str | None = schema.strip() or None
+            table_name = table.strip()
+        else:
+            schema_name, table_name = None, head
+        if not table_name:
+            continue
+        for datasource_id in entry.datasource_ids:
+            table_map = evidence.get(datasource_id)
+            if not table_map:
+                continue
+            found = evidence_for_table(table_map, schema_name, table_name)
+            if found is None:
+                continue
+            if found.outcome == "refused":
+                refused += 1
+            elif found.outcome in ("guarded", "timeout"):
+                guarded += 1
+            elif found.row_count is not None and found.row_count > 0:
+                rows += 1
+    parts: list[str] = []
+    if rows:
+        parts.append(f"rows:{rows}")
+    if guarded:
+        parts.append(f"guarded:{guarded}")
+    if refused:
+        parts.append(f"refused:{refused}")
+    return f" meta={','.join(parts)}" if parts else ""
+
+
 def render_routing_prompt(
-    request: RoutingRequest, inventory: tuple[RepoEntry, ...]
+    request: RoutingRequest,
+    inventory: tuple[RepoEntry, ...],
+    evidence: Mapping[str, Mapping[str, TableEvidence]] | None = None,
 ) -> tuple[ChatMessage, ChatMessage]:
     """Build the system plus user messages for one routing ask. Pure and golden-tested.
 
     Per-repo lines stay within 100 tokens; the whole prompt stays under
     100 tokens times (repo count plus 2) estimated as chars/4.
+    Evidence meta appends bounded counts only, never identifiers.
     """
     system = ChatMessage(role=ChatRole.SYSTEM, content=SYSTEM_PROMPT)
     query = _truncate_tail(request.query.strip(), _MAX_QUERY_CHARS) or "none"
@@ -144,7 +193,11 @@ def render_routing_prompt(
         "inventory:",
     ]
     for entry in inventory:
-        lines.append(render_repo_line(entry))
+        line = render_repo_line(entry)
+        meta = _evidence_meta(entry, evidence)
+        if meta and len(line) + len(meta) <= _MAX_CHARS_PER_REPO:
+            line += meta
+        lines.append(line)
     user = ChatMessage(role=ChatRole.USER, content="\n".join(lines))
     return system, user
 

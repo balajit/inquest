@@ -6,6 +6,15 @@ CodeTableLinkPort, traversal lands CodeTraversalPort. Shared value types live
 in inquest.code_intel.model.
 """
 
+from inquest.code_intel.branches import (
+    BranchDocument,
+    BranchFact,
+    BranchRequest,
+    BranchResult,
+    CodeBranchPort,
+    CodeBranchService,
+    ComboRow,
+)
 from inquest.code_intel.facts import (
     CallEdge,
     CodeFactsDocument,
@@ -51,6 +60,12 @@ from inquest.code_intel.traversal import (
 
 __all__ = [
     "CallEdge",
+    "BranchDocument",
+    "BranchFact",
+    "BranchRequest",
+    "BranchResult",
+    "CodeBranchPort",
+    "CodeBranchService",
     "CodeFactsDocument",
     "CodeFactsPort",
     "CodeFactsRequest",
@@ -75,6 +90,7 @@ __all__ = [
     "CodeTraversalPort",
     "CodeTraversalRequest",
     "CodeTraversalResult",
+    "ComboRow",
     "FieldAccess",
     "GraphEdgeKind",
     "TraversalDirection",

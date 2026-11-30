@@ -301,3 +301,91 @@ def test_diagnostic_row_family_live_stdio(shopboot_stack, snapshot_pool) -> None
             asyncio.run(stdio_caller.close())
     finally:
         asyncio.run(client.close())
+
+
+def test_diagnostic_temporal_window_live_stdio(shopboot_stack, snapshot_pool) -> None:  # type: ignore[no-untyped-def]
+    """Incident-date terms plan window/max plans against live temporal rows.
+
+    The orders table carries a fixed effective window, so a June incident date
+    matches live while the same pull with an incident timestamp degrades to
+    partial — no flashback here, so currency can never be proved.
+    """
+    import asyncio
+    from datetime import UTC, datetime
+
+    from inquest.code_intel.model import (
+        DbOperation,
+        DbOperationRef,
+        OutcomeStatus,
+        SymbolRef,
+        TableRef,
+    )
+    from inquest.runtime.checkout import CheckoutCorpus
+    from inquest.runtime.persistence.stores import DbCatalogStore
+    from inquest.runtime.services import build_database_catalog_service
+
+    pg_dsn = str(shopboot_stack["pg_dsn"])
+    scope = RevisionScope(repo_ref="shopboot", revision="worktree")
+    touchpoint = DbOperationRef(
+        symbol_ref=SymbolRef(scope=scope, qualified_name="shop#orders", content_key="0" * 64),
+        table_ref=TableRef(datasource_id="shop", table_name="orders"),
+        operation=DbOperation.SELECT,
+        confidence=OutcomeStatus.RESOLVED,
+    )
+    catalog = build_database_catalog_service(AllowAllGrants(), DbCatalogStore(snapshot_pool))
+    qb_store = build_db_query_bank_store(snapshot_pool)
+    adapter, stdio_caller = _stdio_portal(shopboot_stack)
+    try:
+        runner = DiagnosticRunner(
+            AllowAllGrants(),
+            catalog,
+            CodeFactsService(),
+            {"shop": adapter},
+            {"shop": "crystal-it"},
+            qb_store,
+            DiagnosticQueryConfig(base_delay_s=0.1, jitter_s=0.1),
+        )
+        sources = list(_catalog_sources(pg_dsn))
+        question = DiagnosticQuestion(
+            tenant_id=TENANT,
+            datasource_id="shop",
+            query_terms=("orders", "2024-06-01"),
+            touchpoints=(touchpoint,),
+        )
+        live = asyncio.run(
+            runner.ask(
+                question,
+                corpus=CheckoutCorpus(),
+                scope=scope,
+                sources=sources,
+                row_limit=10,
+            )
+        )
+        assert live.partial is False
+        assert live.note == ""
+        assert live.rows, "expected the effective window to match live"
+        # Crystal returns one opaque output cell holding the row repr, so the
+        # proof is substring over that envelope: the temporal columns the
+        # window pull projected are present in what live returned.
+        assert any("valid_from" in row.snippet and "valid_to" in row.snippet for row in live.rows)
+        assert all(row.evaluated_at is not None for row in live.rows)
+        stale = asyncio.run(
+            runner.ask(
+                DiagnosticQuestion(
+                    tenant_id=TENANT,
+                    datasource_id="shop",
+                    query_terms=("orders", "2024-06-01"),
+                    touchpoints=(touchpoint,),
+                    as_of=datetime(2024, 1, 1, tzinfo=UTC),
+                ),
+                corpus=CheckoutCorpus(),
+                scope=scope,
+                sources=sources,
+                row_limit=10,
+            )
+        )
+        assert stale.partial is True
+        assert "flashback" in stale.note
+        assert stale.rows, "partial still returns the live rows it did read"
+    finally:
+        asyncio.run(stdio_caller.close())

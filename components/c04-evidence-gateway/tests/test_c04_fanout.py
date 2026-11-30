@@ -14,6 +14,7 @@ from inquest.code_intel.model import (
     TableRef,
     TableSchema,
 )
+from inquest.code_intel.resources import CodeConfigDocument
 from inquest.code_intel.search import CodeSearchDocument, CodeSearchService
 from inquest.code_intel.tables import CodeDdlDocument, CodeTableLinkService
 from inquest.evidence import (
@@ -46,6 +47,7 @@ from tests.doubles import (
     DenyAllGrants,
     FailingMcpQuery,
     ScriptedCatalog,
+    ScriptedConfigSnapshots,
     ScriptedMcpQuery,
     ScriptedQueryBank,
 )
@@ -84,6 +86,8 @@ def _providers(
     catalog=None,
     config_table_ds: str = "shop",
     log_index: str = "app",
+    config=None,
+    configs: tuple = (),
 ) -> GatewayProviders:
     logs = log_search or InMemoryLogSearchService(
         hits=[
@@ -111,6 +115,9 @@ def _providers(
 
     resolved_grants = grants or AllowAllGrants()
     source = _catalog_source()
+    corpus = _corpus()
+    if configs:
+        corpus = corpus.model_copy(update={"configs": tuple(configs)})
     runner = DiagnosticRunner(
         resolved_grants,
         uni,
@@ -127,30 +134,149 @@ def _providers(
         code_tables=CodeTableLinkService(),
         log_search=logs,
         catalog=uni,
-        corpus=_corpus(),
+        corpus=corpus,
         scope=_scope(),
         table_datasource_id=config_table_ds,
         log_index=log_index,
         catalog_sources=(source,),
         diagnostic=runner,
         diagnostic_sources=(source,),
+        config=config,
     )
 
 
 def test_fanout_joins_families_round_robin() -> None:
     """One row per family interleaves in consult order with no misses."""
-    gateway = FannedOutEvidenceGateway(_providers())
+    gateway = FannedOutEvidenceGateway(
+        _providers(
+            config=ScriptedConfigSnapshots(),
+            configs=(
+                CodeConfigDocument(
+                    path="application.yaml",
+                    text="orders:\n  limit: 25\ndb:\n  password: s3cret\n",
+                ),
+            ),
+        )
+    )
     result = asyncio.run(gateway.retrieve(EvidenceRequest(tenant_id="t", query="orders")))
-    assert result.total == 5
+    assert result.total == 6
     assert result.misses == ()
     assert [row.source for row in result.entries] == [
         EvidenceSource.CODE,
         EvidenceSource.TABLE,
         EvidenceSource.CATALOG,
+        EvidenceSource.CONFIG,
         EvidenceSource.LOG,
         EvidenceSource.ROW,
     ]
     assert all(row.tenant_id == "t" for row in result.entries)
+    config_rows = [row for row in result.entries if row.source is EvidenceSource.CONFIG]
+    assert config_rows and all(row.datasource_id == "checkout" for row in config_rows)
+    assert all(":" in row.ref for row in config_rows)
+
+
+def _config_providers(grants=None, config=None, configs=()):  # type: ignore[no-untyped-def]
+    """Providers with a config corpus for the CONFIG collector tests."""
+    return _providers(
+        grants=grants,
+        config=ScriptedConfigSnapshots() if config is None else config,
+        configs=configs
+        or (
+            CodeConfigDocument(
+                path="application.yaml",
+                text="server:\n  port: 8080\ndb:\n  password: s3cret\n",
+            ),
+        ),
+    )
+
+
+def test_config_family_serves_redacted_entries() -> None:
+    """CONFIG rows cite path:key refs; secret-shaped values arrive masked."""
+    gateway = FannedOutEvidenceGateway(_config_providers())
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.CONFIG,)))
+    )
+    assert result.misses == ()
+    assert result.entries
+    by_ref = {row.ref: row.snippet for row in result.entries}
+    assert by_ref["application.yaml:db.password"] == "***"
+    assert by_ref["application.yaml:server.port"] == "8080"
+    assert all(row.datasource_id == "checkout" for row in result.entries)
+
+
+def test_config_grant_refusal_becomes_miss() -> None:
+    """Denied config rows report ungranted while the pull stays a 200-shaped miss."""
+    gateway = FannedOutEvidenceGateway(_config_providers(grants=DenyAllGrants()))
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.CONFIG,)))
+    )
+    assert result.entries == ()
+    assert len(result.misses) == 1
+    assert result.misses[0].source is EvidenceSource.CONFIG
+    assert result.misses[0].reason.startswith("ungranted:")
+
+
+def test_config_missing_store_reports_unconfigured() -> None:
+    """No snapshot store wired is a typed miss, never silent absence."""
+    gateway = FannedOutEvidenceGateway(_providers())
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.CONFIG,)))
+    )
+    assert result.entries == ()
+    assert len(result.misses) == 1
+    assert result.misses[0].reason == "unconfigured"
+
+
+def test_config_empty_corpus_reports_empty() -> None:
+    """A checkout without config files misses empty instead of capturing junk."""
+    gateway = FannedOutEvidenceGateway(_providers(config=ScriptedConfigSnapshots(), configs=()))
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.CONFIG,)))
+    )
+    assert result.entries == ()
+    assert len(result.misses) == 1
+    assert result.misses[0].reason == "empty"
+
+
+def test_config_store_failure_becomes_miss() -> None:
+    """A failing snapshot store fails the family closed, never the pull."""
+    from inquest.runtime.config_store import ConfigSnapshotError, ConfigSnapshotPort
+
+    class _FailingStore:
+        def capture(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise ConfigSnapshotError("boom")
+
+        def get(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise ConfigSnapshotError("boom")
+
+        def diff(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise ConfigSnapshotError("boom")
+
+        def promote(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise ConfigSnapshotError("boom")
+
+        async def acapture(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise ConfigSnapshotError("boom")
+
+        async def aget(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise ConfigSnapshotError("boom")
+
+        async def adiff(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise ConfigSnapshotError("boom")
+
+        async def apromote(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise ConfigSnapshotError("boom")
+
+    providers = _config_providers(config=_FailingStore())
+    assert isinstance(providers.config, ConfigSnapshotPort)
+    gateway = FannedOutEvidenceGateway(providers)
+    result = asyncio.run(
+        gateway.retrieve(EvidenceRequest(tenant_id="t", sources=(EvidenceSource.CONFIG,)))
+    )
+    assert result.entries == ()
+    assert len(result.misses) == 1
+    assert result.misses[0].source is EvidenceSource.CONFIG
+    assert result.misses[0].reason == "unavailable"
 
 
 def test_code_grant_refusal_becomes_miss() -> None:

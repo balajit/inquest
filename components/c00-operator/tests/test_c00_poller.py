@@ -11,6 +11,7 @@ from pydantic import SecretStr
 from inquest.operator.datasources import TenantDatasource
 from inquest.operator.model import Tenant
 from inquest.operator.poller import (
+    ConfigJanitor,
     PollerDeps,
     PollTarget,
     _fold_tick,
@@ -629,3 +630,40 @@ def test_fold_tick_maps_emptied_table_to_zeroed() -> None:
     assert updated.trend_outcomes == {"billing.orders": TableOutcome.ZEROED}
     assert updated.windows["billing.orders"].last_count == 0
     assert updated.windows["billing.orders"].v_1h == 0.0
+
+
+class _Configs:
+    """ConfigJanitor fake. Records sweeps; optionally fails loud."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.calls: list[str] = []
+        self.fail = fail
+
+    async def adelete_expired(self, tenant_id: str, before: datetime) -> int:
+        if self.fail:
+            raise RuntimeError("config janitor gone")
+        self.calls.append(tenant_id)
+        return 1
+
+
+def test_run_poll_tick_sweeps_expired_config_snapshots() -> None:
+    """The tick sweeps expired config snapshots per tenant after stats."""
+    import dataclasses
+
+    assert isinstance(_Configs(), ConfigJanitor)
+    deps, _, _ = _deps()
+    configs = _Configs()
+    tick_deps = dataclasses.replace(deps, configs=configs)
+    asyncio.run(run_poll_tick(tick_deps, datetime.now(UTC)))
+    assert configs.calls == ["t"]
+
+
+def test_run_poll_tick_reports_despite_config_janitor_failure() -> None:
+    """A config janitor failure is loud but never loses the tick report."""
+    import dataclasses
+
+    deps, _, _ = _deps()
+    configs = _Configs(fail=True)
+    tick_deps = dataclasses.replace(deps, configs=configs)
+    report = asyncio.run(run_poll_tick(tick_deps, datetime.now(UTC)))
+    assert [result.decision for result in report.targets] == ["skipped:no-snapshot"]

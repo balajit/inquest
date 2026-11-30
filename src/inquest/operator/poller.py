@@ -164,6 +164,15 @@ class StatsJanitor(Protocol):
         ...
 
 
+@runtime_checkable
+class ConfigJanitor(Protocol):
+    """Expired config-snapshot retention deletes."""
+
+    async def adelete_expired(self, tenant_id: str, before: datetime) -> int:
+        """Delete one tenant's expired snapshots. Returns rows removed."""
+        ...
+
+
 @dataclass
 class PollerDeps:
     """Everything one tick needs. Stores, never sessions: the tick owns commits."""
@@ -177,6 +186,7 @@ class PollerDeps:
     verifier: DatasourceVerifier
     runtime_config: RuntimeConfig = field(default_factory=RuntimeConfig)
     retention_days: int = 90
+    configs: ConfigJanitor | None = None
 
 
 def _fold_tick(
@@ -461,6 +471,14 @@ async def run_poll_tick(deps: PollerDeps, now: datetime | None = None) -> PollTi
                 "poll janitor failed tenant_id=%s",
                 tenant.tenant_id,
             )
+        if deps.configs is not None:
+            try:
+                await deps.configs.adelete_expired(tenant.tenant_id, at)
+            except Exception:
+                logger.exception(
+                    "poll config janitor failed tenant_id=%s",
+                    tenant.tenant_id,
+                )
         try:
             await _reconcile_signals(deps, tenant.tenant_id)
         except Exception:

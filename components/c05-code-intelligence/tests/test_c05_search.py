@@ -209,7 +209,7 @@ def test_search_limit_and_request_validation() -> None:
 def test_service_implements_port_and_attaches_refs() -> None:
     """The builder service satisfies the port; refs need parsed symbols."""
     documents, symbols = _project_corpus("sample-python", ".py")
-    service, _, _, _, _ = build_code_intelligence_services()
+    service, _, _, _, _, _ = build_code_intelligence_services()
     assert isinstance(service, CodeSearchPort)
     request = CodeSearchRequest(scope=_scope(), query="checkout quantity sku", documents=documents)
     assert service.search(request).hits[0].symbol_ref is None

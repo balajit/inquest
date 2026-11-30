@@ -89,6 +89,7 @@ def test_bases_split_chains() -> None:
         "datasource_table_stats",
         "datasource_table_failure",
         "diagnostic_query_bank",
+        "config_snapshot",
         "reasoning_turn",
         "reasoning_memory",
         "reasoning_claim",
@@ -235,6 +236,11 @@ def test_migration_chain_offline_round_trip(
         assert "CREATE TABLE DATASOURCE_TABLE_FAILURE" in upgrade_sql
         assert "CREATE POLICY DATASOURCE_TABLE_FAILURE_TENANT_ISOLATION" in upgrade_sql
         assert "DROP TABLE DATASOURCE_TABLE_FAILURE" in downgrade_sql
+        assert "CREATE TABLE CONFIG_SNAPSHOT" in upgrade_sql
+        assert "CREATE POLICY CONFIG_SNAPSHOT_TENANT_ISOLATION" in upgrade_sql
+        assert "DROP TABLE CONFIG_SNAPSHOT" in downgrade_sql
+        assert "ADD COLUMN CLASSIFICATION" in upgrade_sql
+        assert "DROP COLUMN CLASSIFICATION" in downgrade_sql
     if chain == "metadata":
         assert "ADD COLUMN STATS_POLLING_DISABLED" in upgrade_sql
         assert "CREATE TABLE DATASOURCE_SWEEP_RUN" in upgrade_sql
@@ -289,3 +295,76 @@ async def test_postgres_tenant_isolation_live(monkeypatch: pytest.MonkeyPatch) -
     finally:
         await asyncio.to_thread(command.downgrade, cfg, "base")
         await engine.dispose()
+
+
+def test_compare_metadata_reports_missing_tables_and_columns() -> None:
+    """Pure comparator names absent tables and absent columns, nothing else."""
+    from inquest.foundation.persistence.migration import compare_metadata
+
+    model = {"orders": ["id", "status"], "ghost": ["id"]}
+    assert compare_metadata({"orders": ["id", "status"], "ghost": ["id"]}, model) == []
+    assert compare_metadata({}, model) == [
+        "table orders absent in database",
+        "table ghost absent in database",
+    ]
+    assert compare_metadata({"orders": ["id"], "ghost": ["id"]}, model) == [
+        "table orders missing column(s) status in database"
+    ]
+    assert compare_metadata({"orders": ["id", "status"], "legacy": ["x"]}, model) == [
+        "table ghost absent in database"
+    ]
+
+
+def test_describe_drift_silent_on_fresh_estate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No version stamp and no tables means a fresh estate: nothing to warn about."""
+
+    async def scenario() -> None:
+        from inquest.foundation.persistence import EnginePool
+        from inquest.foundation.persistence.migration import describe_drift
+
+        meta = tmp_path / "meta.db"
+        inv = tmp_path / "inv.db"
+        pool = EnginePool(
+            metadata_dsn=f"sqlite+aiosqlite:///{meta}",
+            investigations_dsn=f"sqlite+aiosqlite:///{inv}",
+        )
+        try:
+            assert await describe_drift(pool) == []
+        finally:
+            await pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_describe_drift_names_pending_revisions_and_gaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A behind stamp plus missing tables reads as pending revisions and gaps."""
+
+    async def scenario() -> None:
+        from inquest.foundation.persistence import EnginePool
+        from inquest.foundation.persistence.migration import (
+            chain_config,
+            describe_drift,
+        )
+
+        inv = tmp_path / "inv.db"
+        monkeypatch.setenv("INQUEST_PERSISTENCE_INVESTIGATIONS_DSN", f"sqlite+aiosqlite:///{inv}")
+        await asyncio.to_thread(command.stamp, chain_config("investigations"), "0017")
+        pool = EnginePool(
+            metadata_dsn=f"sqlite+aiosqlite:///{tmp_path / 'meta.db'}",
+            investigations_dsn=f"sqlite+aiosqlite:///{inv}",
+        )
+        try:
+            lines = await describe_drift(pool)
+        finally:
+            await pool.dispose()
+        pending = [line for line in lines if "pending" in line]
+        assert len(pending) == 1
+        assert "stamped at 0017" in pending[0]
+        assert "0018, 0019, 0020" in pending[0]
+        assert any("config_snapshot absent in database" in line for line in lines)
+
+    asyncio.run(scenario())

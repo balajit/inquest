@@ -46,6 +46,7 @@ class ReasoningTurnRow(InvestigationsBase):
     error_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
     tokens_used: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     turn_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    classification: Mapped[dict[str, object] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

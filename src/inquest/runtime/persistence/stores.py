@@ -9,13 +9,24 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from sqlalchemy.exc import SQLAlchemyError as _SQLAlchemyError
+
+from inquest.code_intel.resources import CodeConfigDocument
 from inquest.foundation.logging import get_logger
 from inquest.foundation.persistence import DatabaseName, EnginePool
 from inquest.foundation.telemetry import timed, traced
 from inquest.profiles.persistence.bridge import run_await
+from inquest.runtime.config_store import (
+    ConfigDiff,
+    ConfigSnapshotError,
+    StoredConfigSnapshot,
+    build_snapshot,
+    diff_configs,
+)
 from inquest.runtime.db import StoredCatalog, TableFailure, TableSample
 from inquest.runtime.persistence.repositories import (
     CatalogSnapshotRepository,
+    ConfigSnapshotRepository,
     DatasourceSignalsRepository,
     QueryBankRepository,
     TableFailureRepository,
@@ -131,6 +142,199 @@ class DbCatalogStore:
             len(stored.tables),
         )
         return stored
+
+
+class DbConfigSnapshotStore:
+    """ConfigSnapshotPort backed by the investigations database."""
+
+    def __init__(self, pool: EnginePool) -> None:
+        self._pool = pool
+
+    @traced("runtime.config.store.capture")
+    @timed("runtime.config.store.capture")
+    def capture(
+        self,
+        tenant_id: str,
+        scope: str,
+        documents: tuple[CodeConfigDocument, ...],
+        *,
+        taken_at: datetime | None = None,
+    ) -> StoredConfigSnapshot:
+        """Merge, redact, fingerprint, put-or-touch. Sync callers only."""
+        stored = run_await(self._capture(tenant_id, scope, documents, taken_at=taken_at))
+        logger.info(
+            "config snapshot captured tenant_id=%s scope=%s fingerprint=%s entries=%d golden=%s",
+            stored.tenant_id,
+            stored.scope,
+            stored.fingerprint[:12],
+            stored.entry_count,
+            stored.is_golden,
+        )
+        return stored
+
+    async def _capture(
+        self,
+        tenant_id: str,
+        scope: str,
+        documents: tuple[CodeConfigDocument, ...],
+        *,
+        taken_at: datetime | None,
+    ) -> StoredConfigSnapshot:
+        snapshot = build_snapshot(tenant_id, scope, documents, taken_at)
+        try:
+            async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+                stored = await ConfigSnapshotRepository(session).put_or_touch(snapshot)
+                await session.commit()
+                return stored
+        except _SQLAlchemyError as exc:
+            raise ConfigSnapshotError(f"config capture failed: {exc}") from exc
+
+    @traced("runtime.config.store.acapture")
+    @timed("runtime.config.store.acapture")
+    async def acapture(
+        self,
+        tenant_id: str,
+        scope: str,
+        documents: tuple[CodeConfigDocument, ...],
+        *,
+        taken_at: datetime | None = None,
+    ) -> StoredConfigSnapshot:
+        """Async twin of capture: same merge on the caller's own loop, no bridge."""
+        stored = await self._capture(tenant_id, scope, documents, taken_at=taken_at)
+        logger.info(
+            "config snapshot captured tenant_id=%s scope=%s fingerprint=%s entries=%d golden=%s",
+            stored.tenant_id,
+            stored.scope,
+            stored.fingerprint[:12],
+            stored.entry_count,
+            stored.is_golden,
+        )
+        return stored
+
+    @traced("runtime.config.store.get")
+    @timed("runtime.config.store.get")
+    def get(
+        self, tenant_id: str, scope: str, fingerprint: str | None = None
+    ) -> StoredConfigSnapshot | None:
+        """Golden pin when set, else newest; exact fingerprint when given."""
+        return run_await(self._get(tenant_id, scope, fingerprint))
+
+    async def _get(
+        self, tenant_id: str, scope: str, fingerprint: str | None
+    ) -> StoredConfigSnapshot | None:
+        try:
+            async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+                return await ConfigSnapshotRepository(session).get(tenant_id, scope, fingerprint)
+        except _SQLAlchemyError as exc:
+            raise ConfigSnapshotError(f"config snapshot read failed: {exc}") from exc
+
+    @traced("runtime.config.store.aget")
+    @timed("runtime.config.store.aget")
+    async def aget(
+        self, tenant_id: str, scope: str, fingerprint: str | None = None
+    ) -> StoredConfigSnapshot | None:
+        """Async twin of get, for callers already on a loop."""
+        return await self._get(tenant_id, scope, fingerprint)
+
+    @traced("runtime.config.store.diff")
+    @timed("runtime.config.store.diff")
+    def diff(
+        self, tenant_id: str, scope: str, old_fingerprint: str, new_fingerprint: str
+    ) -> ConfigDiff:
+        """Flip list between two captures. Unknown fingerprints raise."""
+        return run_await(self._diff(tenant_id, scope, old_fingerprint, new_fingerprint))
+
+    async def _diff(
+        self, tenant_id: str, scope: str, old_fingerprint: str, new_fingerprint: str
+    ) -> ConfigDiff:
+        try:
+            async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+                repo = ConfigSnapshotRepository(session)
+                old = await repo.get(tenant_id, scope, old_fingerprint)
+                new = await repo.get(tenant_id, scope, new_fingerprint)
+        except _SQLAlchemyError as exc:
+            raise ConfigSnapshotError(f"config diff read failed: {exc}") from exc
+        if old is None or new is None:
+            missing = old_fingerprint if old is None else new_fingerprint
+            raise ConfigSnapshotError(
+                f"unknown config snapshot tenant_id={tenant_id} "
+                f"scope={scope} fingerprint={missing[:12]}"
+            )
+        return diff_configs(old, new)
+
+    @traced("runtime.config.store.adiff")
+    @timed("runtime.config.store.adiff")
+    async def adiff(
+        self, tenant_id: str, scope: str, old_fingerprint: str, new_fingerprint: str
+    ) -> ConfigDiff:
+        """Async twin of diff, for callers already on a loop."""
+        return await self._diff(tenant_id, scope, old_fingerprint, new_fingerprint)
+
+    @traced("runtime.config.store.promote")
+    @timed("runtime.config.store.promote")
+    def promote(self, tenant_id: str, scope: str, fingerprint: str) -> bool:
+        """Pin one fingerprint golden for the scope. False when absent."""
+        promoted = run_await(self._promote(tenant_id, scope, fingerprint))
+        logger.info(
+            "config snapshot promoted tenant_id=%s scope=%s fingerprint=%s promoted=%s",
+            tenant_id,
+            scope,
+            fingerprint[:12],
+            promoted,
+        )
+        return promoted
+
+    async def _promote(self, tenant_id: str, scope: str, fingerprint: str) -> bool:
+        try:
+            async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+                promoted = await ConfigSnapshotRepository(session).promote(
+                    tenant_id, scope, fingerprint
+                )
+                await session.commit()
+                return promoted
+        except _SQLAlchemyError as exc:
+            raise ConfigSnapshotError(f"config promote failed: {exc}") from exc
+
+    @traced("runtime.config.store.apromote")
+    @timed("runtime.config.store.apromote")
+    async def apromote(self, tenant_id: str, scope: str, fingerprint: str) -> bool:
+        """Async twin of promote, for callers already on a loop."""
+        promoted = await self._promote(tenant_id, scope, fingerprint)
+        logger.info(
+            "config snapshot promoted tenant_id=%s scope=%s fingerprint=%s promoted=%s",
+            tenant_id,
+            scope,
+            fingerprint[:12],
+            promoted,
+        )
+        return promoted
+
+    @traced("runtime.config.store.delete_expired")
+    @timed("runtime.config.store.delete_expired")
+    def delete_expired(self, tenant_id: str, before: datetime) -> int:
+        """Delete one tenant's expired snapshots. Returns rows removed."""
+        return run_await(self._delete_expired(tenant_id, before))
+
+    async def _delete_expired(self, tenant_id: str, before: datetime) -> int:
+        try:
+            async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
+                removed = await ConfigSnapshotRepository(session).delete_expired(tenant_id, before)
+                await session.commit()
+                return removed
+        except _SQLAlchemyError as exc:
+            raise ConfigSnapshotError(f"config janitor delete failed: {exc}") from exc
+
+    @traced("runtime.config.store.adelete_expired")
+    @timed("runtime.config.store.adelete_expired")
+    async def adelete_expired(self, tenant_id: str, before: datetime) -> int:
+        """Async twin of delete_expired; the janitor tick is the sole caller."""
+        removed = await self._delete_expired(tenant_id, before)
+        logger.info(
+            "config janitor deleted tenant_id=%s removed=%d",
+            tenant_id,
+            removed,
+        )
+        return removed
 
 
 class DbTableStatsStore:

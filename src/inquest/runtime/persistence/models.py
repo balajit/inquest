@@ -5,7 +5,18 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, BigInteger, DateTime, Index, String, Text, UniqueConstraint, func
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import Uuid
 
@@ -205,7 +216,55 @@ class DiagnosticQueryRow(InvestigationsBase):
     )
 
 
+class ConfigSnapshotRow(InvestigationsBase):
+    """One merged config capture. One row per (tenant, scope, fingerprint).
+
+    Golden is a per-scope pin (`is_golden`); captures start provisional and
+    promote only on explicit approval. The janitor sweeps expired rows;
+    goldens expire like everything else and fall back to the newest
+    provisional when swept.
+    """
+
+    __tablename__ = "config_snapshot"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "scope",
+            "fingerprint",
+            name="uq_config_tenant_scope_fp",
+        ),
+        Index(
+            "ix_config_tenant_scope_taken",
+            "tenant_id",
+            "scope",
+            "captured_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    scope: Mapped[str] = mapped_column(String(256), nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload: Mapped[list[dict[str, object]]] = mapped_column(JSON, nullable=False, default=list)
+    entry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    digests: Mapped[dict[str, str]] = mapped_column(JSON, nullable=False, default=dict)
+    is_golden: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
 __all__ = [
+    "ConfigSnapshotRow",
     "DatasourceCatalogRow",
     "DatasourceSignalsRow",
     "DatasourceTableStatRow",

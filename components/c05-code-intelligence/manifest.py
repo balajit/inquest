@@ -24,6 +24,7 @@ class ComponentManifest(BaseModel):
             "CodeGraphPort",
             "CodeTableLinkPort",
             "CodeTraversalPort",
+            "CodeBranchPort",
         ),
         description="Port names exposed in interface.py.",
     )

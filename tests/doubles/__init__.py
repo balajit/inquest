@@ -9,6 +9,10 @@ from tests.doubles.catalog_ports import (
     assert_failure_store_contract,
     assert_snapshot_port_contract,
 )
+from tests.doubles.config_ports import (
+    ScriptedConfigSnapshots,
+    assert_config_snapshot_port_contract,
+)
 from tests.doubles.dispatch_ports import RecordingDispatch, assert_dispatch_port_contract
 from tests.doubles.evidence_ports import ScriptedEvidence, assert_evidence_port_contract
 from tests.doubles.grant_ports import AllowAllGrants, DenyAllGrants, assert_grant_port_contract
@@ -80,6 +84,7 @@ __all__ = [
     "ScriptedRepoGuidingAgent",
     "ScriptedRepoInventory",
     "ScriptedCatalog",
+    "ScriptedConfigSnapshots",
     "ScriptedConnection",
     "ScriptedTableFailures",
     "ScriptedDatasourceSignals",
@@ -106,6 +111,7 @@ __all__ = [
     "assert_repo_inventory_port_contract",
     "assert_signals_port_contract",
     "assert_catalog_port_contract",
+    "assert_config_snapshot_port_contract",
     "assert_failure_store_contract",
     "assert_snapshot_port_contract",
     "assert_run_dispatch_port_contract",

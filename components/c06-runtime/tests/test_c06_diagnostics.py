@@ -626,3 +626,207 @@ def test_gate_refuses_ungranted_schema() -> None:
                 row_limit=10,
             )
         )
+
+
+def _dated_catalog() -> list[TableSchema]:
+    """Temporal tables: a windowed pair, a lone effective column, a sender trap."""
+
+    def cols(*specs: tuple[str, str]) -> tuple[ColumnSchema, ...]:
+        return tuple(ColumnSchema(name=name, data_type=kind) for name, kind in specs)
+
+    return [
+        TableSchema(
+            table_ref=TableRef(datasource_id="shop", table_name="events"),
+            columns=cols(
+                ("id", "INTEGER"),
+                ("started_at", "TIMESTAMP"),
+                ("ended_at", "TIMESTAMP"),
+                ("level", "INTEGER"),
+                ("title", "TEXT"),
+            ),
+            primary_key=("id",),
+            foreign_keys=(),
+        ),
+        TableSchema(
+            table_ref=TableRef(datasource_id="shop", table_name="versions"),
+            columns=cols(("id", "INTEGER"), ("efftv_dt", "DATE")),
+            primary_key=("id",),
+            foreign_keys=(),
+        ),
+        TableSchema(
+            table_ref=TableRef(datasource_id="shop", table_name="senders"),
+            columns=cols(("id", "INTEGER"), ("sender", "TEXT"), ("created", "DATE")),
+            primary_key=("id",),
+            foreign_keys=(),
+        ),
+    ]
+
+
+def _dated_index() -> dict[str, TableSchema]:
+    return {table.table_ref.table_name: table for table in _dated_catalog()}
+
+
+def test_window_plan_pairs_start_end_with_open_null_arm() -> None:
+    """A start/end pair plans one shaped window; values stay bound, never inlined."""
+    plans = plan_queries(("2024-05-01",), (_op("events"),), _dated_catalog())
+    window = next(plan for plan in plans if plan.kind is PlanReason.WINDOW)
+    assert window.table == "events"
+    assert window.limit == 100
+    template = build_template(window, _dated_index())
+    assert "started_at" in template and "ended_at" in template
+    assert "IS NULL" in template and "?" in template
+    assert "2024-05-01" not in template
+    assert window.params == ("2024-05-01", "2024-05-01")
+
+
+def test_max_effective_orders_anchor_descending_with_limit_one() -> None:
+    """A lone effective column plans latest-at-or-before with a top-one cap."""
+    plans = plan_queries(("2024-05-01",), (_op("versions"),), _dated_catalog())
+    best = next(
+        plan for plan in plans if plan.kind is PlanReason.MAX_EFFECTIVE and plan.table == "versions"
+    )
+    assert best.order_by == ("efftv_dt",)
+    assert best.order_desc is True
+    assert best.limit == 1
+    assert best.filters[0].op == "lte"
+
+
+def test_max_level_orders_winner_first() -> None:
+    """Level plus anchor plans winner-first; without a level column it refuses."""
+    plans = plan_queries(("2024-05-01",), (_op("events"),), _dated_catalog())
+    winner = next(plan for plan in plans if plan.kind is PlanReason.MAX_LEVEL)
+    assert winner.order_by == ("level", "started_at")
+    assert winner.order_desc is True
+    assert winner.limit == 1
+    versioned = plan_queries(("2024-05-01",), (_op("versions"),), _dated_catalog())
+    assert [
+        plan for plan in versioned if plan.kind is PlanReason.MAX_LEVEL and plan.table == "versions"
+    ] == []
+
+
+def test_sender_is_not_an_end_column() -> None:
+    """Token-exact role matching keeps 'sender' out of the window business."""
+    solo = [table for table in _dated_catalog() if table.table_ref.table_name == "senders"]
+    plans = plan_queries(("2024-05-01",), (), solo)
+    assert [plan.kind for plan in plans] == [PlanReason.MAX_EFFECTIVE]
+    assert plans[0].filters[0].column == "created"
+
+
+def test_level_without_date_gets_no_temporal_plan() -> None:
+    """Temporal plans anchor on an explicit incident date, never on vibes."""
+    plans = plan_queries(("events", "5"), (_op("events"),), _dated_catalog())
+    assert [plan.kind for plan in plans] == [PlanReason.PK_LOOKUP]
+    assert plans[0].filters[0] is not None and plans[0].filters[0].value == 5
+
+
+def test_range_and_comparison_syntax_binds_named_columns() -> None:
+    """col:range, col:comparison, and bare ranges all ride the allowlist."""
+    catalog = {table.table_ref.table_name: table for table in _catalog()}
+    between = plan_queries(("id:10..20",), (_op("product"),), _catalog())
+    assert between[0].kind is PlanReason.PK_LOOKUP
+    assert between[0].filters[0].op == "between"
+    assert between[0].filters[0].value == (10, 20)
+    template = build_template(between[0], catalog)
+    assert "BETWEEN ? AND ?" in template
+    assert between[0].params == (10, 20)
+    greater = plan_queries(("offer_id:>100",), (_op("product"),), _catalog())
+    assert greater[0].filters[0].op == "gt"
+    assert greater[0].filters[0].value == 100
+    bare = plan_queries(("<5",), (_op("product"),), _catalog())
+    assert bare[0].filters[0].column == "id"
+    assert bare[0].filters[0].op == "lt"
+    listed = plan_queries(("offer_id:1,2",), (_op("product"),), _catalog())
+    assert listed[0].filters[0].op == "in"
+    assert listed[0].filters[0].value == (1, 2)
+    assert "IN" in build_template(listed[0], catalog)
+
+
+def test_filter_shape_mismatch_fails_loud() -> None:
+    """Tuples ride only in/between; scalars never ride tuples. No silent shapes."""
+    from pydantic import ValidationError
+
+    from inquest.runtime.diagnostics import PlannedFilter
+
+    with pytest.raises(ValidationError):
+        PlannedFilter(column="id", op="eq", value=(1, 2))
+    with pytest.raises(ValidationError):
+        PlannedFilter(column="id", op="between", value=5)
+    with pytest.raises(ValidationError):
+        PlannedFilter(column="id", op="in", value=())
+
+
+def test_guardrail_accepts_new_rendered_shapes() -> None:
+    """BETWEEN, IN, IS NULL, and comparisons are reads; the lock stays shut."""
+    catalog = _dated_index()
+    window = next(
+        plan
+        for plan in plan_queries(("2024-05-01",), (_op("events"),), _dated_catalog())
+        if plan.kind is PlanReason.WINDOW
+    )
+    validate_select_only(build_final(window, catalog, "postgresql"))
+    listed = plan_queries(("offer_id:1,2",), (_op("product"),), _catalog())[0]
+    validate_select_only(
+        build_final(listed, {t.table_ref.table_name: t for t in _catalog()}, "oracle")
+    )
+
+
+def test_template_hash_stable_across_date_values() -> None:
+    """Same window shape hashes equal across incident dates; values stay out."""
+    left = plan_queries(("2024-01-01",), (_op("events"),), _dated_catalog())
+    right = plan_queries(("2024-06-01",), (_op("events"),), _dated_catalog())
+    catalog = _dated_index()
+    assert build_template(left[0], catalog) == build_template(right[0], catalog)
+    assert template_hash(build_template(left[0], catalog), left[0].tables, "postgresql") == (
+        template_hash(build_template(right[0], catalog), right[0].tables, "postgresql")
+    )
+
+
+def _ask_dated(terms: tuple[str, ...], as_of: datetime | None = None) -> tuple[object, ...]:
+    runner = _runner_with(
+        _dated_catalog(),
+        ({"id": 1, "started_at": "2024-05-01T00:00:00", "level": 3},),
+        (_op("events"),),
+    )
+    return runner, asyncio.run(
+        runner.ask(
+            _question(query_terms=terms, as_of=as_of),
+            corpus=CheckoutCorpus(),
+            scope=_scope(),
+            sources=[_source()],
+            row_limit=10,
+        )
+    )
+
+
+def test_dated_pull_marks_rows_with_read_time() -> None:
+    """Every planned row carries its read timestamp; the anchor versions it."""
+    _, result = _ask_dated(("events", "2024-05-01"))
+    assert result.partial is False
+    assert result.note == ""
+    assert result.rows, "expected at least one planned row"
+    assert all(row.evaluated_at is not None for row in result.rows)
+    assert all("evaluated_at=" in row.snippet for row in result.rows)
+
+
+def test_as_of_without_flashback_marks_partial_not_proof() -> None:
+    """An incident timestamp with no time travel degrades to partial, loudly."""
+    _, result = _ask_dated(("events", "2024-05-01"), as_of=datetime(2024, 1, 1, tzinfo=UTC))
+    assert result.partial is True
+    assert "flashback" in result.note
+    assert result.rows, "partial still returns the live rows it did read"
+
+
+def test_as_of_rejects_naive_and_future() -> None:
+    """Timezone-naive and future incident times fail fast, never silently."""
+    runner, _ = _ask_dated(("events",))
+    for bad in (datetime(2024, 1, 1), datetime.now(UTC).replace(year=2100)):
+        with pytest.raises(PlannedQueryError):
+            asyncio.run(
+                runner.ask(
+                    _question(query_terms=("events",), as_of=bad),
+                    corpus=CheckoutCorpus(),
+                    scope=_scope(),
+                    sources=[_source()],
+                    row_limit=10,
+                )
+            )

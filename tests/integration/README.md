@@ -31,7 +31,7 @@ a finding to chase, not background noise.
 | `test_logs_routes.py` | real | live staging Elasticsearch (`:5660`), scratch index per test | — |
 | `test_catalog_routes.py` | real | live staging Postgres (`:5552`), **read-only** catalog reflection | snapshot store (sqlite), grants |
 | `test_evidence_routes.py` | real | preloaded in-memory gateway rows | gateway fan-out shapes |
-| `test_evidence_fanout.py` | real | real C05 checkout plus scripted log/catalog | live ES/PG clusters |
+| `test_evidence_fanout.py` | real | real C05 checkout plus scripted log/catalog; CONFIG over a real sqlite snapshot store with an inline config corpus | live ES/PG clusters |
 | `test_evidence_triage_crosscheck.py` | real | tmp checkout + live ES scratch index + live PG scratch tables | shared staging state |
 | `test_evidence_triage_shopboot.py` | real | bootable Spring Boot stack (own PG + ES + app) | shared staging state |
 | `test_evidence_triage_shopboot_mcp.py` | real | shopboot stack + Crystal postgres-mcp sidecars (stdio and SSE) | shared staging state |
@@ -53,7 +53,8 @@ Rules that keep this suite honest as it grows:
   arrive with an assertion on its HTTP mapping — a miss without a test
   is not merged.
 - **Preloaded rows cover gateway shapes; fan-out covers wiring.**
-  `test_evidence_routes.py` seeds the in-memory gateway directly.
+  `test_evidence_routes.py` seeds the in-memory gateway directly, one row
+  per family (CODE, TABLE, CATALOG, CONFIG, LOG, ROW).
   `test_evidence_fanout.py` runs the fanned-out gateway over a real C05
   checkout with scripted log/catalog families; live ES/PG clusters stay
   behind their own route tests.

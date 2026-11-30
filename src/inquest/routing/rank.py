@@ -9,9 +9,11 @@ are deprecated and never scored.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 
 from inquest.code_intel.bm25 import score_documents
 from inquest.code_intel.tokenizer import query_terms, split_identifiers
+from inquest.routing.evidence import TableEvidence, evidence_for_table
 from inquest.routing.model import RepoEntry, RepoHint, RoutingRequest, RoutingResult
 
 _REF_WEIGHT = 100.0
@@ -149,7 +151,76 @@ def _field_stop(docs: list[list[str]]) -> frozenset[str]:
     return frozenset(token for token, count in doc_freq.items() if count > threshold)
 
 
-def rank_services(request: RoutingRequest, inventory: tuple[RepoEntry, ...]) -> RoutingResult:
+_EVIDENCE_ROW_BOOST = 0.25
+"""Advisory boost when an owned noun carries live rows. Below name weight, above noise."""
+
+_EVIDENCE_REFUSED_PENALTY = 0.25
+"""Deprioritize within equal standing on grant refusal. Never drops a grounded repo."""
+
+
+def _evidence_for_entry(
+    entry: RepoEntry,
+    evidence: Mapping[str, Mapping[str, TableEvidence]] | None,
+) -> tuple[float, list[str]]:
+    """Advisory score plus meta reasons for one entry's owns. No evidence reads blind."""
+    if not evidence or not entry.owns or not entry.datasource_ids:
+        return 0.0, []
+    rows = False
+    refused = False
+    guarded = False
+    timed_out = False
+    trends: set[str] = set()
+    for noun in entry.owns:
+        head = noun.split(":", 1)[0].strip()
+        if not head:
+            continue
+        if "." in head:
+            schema, _, table = head.partition(".")
+            schema_name: str | None = schema.strip() or None
+            table_name = table.strip()
+        else:
+            schema_name, table_name = None, head
+        if not table_name:
+            continue
+        for datasource_id in entry.datasource_ids:
+            table_map = evidence.get(datasource_id)
+            if not table_map:
+                continue
+            found = evidence_for_table(table_map, schema_name, table_name)
+            if found is None:
+                continue
+            if found.outcome == "refused":
+                refused = True
+            elif found.outcome == "timeout":
+                timed_out = True
+            elif found.outcome == "guarded":
+                guarded = True
+            if found.row_count is not None and found.row_count > 0:
+                rows = True
+            if found.trend:
+                trends.add(found.trend)
+    score = 0.0
+    reasons: list[str] = []
+    if rows:
+        score += _EVIDENCE_ROW_BOOST
+        reasons.append("meta:rows")
+    if refused:
+        score -= _EVIDENCE_REFUSED_PENALTY
+        reasons.append("meta:refused")
+    elif guarded:
+        reasons.append("meta:counts-guarded")
+    elif timed_out:
+        reasons.append("meta:counts-timeout")
+    for trend in sorted(trends):
+        reasons.append(f"meta:{trend}")
+    return score, reasons
+
+
+def rank_services(
+    request: RoutingRequest,
+    inventory: tuple[RepoEntry, ...],
+    evidence: Mapping[str, Mapping[str, TableEvidence]] | None = None,
+) -> RoutingResult:
     """Rank inventory repos by per-field BM25 plus grounded refs. Ties break on repo_root."""
     query_stems = [_stem(term) for term in query_terms(request.query)]
     name_raw = [_name_doc(entry) for entry in inventory]
@@ -203,6 +274,10 @@ def rank_services(request: RoutingRequest, inventory: tuple[RepoEntry, ...]) -> 
         if (ref_hits or path_ref_hits) and request.kind.strip().casefold() == "lookup":
             score += _KIND_WEIGHT
             reasons.append("kind:lookup")
+        evidence_boost, evidence_reasons = _evidence_for_entry(entry, evidence)
+        if evidence_boost:
+            score += evidence_boost
+        reasons.extend(evidence_reasons)
         if score > 0:
             scored.append((score, reasons, entry))
     scored.sort(key=lambda item: (-item[0], item[2].repo_root))

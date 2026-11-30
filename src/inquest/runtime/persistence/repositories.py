@@ -10,12 +10,14 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from inquest.code_intel.model import TableRef, TableSchema
+from inquest.code_intel.resources import ConfigEntry
 from inquest.foundation.logging import get_logger
 from inquest.foundation.telemetry import timed, traced
+from inquest.runtime.config_store import StoredConfigSnapshot
 from inquest.runtime.db import (
     DatabaseDialect,
     FailureStage,
@@ -27,6 +29,7 @@ from inquest.runtime.db import (
 )
 from inquest.runtime.diagnostics import PlanReason
 from inquest.runtime.persistence.models import (
+    ConfigSnapshotRow,
     DatasourceCatalogRow,
     DatasourceSignalsRow,
     DatasourceTableFailureRow,
@@ -609,9 +612,199 @@ class TableFailureRepository:
         return counts
 
 
+def _config_to_domain(row: ConfigSnapshotRow) -> StoredConfigSnapshot:
+    """Translate one row. Corrupt entries fail closed rather than guessing."""
+    captured = _utc(row.captured_at)
+    checked = _utc(row.checked_at)
+    assert captured is not None and checked is not None
+    return StoredConfigSnapshot(
+        tenant_id=row.tenant_id,
+        scope=row.scope,
+        fingerprint=row.fingerprint,
+        entries=tuple(ConfigEntry.model_validate(document) for document in row.payload),
+        entry_count=row.entry_count,
+        digests=dict(row.digests),
+        is_golden=row.is_golden,
+        captured_at=captured,
+        expires_at=_utc(row.expires_at),
+        checked_at=checked,
+    )
+
+
+class ConfigSnapshotRepository:
+    """Config snapshot rows keyed by (tenant_id, scope, fingerprint)."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    @traced("runtime.config.snapshot.put_or_touch")
+    @timed("runtime.config.snapshot.put_or_touch")
+    async def put_or_touch(self, snapshot: StoredConfigSnapshot) -> StoredConfigSnapshot:
+        """Insert a new fingerprint; touch checked_at when it already exists.
+
+        Resubmissions never duplicate: the second capture of identical
+        documents extends the row instead of adding one.
+        """
+        existing = await self._row(snapshot.tenant_id, snapshot.scope, snapshot.fingerprint)
+        if existing is not None:
+            existing.checked_at = snapshot.checked_at
+            existing.expires_at = snapshot.expires_at
+            await self._session.flush()
+            logger.debug(
+                "config row touched tenant_id=%s scope=%s fingerprint=%s",
+                snapshot.tenant_id,
+                snapshot.scope,
+                snapshot.fingerprint[:12],
+            )
+            return _config_to_domain(existing)
+        self._session.add(
+            ConfigSnapshotRow(
+                tenant_id=snapshot.tenant_id,
+                scope=snapshot.scope,
+                fingerprint=snapshot.fingerprint,
+                payload=[entry.model_dump(mode="json") for entry in snapshot.entries],
+                entry_count=snapshot.entry_count,
+                digests=dict(snapshot.digests),
+                is_golden=snapshot.is_golden,
+                captured_at=snapshot.captured_at,
+                expires_at=snapshot.expires_at,
+                checked_at=snapshot.checked_at,
+            )
+        )
+        await self._session.flush()
+        logger.debug(
+            "config row stored tenant_id=%s scope=%s entries=%d",
+            snapshot.tenant_id,
+            snapshot.scope,
+            snapshot.entry_count,
+        )
+        return snapshot
+
+    @traced("runtime.config.snapshot.get")
+    @timed("runtime.config.snapshot.get")
+    async def get(
+        self, tenant_id: str, scope: str, fingerprint: str | None = None
+    ) -> StoredConfigSnapshot | None:
+        """Golden pin when set, else newest; exact fingerprint when given."""
+        if fingerprint is not None:
+            row = await self._row(tenant_id, scope, fingerprint)
+            logger.debug(
+                "config row read tenant_id=%s scope=%s found=%s",
+                tenant_id,
+                scope,
+                row is not None,
+            )
+            return _config_to_domain(row) if row is not None else None
+        golden = (
+            await self._session.execute(
+                select(ConfigSnapshotRow).where(
+                    ConfigSnapshotRow.tenant_id == tenant_id,
+                    ConfigSnapshotRow.scope == scope,
+                    ConfigSnapshotRow.is_golden.is_(True),
+                )
+            )
+        ).scalar_one_or_none()
+        if golden is not None:
+            return _config_to_domain(golden)
+        newest = (
+            (
+                await self._session.execute(
+                    select(ConfigSnapshotRow)
+                    .where(
+                        ConfigSnapshotRow.tenant_id == tenant_id,
+                        ConfigSnapshotRow.scope == scope,
+                    )
+                    .order_by(ConfigSnapshotRow.captured_at.desc())
+                )
+            )
+            .scalars()
+            .first()
+        )
+        logger.debug(
+            "config row read tenant_id=%s scope=%s found=%s",
+            tenant_id,
+            scope,
+            newest is not None,
+        )
+        return _config_to_domain(newest) if newest is not None else None
+
+    @traced("runtime.config.snapshot.promote")
+    @timed("runtime.config.snapshot.promote")
+    async def promote(self, tenant_id: str, scope: str, fingerprint: str) -> bool:
+        """Pin one fingerprint golden, clearing the scope's old pin. False when absent."""
+        row = await self._row(tenant_id, scope, fingerprint)
+        if row is None:
+            return False
+        await self._session.execute(
+            update(ConfigSnapshotRow)
+            .where(
+                ConfigSnapshotRow.tenant_id == tenant_id,
+                ConfigSnapshotRow.scope == scope,
+                ConfigSnapshotRow.is_golden.is_(True),
+            )
+            .values(is_golden=False)
+        )
+        row.is_golden = True
+        await self._session.flush()
+        logger.debug(
+            "config row promoted tenant_id=%s scope=%s fingerprint=%s",
+            tenant_id,
+            scope,
+            fingerprint[:12],
+        )
+        return True
+
+    @traced("runtime.config.snapshot.delete_expired")
+    @timed("runtime.config.snapshot.delete_expired")
+    async def delete_expired(self, tenant_id: str, before: datetime) -> int:
+        """Janitor delete for one tenant's expired snapshots.
+
+        One statement, no row materialization: retention cost stays flat no
+        matter how long the janitor has been away.
+        """
+        result = await self._session.execute(
+            delete(ConfigSnapshotRow).where(
+                ConfigSnapshotRow.tenant_id == tenant_id,
+                ConfigSnapshotRow.expires_at.is_not(None),
+                ConfigSnapshotRow.expires_at < before,
+            )
+        )
+        await self._session.flush()
+        # Rowcount rides the sync cursor; the async Result type hides it.
+        removed = int(getattr(result, "rowcount", 0) or 0)
+        logger.info("config janitor deleted tenant_id=%s rows=%d", tenant_id, removed)
+        return removed
+
+    @traced("runtime.config.snapshot.count_scope")
+    @timed("runtime.config.snapshot.count_scope")
+    async def count_scope(self, tenant_id: str, scope: str) -> int:
+        """Row count for one scope. Proves touch-does-not-duplicate."""
+        rows = (
+            await self._session.execute(
+                select(ConfigSnapshotRow.id).where(
+                    ConfigSnapshotRow.tenant_id == tenant_id,
+                    ConfigSnapshotRow.scope == scope,
+                )
+            )
+        ).all()
+        return len(rows)
+
+    async def _row(self, tenant_id: str, scope: str, fingerprint: str) -> ConfigSnapshotRow | None:
+        return (
+            await self._session.execute(
+                select(ConfigSnapshotRow).where(
+                    ConfigSnapshotRow.tenant_id == tenant_id,
+                    ConfigSnapshotRow.scope == scope,
+                    ConfigSnapshotRow.fingerprint == fingerprint,
+                )
+            )
+        ).scalar_one_or_none()
+
+
 __all__ = [
     "QueryBankRepository",
     "CatalogSnapshotRepository",
+    "ConfigSnapshotRepository",
     "DatasourceSignalsRepository",
     "TableFailureRepository",
 ]

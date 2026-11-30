@@ -22,6 +22,7 @@ from inquest.foundation.logging import get_logger
 from inquest.foundation.telemetry import timed, traced
 from inquest.registry.model import RepositoryDetails
 from inquest.routing.cache import RouteMapCachePort
+from inquest.routing.evidence import TableEvidence, evidence_from_snapshot
 from inquest.routing.model import DatasourceSignalsPort, RepoInventoryPort
 from inquest.routing.signals import SnapshotRowReader
 from inquest.routing.tools import graph_tool_names, routing_tools, run_graph_tool
@@ -125,6 +126,7 @@ class RepoGraphMcpServer:
                 logger.exception("mcp signals fault tenant_id=%s", tenant_id)
                 tool_signals = None
         tool_activity: dict[str, dict[str, TableActivity]] = {}
+        tool_evidence: dict[str, dict[str, TableEvidence]] = {}
         if self._snapshots is not None:
             for datasource_id in sorted(
                 {datasource for entry in entries for datasource in entry.datasource_ids}
@@ -140,6 +142,7 @@ class RepoGraphMcpServer:
                     continue
                 if snapshot is not None:
                     tool_activity[datasource_id] = activity_from_snapshot(snapshot)
+                    tool_evidence[datasource_id] = evidence_from_snapshot(snapshot)
         try:
             result = run_graph_tool(
                 name,
@@ -149,6 +152,7 @@ class RepoGraphMcpServer:
                 details,
                 signals=tool_signals,
                 activity=tool_activity or None,
+                evidence=tool_evidence or None,
             )
         except Exception:
             logger.exception("mcp tool fault tenant_id=%s tool=%s", tenant_id, name)

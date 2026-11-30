@@ -47,7 +47,7 @@ def _assemble(root: str, suffix: str) -> CodeGraphResult:
     for document in documents:
         symbols.extend(parse_source(scope, document.path, document.text).symbols)
     facts = resolve_facts(documents, symbols, scope)
-    _, _, graph, _, _ = build_code_intelligence_services()
+    _, _, graph, _, _, _ = build_code_intelligence_services()
     return graph.assemble(
         CodeGraphRequest(
             scope=scope, symbols=symbols, calls=facts.calls, accesses=facts.field_accesses
@@ -58,7 +58,7 @@ def _assemble(root: str, suffix: str) -> CodeGraphResult:
 def test_forward_walk_reaches_resolved_chain() -> None:
     """Forward traversal visits resolved callees; the entry's callers stay out."""
     shop = _assemble("sample-python", ".py")
-    _, _, _, _, traversal = build_code_intelligence_services()
+    _, _, _, _, traversal, _ = build_code_intelligence_services()
     result = traversal.traverse(
         CodeTraversalRequest(scope=_scope(), entry_points=["shop.service.checkout"], graphs=[shop])
     )
@@ -76,7 +76,7 @@ def test_forward_walk_reaches_resolved_chain() -> None:
 def test_unresolved_calls_surface_as_frontier() -> None:
     """Calls with no target are reported, never silently dropped."""
     shop = _assemble("sample-python", ".py")
-    _, _, _, _, traversal = build_code_intelligence_services()
+    _, _, _, _, traversal, _ = build_code_intelligence_services()
     result = traversal.traverse(
         CodeTraversalRequest(scope=_scope(), entry_points=["shop.service.checkout"], graphs=[shop])
     )
@@ -93,7 +93,7 @@ def test_unresolved_calls_surface_as_frontier() -> None:
 def test_reverse_walk_reaches_callers_and_class() -> None:
     """Reverse traversal visits callers, the containing class, and its constructors."""
     shop = _assemble("sample-python", ".py")
-    _, _, _, _, traversal = build_code_intelligence_services()
+    _, _, _, _, traversal, _ = build_code_intelligence_services()
     result = traversal.traverse(
         CodeTraversalRequest(
             scope=_scope(),
@@ -115,7 +115,7 @@ def test_reverse_walk_reaches_callers_and_class() -> None:
 def test_missing_entries_are_reported() -> None:
     """Unknown entry points land in missing instead of failing the walk."""
     shop = _assemble("sample-python", ".py")
-    _, _, _, _, traversal = build_code_intelligence_services()
+    _, _, _, _, traversal, _ = build_code_intelligence_services()
     result = traversal.traverse(
         CodeTraversalRequest(scope=_scope(), entry_points=["nope.missing"], graphs=[shop])
     )
@@ -126,7 +126,7 @@ def test_missing_entries_are_reported() -> None:
 def test_depth_bound_stops_expansion() -> None:
     """max_depth=0 visits the entry alone; reverse depth 1 stops before callers."""
     shop = _assemble("sample-python", ".py")
-    _, _, _, _, traversal = build_code_intelligence_services()
+    _, _, _, _, traversal, _ = build_code_intelligence_services()
     result = traversal.traverse(
         CodeTraversalRequest(
             scope=_scope(), entry_points=["shop.service.checkout"], graphs=[shop], max_depth=0
@@ -151,7 +151,7 @@ def test_depth_bound_stops_expansion() -> None:
 def test_node_cap_truncates_deterministically() -> None:
     """max_nodes stops the walk; repeated runs agree."""
     shop = _assemble("sample-python", ".py")
-    _, _, _, _, traversal = build_code_intelligence_services()
+    _, _, _, _, traversal, _ = build_code_intelligence_services()
     first = traversal.traverse(
         CodeTraversalRequest(
             scope=_scope(), entry_points=["shop.service.checkout"], graphs=[shop], max_nodes=2
@@ -186,11 +186,11 @@ def test_walk_crosses_repos_in_one_scope() -> None:
     for document in documents:
         symbols.extend(parse_source(scope, document.path, document.text).symbols)
     facts = resolve_facts(documents, symbols, scope)
-    _, _, graph, _, _ = build_code_intelligence_services()
+    _, _, graph, _, _, _ = build_code_intelligence_services()
     merged = graph.assemble(
         CodeGraphRequest(scope=scope, symbols=symbols, calls=facts.calls, accesses=[])
     )
-    _, _, _, _, traversal = build_code_intelligence_services()
+    _, _, _, _, traversal, _ = build_code_intelligence_services()
     result = traversal.traverse(
         CodeTraversalRequest(scope=scope, entry_points=["app.service.checkout"], graphs=[merged])
     )
@@ -200,7 +200,7 @@ def test_walk_crosses_repos_in_one_scope() -> None:
 
 def test_service_implements_port() -> None:
     """The builder exposes traversal as a port."""
-    _, _, _, _, traversal = build_code_intelligence_services()
+    _, _, _, _, traversal, _ = build_code_intelligence_services()
     assert isinstance(traversal, CodeTraversalPort)
 
 

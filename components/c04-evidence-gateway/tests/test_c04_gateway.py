@@ -76,6 +76,7 @@ def test_empty_scope_yields_empty_result() -> None:
         EvidenceSource.CODE,
         EvidenceSource.TABLE,
         EvidenceSource.CATALOG,
+        EvidenceSource.CONFIG,
         EvidenceSource.LOG,
         EvidenceSource.ROW,
     }
@@ -172,6 +173,7 @@ def test_selector_default_order_and_requested_wins() -> None:
         EvidenceSource.CODE,
         EvidenceSource.TABLE,
         EvidenceSource.CATALOG,
+        EvidenceSource.CONFIG,
         EvidenceSource.LOG,
         EvidenceSource.ROW,
     )

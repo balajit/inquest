@@ -39,12 +39,13 @@ def _rank_key(row: EvidenceRow) -> tuple[bool, float, str]:
 def _consult_order(
     requested: tuple[EvidenceSource, ...] | None,
 ) -> tuple[EvidenceSource, ...]:
-    """Requested order wins; default consults code, table, catalog, log, then row."""
+    """Requested order wins; default consults code, table, catalog, config, log, then row."""
     if requested is None:
         return (
             EvidenceSource.CODE,
             EvidenceSource.TABLE,
             EvidenceSource.CATALOG,
+            EvidenceSource.CONFIG,
             EvidenceSource.LOG,
             EvidenceSource.ROW,
         )
@@ -96,6 +97,7 @@ class InMemoryEvidenceGateway:
                 EvidenceSource.CODE,
                 EvidenceSource.TABLE,
                 EvidenceSource.CATALOG,
+                EvidenceSource.CONFIG,
                 EvidenceSource.LOG,
                 EvidenceSource.ROW,
             }

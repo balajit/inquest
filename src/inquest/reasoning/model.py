@@ -15,7 +15,7 @@ from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from inquest.evidence.model import EvidenceResult, EvidenceSource
+from inquest.evidence.model import EvidenceResult, EvidenceRow, EvidenceSource, MissedSource
 from inquest.profiles.model import TenantProfile
 from inquest.routing.model import RepoHint, RoutingReference, ScopeHint
 
@@ -267,6 +267,62 @@ class ClaimDraft(BaseModel):
     )
 
 
+class FaultCause(StrEnum):
+    """Closed triage-cause vocabulary. The classifier ranks these, never invents."""
+
+    SESSION = "session"
+    CACHE = "cache"
+    CONFIG = "config"
+    DATA = "data"
+    RULE = "rule"
+    RUNTIME = "runtime"
+    ENV = "env"
+    UNKNOWN = "unknown"
+
+
+class AlternateCause(BaseModel):
+    """One ranked-down cause with its cited rows."""
+
+    model_config = ConfigDict(frozen=True)
+
+    cause: FaultCause = Field(description="Ranked-down cause.")
+    fact_ids: tuple[str, ...] = Field(
+        default=(), description="Citable compiled row refs supporting this cause."
+    )
+
+
+class ClassificationResult(BaseModel):
+    """One deterministic triage classification. Pure value, no ports involved."""
+
+    model_config = ConfigDict(frozen=True)
+
+    primary: FaultCause = Field(description="First-match cause in strategy order.")
+    primary_facts: tuple[str, ...] = Field(
+        default=(), description="Citable compiled row refs supporting the primary."
+    )
+    alternates: tuple[AlternateCause, ...] = Field(
+        default=(), description="Later matches in strategy order, causes deduplicated."
+    )
+    unknowns: tuple[str, ...] = Field(
+        default=(), description="Explicit next probes, empty when evidence sufficed."
+    )
+
+
+class ReplayRecord(BaseModel):
+    """Predicate-replay outcomes for one turn, derived from the evidence pull.
+
+    Rows plus misses of the ROW family only. `partial` is true when a pull
+    postdated the incident timestamp: rows are present but currency is
+    unproven, so no confident DATA cause may ride them.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    rows: tuple[EvidenceRow, ...] = Field(default=(), description="ROW-family rows.")
+    misses: tuple[MissedSource, ...] = Field(default=(), description="ROW-family misses.")
+    partial: bool = Field(default=False, description="True when a pull was marked partial.")
+
+
 class TurnRequest(BaseModel):
     """One agent turn. References in; the loop resolves shapes inside."""
 
@@ -306,6 +362,10 @@ class TurnResult(BaseModel):
     routing_strategy: str = Field(
         default="", description="Engine of record: llm, deterministic, or empty when unrouted."
     )
+    classification: ClassificationResult | None = Field(
+        default=None,
+        description="Deterministic triage classification for this turn, if computed.",
+    )
 
 
 class TurnRecord(BaseModel):
@@ -324,6 +384,10 @@ class TurnRecord(BaseModel):
     error_kind: str = Field(default="", description="Typed halt kind, empty when none.")
     tokens_used: int = Field(default=0, ge=0, description="Tokens billed for the turn.")
     turn_key: str = Field(min_length=1, description="Derived replay key.")
+    classification: ClassificationResult | None = Field(
+        default=None,
+        description="Recorded classification; replays return it without recompute.",
+    )
 
 
 class MemoryEntry(BaseModel):
