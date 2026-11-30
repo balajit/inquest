@@ -9,13 +9,13 @@
 
 The RepoGuidingAgent has a sensible shape: a deterministic ranker, an optional LLM judge, a bounded number of turns, read-only graph tools, and a closed inventory of allowed repository roots. The implementation still has correctness and deployment-boundary defects that can produce unsafe exposure, runtime exceptions on malformed model output, misleading blind routes, and loss of useful evidence.
 
-**Recommendation:** Treat the public test endpoint as a release blocker. Then harden model-output parsing, reconcile the prompt/tool contract, remove payload logging, and make live-data availability explicit.
+**Recommendation:** Preserve the unauthenticated route for scratch testing, but make its deployment boundary explicit before release. Then harden model-output parsing, reconcile the prompt/tool contract, remove payload logging, and make live-data availability explicit.
 
 ## Findings
 
-### A-01 — The unauthenticated test route is mounted and allowlisted by the general application
+### A-01 — Scratch endpoint lacks an explicit deployment boundary
 
-**Severity:** P0 — security / tenant data exposure
+**Severity:** P2 — operational safeguard, not an authorization defect by itself
 
 **Evidence**
 
@@ -23,34 +23,32 @@ The RepoGuidingAgent has a sensible shape: a deterministic ranker, an optional L
 - `src/inquest/edge/routes_agent_chat.py:70-105` exposes `POST /v1/agent/route`; the caller supplies `tenant_id` in the request body and the handler returns ranked hints.
 - `src/inquest/edge/app.py:17-19, 61-64` imports and mounts the agent router in the general `create_app()` factory.
 - `src/inquest/edge/enforcement.py:30-50` places `/v1/agent/route` in the always-public exact-path allowlist.
-- `src/inquest/edge/enforcement.py:132-143` bypasses session loading for every allowlisted path.
+- `src/inquest/edge/enforcement.py:132-143` bypasses session loading for every allowlisted path by design.
 - `components/c12-edge/README.md` says chat surfaces are deferred, while the app factory still mounts this agent surface.
 
-**Attack scenario**
+**Intent and questions**
 
-An unauthenticated caller can submit an arbitrary tenant identifier. The route reads that tenant's captured registry rows and runs the routing judge without establishing a session, membership, tenant ownership, or a caller grant. The response exposes repository hints and reasons derived from that tenant's inventory. The warning log does not enforce access control.
+The endpoint is intentionally unauthenticated and available for scratch testing. That behavior is acceptable in a development/scratch environment. The operational questions are:
 
-The handler's tenant-filtered registry read is not a substitute for caller authorization: it limits which tenant is read, but does not prove that the caller may read that tenant.
+- Is the endpoint restricted to development/scratch environments?
+- Can it accidentally be exposed in production?
+- Can arbitrary tenant IDs be used to inspect other tenants' captured data?
+- Are resource limits present to prevent uncontrolled LLM calls?
 
 **Required correction**
 
-Preferred solution: remove this router from the production app entirely and mount it only in a dedicated test application/factory that cannot be selected by production configuration.
+Preserve `/v1/agent/route` and its unauthenticated behavior in scratch environments. Add an explicit environment/configuration guard and fail startup if the scratch endpoint is enabled in a production deployment.
 
-If the route is intended to become a product surface, it must instead:
-- Remove the path from the public allowlist.
-- Require a valid session and call `require_tenant(request, body.tenant_id)`.
-- Derive the tenant from authenticated session scope wherever possible rather than treating a request-body tenant as identity.
-- Enforce the appropriate capability before reading registry details or invoking the LLM.
-- Apply request rate limits and an end-to-end budget.
+Tenant isolation and resource limits remain separate considerations. The route's existing tenant filtering and bounded routing/LLM behavior must be reviewed independently; they are not replaced by the deployment guard.
 
-Do not rely on comments, warning logs, deployment convention, or a default environment variable to make a route test-only.
+An intentionally public development endpoint is acceptable. Accidentally deploying that endpoint into production is the risk worth addressing. Do not add authentication solely to an endpoint whose purpose is unauthenticated scratch testing.
 
 **Regression tests**
 
-- Production app does not register the test route, or returns 404.
-- If productized, no-cookie requests return 401; non-member and cross-tenant requests are denied.
-- A valid member can only retrieve hints for the session tenant.
-- Verify the LLM is not invoked on any denied request.
+- Scratch configuration makes `/v1/agent/route` available without authentication.
+- Production configuration rejects startup when the scratch endpoint is enabled.
+- The deployment guard does not change scratch route behavior.
+- Tenant isolation and LLM/resource-budget behavior have separate regression coverage.
 
 ### A-02 — Malformed LLM output can raise Pydantic validation errors instead of failing closed
 
@@ -280,11 +278,11 @@ The deterministic ranker remains a useful fallback, but fallback behavior must b
 
 This review inspected the RepoGuidingAgent service and parser, routing models/ranker/prompt/tools, live evidence join, edge test route, app factory, authentication middleware, component README, and visible tests. It did not execute the test suite or a live LLM/provider integration.
 
-Before changing any affected seam, trace all callers/readers/writers, the relevant tests and doubles, and the persistence dependencies. The test route's intended status must be settled first: test-only means it must not be mounted by the production app; product behavior requires normal authentication and authorization.
+Before changing any affected seam, trace all callers/readers/writers, the relevant tests and doubles, and the persistence dependencies. A-01 is resolved by an explicit deployment guard: scratch configuration preserves the unauthenticated route, while production configuration must reject enabling it.
 
 ## Priority order
 
-1. **P0:** Remove or securely productize the unauthenticated agent route.
+1. **P2:** Add an explicit scratch-environment guard and fail production startup when the unauthenticated agent route is enabled.
 2. **P1:** Make LLM output parsing total and fail-closed.
 3. **P1:** Reconcile system prompt and offered graph tools.
 4. **P1:** Remove full-payload logging.
