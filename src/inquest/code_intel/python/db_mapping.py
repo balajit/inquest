@@ -71,8 +71,8 @@ class PythonDbMappingResult(BaseModel):
 
 
 def _table_of(name: str) -> str:
-    """Last dotted segment of a qualified table reference."""
-    return name.rsplit(".", 1)[-1].strip().strip("\"'`")
+    """Preserve every qualified identifier segment in a table reference."""
+    return ".".join(part.strip().strip("\"'`") for part in name.split("."))
 
 
 def _sql_table(literal: str) -> str:

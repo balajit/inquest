@@ -16,7 +16,6 @@ from inquest.code_intel import (
     TableRef,
     TableSchema,
     build_code_intelligence_services,
-    content_key_for,
     link_tables,
     parse_ddl,
     parse_source,
@@ -132,7 +131,7 @@ def test_cross_document_merge() -> None:
 
 
 def _operation(table: str, operation: DbOperation = DbOperation.SELECT) -> DbOperationRef:
-    ref = SymbolRef(scope=_scope(), qualified_name="m.func", content_key=content_key_for("x"))
+    ref = SymbolRef(scope=_scope(), path="m.py", qualified_name="m.func", kind="function")
     return DbOperationRef(
         symbol_ref=ref,
         table_ref=TableRef(datasource_id="shop", table_name=table),
@@ -248,6 +247,23 @@ def writes() -> str:
     )
     assert [op.table_ref.table_name for op in result.linked] == ["product"]
     assert result.unlinked_tables == ["archive"]
+
+
+def test_unsupported_ddl_is_reported_without_claiming_support() -> None:
+    """The bounded parser exposes operations outside its supported subset."""
+    result = link_tables(
+        CodeTableLinkRequest(
+            scope=_scope(),
+            ddl_documents=[
+                CodeDdlDocument(
+                    path="schema.sql",
+                    text="CREATE VIEW billing.orders_view AS SELECT * FROM billing.orders;",
+                )
+            ],
+        )
+    )
+    assert result.tables == []
+    assert result.limitations[0].operation == "CREATE"
 
 
 def test_service_implements_port() -> None:

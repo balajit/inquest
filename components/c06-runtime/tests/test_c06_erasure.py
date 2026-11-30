@@ -22,7 +22,6 @@ def _snapshot(**overrides: object) -> StoredCatalog:
         "tenant_id": "t",
         "datasource_id": "shop",
         "dialect": "oracle",
-        "fingerprint": "fp",
         "tables": (),
         "counts": {},
         "counts_at": None,

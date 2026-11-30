@@ -13,6 +13,7 @@ from inquest.code_intel.model import RevisionScope, TableRef, TableSchema
 from inquest.code_intel.search import CodeSearchService
 from inquest.code_intel.tables import CodeTableLinkService
 from inquest.edge.app import EdgeServices, create_app
+from inquest.edge.enforcement import SessionState
 from inquest.evidence.fanout import FannedOutEvidenceGateway, GatewayProviders
 from inquest.evidence.model import EvidenceSource
 from inquest.runtime.checkout import read_checkout
@@ -79,7 +80,9 @@ def _fanout_app(grants=None, config=None, corpus=None):  # type: ignore[no-untyp
             catalog=providers.catalog,
             evidence=FannedOutEvidenceGateway(providers),
             checkout_root=root,
-        )
+        ),
+        enforce_auth=False,
+        test_session=SessionState(user_id="integration-test", tenant_id="t", is_root=True),
     )
 
 

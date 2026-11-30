@@ -32,7 +32,7 @@ An edge `A --> B` means A cannot be completed before B exposes its port contract
 | C03 | F01–F04 only, deferred until C02/C04 exist | Defines grounding ports, implements none external |
 | C14 | none, deferred with stub port | Stub ForensicsPort only; no core logic until a forensics use case lands |
 | C05 | F01–F09 | Defines code-search ports, reads checkouts through F08; boundary cache allowed on revision pin |
-| C06 | F01–F10, C11 grants, F07 investigations chain for one snapshot table | Implements evidence ports defined by C04; reads profile grants defined by C11; adapters only, plus exactly one owned table (`datasource_catalog_snapshot`): the content fingerprint is the concrete invalidation trigger the caching contract demands, so this is a triggered snapshot, not an untriggered cache |
+| C06 | F01–F10, C11 grants, F07 investigations chain for one snapshot table | Implements evidence ports defined by C04; reads profile grants defined by C11; adapters only, plus exactly one owned table (`datasource_catalog_snapshot`): `checked_at`, `max_age_s`, and `force_refresh` provide explicit refresh policy |
 | C11 | F01–F10, F07 metadata chain | Defines grant and profile ports; owns metadata tables |
 | C04 | C05, C06 via ports, C11 grants, F07 investigations chain for ledger | Defines evidence ports; consumes code and runtime adapters as implementations; boundary cache allowed narrowly for already-banked rows only |
 | C02 | C04, C03, C11, F09 cache | Calls gateway for evidence, proof kernel for verdicts, profiles for scope; no compiled-context cache (no invalidation trigger) |
@@ -109,7 +109,7 @@ This preserves dependency order (search and profiles first, edge last) while mak
 | C03 | Kind-A pure library, deferred build | none | none |
 | C14 | Kind-A stub (interface only), deferred | none | none |
 | C05 | Kind-A pure library, boundary cache on revision pin | none owned | none |
-| C06 | Kind-C adapters plus one snapshot table (recorded exception) | `datasource_catalog_snapshot` on the investigations chain; fingerprint-triggered, not cached query results | none |
+| C06 | Kind-C adapters plus one snapshot table (recorded exception) | `datasource_catalog_snapshot` on the investigations chain; timestamp/TTL-triggered, not cached query results | none |
 | C11 | Kind-B stateful service | metadata DB | none |
 | C04 | Kind-C gateway and facade | ledger via investigations chain seam, no owned tables; boundary cache narrowly for banked rows only | none |
 | C02 | Kind-B stateful service (memory, planner state) | investigations DB; no compiled-context cache | none |

@@ -50,7 +50,11 @@ def visit(walker: _Walker, node: Node, depth: int) -> None:
                 if walker.stack and walker.stack[-1][1] == "class"
                 else SymbolKind.FUNCTION
             )
-            _emit(walker, definition, node, name, qualified, kind)
+            parameters = definition.child_by_field_name("parameters")
+            discriminator = (
+                _statement_text(walker.data, parameters) if parameters is not None else ""
+            )
+            _emit(walker, definition, node, name, qualified, kind, discriminator)
             walker.stack.append((name, "function"))
             if depth < walker.max_depth:
                 body = definition.child_by_field_name("body")

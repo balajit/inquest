@@ -14,7 +14,7 @@ from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from inquest.foundation.logging import bounded, get_logger
+from inquest.foundation.logging import get_logger
 from inquest.foundation.telemetry import timed, traced
 from inquest.profiles.model import TenantProfile, VocabularyTerm
 from inquest.runtime.db import CatalogSnapshotPort, StoredCatalog
@@ -48,9 +48,6 @@ class VocabularySnapshot(BaseModel):
         default=(), description="Grounded tables, sorted by datasource then table."
     )
     datasources: tuple[str, ...] = Field(default=(), description="Subject datasource ids.")
-    snapshot_fingerprints: tuple[str, ...] = Field(
-        default=(), description="Catalog fingerprints consumed, sorted for the log line."
-    )
 
 
 @runtime_checkable
@@ -115,7 +112,6 @@ def build_snapshot(profile: TenantProfile, snapshots: list[StoredCatalog]) -> Vo
         terms=profile.vocabulary,
         tables=tuple(tables),
         datasources=tuple(sorted({subject.datasource_id for subject in profile.subjects})),
-        snapshot_fingerprints=tuple(sorted({snapshot.fingerprint for snapshot in snapshots})),
     )
 
 
@@ -142,14 +138,12 @@ class VocabularyService:
         present = [snapshot for snapshot in stored if snapshot is not None]
         view = build_snapshot(profile, present)
         logger.info(
-            "vocabulary snapshot assembled tenant_id=%s profile=%s revision=%s "
-            "tables=%d terms=%d fingerprints=%s",
+            "vocabulary snapshot assembled tenant_id=%s profile=%s revision=%s tables=%d terms=%d",
             tenant_id,
             profile.name,
             profile.revision,
             len(view.tables),
             len(view.terms),
-            bounded(view.snapshot_fingerprints),
         )
         return view
 

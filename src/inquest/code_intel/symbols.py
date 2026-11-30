@@ -29,7 +29,6 @@ from inquest.code_intel.model import (
     RevisionScope,
     SymbolKind,
     SymbolRef,
-    content_key_for,
 )
 
 
@@ -94,6 +93,7 @@ def _emit(
     name: str,
     qualified_name: str,
     kind: SymbolKind,
+    declaration_discriminator: str = "",
 ) -> None:
     """Record one symbol, or count it skipped when the node carries errors."""
     if node.has_error:
@@ -104,8 +104,10 @@ def _emit(
         CodeSymbol(
             ref=SymbolRef(
                 scope=walker.scope,
+                path=walker.path,
                 qualified_name=qualified_name,
-                content_key=content_key_for(_text(walker.data, span)),
+                kind=kind,
+                declaration_discriminator=declaration_discriminator,
             ),
             path=walker.path,
             name=name,

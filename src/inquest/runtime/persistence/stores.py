@@ -470,25 +470,19 @@ class DbQueryBankStore:
             logger.info(
                 "query bank stored tenant_id=%s tables=%d",
                 stored.tenant_id,
-                len(stored.tables),
+                len(stored.dependencies.tables),
             )
             return stored
 
     @traced("runtime.store.bank.record")
     @timed("runtime.store.bank.record")
-    def record_execution(
-        self, tenant_id: str, query_id: str, at: datetime, catalog_hash: str
-    ) -> SavedQuery | None:
+    def record_execution(self, tenant_id: str, query_id: str, at: datetime) -> SavedQuery | None:
         """Atomic increment plus stamp. None when the template is absent."""
-        return run_await(self._record(tenant_id, query_id, at, catalog_hash))
+        return run_await(self._record(tenant_id, query_id, at))
 
-    async def _record(
-        self, tenant_id: str, query_id: str, at: datetime, catalog_hash: str
-    ) -> SavedQuery | None:
+    async def _record(self, tenant_id: str, query_id: str, at: datetime) -> SavedQuery | None:
         async with self._pool.session(DatabaseName.INVESTIGATIONS) as session:
-            stored = await QueryBankRepository(session).record(
-                tenant_id, query_id, at, catalog_hash
-            )
+            stored = await QueryBankRepository(session).record(tenant_id, query_id, at)
             await session.commit()
             return stored
 

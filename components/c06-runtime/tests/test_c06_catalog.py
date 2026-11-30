@@ -31,7 +31,6 @@ from inquest.runtime.db import (
     ReflectedTable,
     StoredCatalog,
     TableOutcome,
-    fingerprint_tables,
     map_db_error,
     reflect_to_tables,
     resolve_datasource_ref,
@@ -122,21 +121,6 @@ def test_reflect_maps_shapes() -> None:
     assert table.columns[1].nullable is True
     assert table.primary_key == ("id",)
     assert table.foreign_keys[0].ref_table == "offers"
-
-
-def test_fingerprint_stable_order_insensitive_but_shape_sensitive() -> None:
-    """Reordering never rebuilds; any shape edit does."""
-    assert fingerprint_tables([_orders_table(), _offers_table()]) == fingerprint_tables(
-        [_offers_table(), _orders_table()]
-    )
-    changed = ReflectedTable(
-        name="orders",
-        columns=_columns(("id", "BIGINT", False), ("offer_id", "TEXT", True)),
-        primary_key=("id",),
-        foreign_keys=(),
-    )
-    assert fingerprint_tables([changed]) != fingerprint_tables([_orders_table()])
-    assert fingerprint_tables([]) == fingerprint_tables([])
 
 
 def test_request_validation() -> None:
@@ -266,7 +250,6 @@ def _stored_full(now: datetime) -> InMemoryCatalogStore:
                 tenant_id="t",
                 datasource_id="shop",
                 dialect=DatabaseDialect.POSTGRESQL,
-                fingerprint=fingerprint_tables([_orders_table(), _offers_table()]),
                 tables=full,
                 reflected_at=now,
                 checked_at=now,
@@ -327,8 +310,8 @@ def test_full_capture_serves_everything_without_ceiling(
     assert [t.table_ref.table_name for t in stored.tables] == ["offers", "orders"]
 
 
-def test_full_capture_merges_new_with_stored(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A new read refreshes what it saw; preserved rows keep last-good knowledge."""
+def test_full_capture_replaces_membership(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A complete read replaces membership and removes absent objects."""
     now = datetime.now(UTC)
     legacy = _orders_table().model_copy(update={"name": "legacy"})
     changed = _orders_table().model_copy(update={"columns": _columns(("id", "TEXT", False))})
@@ -336,7 +319,6 @@ def test_full_capture_merges_new_with_stored(monkeypatch: pytest.MonkeyPatch) ->
         tenant_id="t",
         datasource_id="shop",
         dialect=DatabaseDialect.POSTGRESQL,
-        fingerprint="deadbeef",
         tables=reflect_to_tables([_orders_table(), legacy], "shop"),
         counts={"legacy": 7},
         counts_at=now,
@@ -347,23 +329,15 @@ def test_full_capture_merges_new_with_stored(monkeypatch: pytest.MonkeyPatch) ->
     service = _service(store=InMemoryCatalogStore([stored]))
     monkeypatch.setattr(service, "_reflect", _stub_reflect(changed, _offers_table()))
     result = asyncio.run(service.capture(_request(force_refresh=True)))
-    assert [t.table_ref.table_name for t in result.tables] == [
-        "orders",
-        "legacy",
-        "offers",
-    ]
+    assert [t.table_ref.table_name for t in result.tables] == ["orders", "offers"]
     (merged_orders,) = [t for t in result.tables if t.table_ref.table_name == "orders"]
     assert [c.data_type for c in merged_orders.columns] == ["TEXT"]
-    assert result.counts.get("legacy") == 7
-    assert result.outcomes.get("legacy") is TableOutcome.GUARDED
+    assert result.counts.get("legacy") is None
+    assert result.outcomes.get("legacy") is None
     assert result.truncated is False
     persisted = service._snapshots.get("t", "shop")  # type: ignore[attr-defined]
     assert persisted is not None
-    assert [t.table_ref.table_name for t in persisted.tables] == [
-        "orders",
-        "legacy",
-        "offers",
-    ]
+    assert [t.table_ref.table_name for t in persisted.tables] == ["orders", "offers"]
 
 
 def test_full_capture_drops_live_refusals_from_stored(
@@ -377,7 +351,6 @@ def test_full_capture_drops_live_refusals_from_stored(
         tenant_id="t",
         datasource_id="shop",
         dialect=DatabaseDialect.POSTGRESQL,
-        fingerprint="deadbeef",
         tables=reflect_to_tables([_orders_table(), _offers_table()], "shop"),
         reflected_at=now,
         checked_at=now,
@@ -424,7 +397,6 @@ def test_fresh_snapshot_reused_without_reflect_or_grants(
         tenant_id="t",
         datasource_id="shop",
         dialect=DatabaseDialect.POSTGRESQL,
-        fingerprint=fingerprint_tables([_orders_table()]),
         tables=tables,
         reflected_at=now,
         checked_at=now,
@@ -443,15 +415,14 @@ def test_fresh_snapshot_reused_without_reflect_or_grants(
     assert grants.checked == []
 
 
-def test_force_refresh_verifies_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Same fingerprint on rescan touches checked_at and serves stored rows."""
+def test_force_refresh_reflects_current_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Force refresh reflects current metadata instead of comparing hashes."""
     now = datetime.now(UTC)
     tables = reflect_to_tables([_orders_table()], "shop")
     stored = StoredCatalog(
         tenant_id="t",
         datasource_id="shop",
         dialect=DatabaseDialect.POSTGRESQL,
-        fingerprint=fingerprint_tables([_orders_table()]),
         tables=tables,
         reflected_at=now,
         checked_at=now,
@@ -460,7 +431,7 @@ def test_force_refresh_verifies_unchanged(monkeypatch: pytest.MonkeyPatch) -> No
     service = _service(store=store)
     monkeypatch.setattr(service, "_reflect", _stub_reflect(_orders_table()))
     result = asyncio.run(service.capture(_request(force_refresh=True)))
-    assert result.from_snapshot is True
+    assert result.from_snapshot is False
     assert result.tables == tables
     assert store.get("t", "shop") is not None
     assert store.get("t", "shop").checked_at >= now  # type: ignore[union-attr]
@@ -473,7 +444,6 @@ def test_changed_fingerprint_rebuilds(monkeypatch: pytest.MonkeyPatch) -> None:
         tenant_id="t",
         datasource_id="shop",
         dialect=DatabaseDialect.POSTGRESQL,
-        fingerprint="deadbeef",
         tables=(),
         reflected_at=now,
         checked_at=now,
@@ -485,7 +455,7 @@ def test_changed_fingerprint_rebuilds(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result.from_snapshot is False
     assert [t.table_ref.table_name for t in result.tables] == ["orders", "offers"]
     assert store.get("t", "shop") is not None
-    assert store.get("t", "shop").fingerprint != "deadbeef"  # type: ignore[union-attr]
+    assert store.get("t", "shop").tables  # type: ignore[union-attr]
 
 
 def test_map_db_error_typing() -> None:
@@ -571,7 +541,6 @@ def _stored_with_signals(now: datetime) -> StoredCatalog:
         tenant_id="t",
         datasource_id="shop",
         dialect=DatabaseDialect.POSTGRESQL,
-        fingerprint=fingerprint_tables([_orders_table(), _offers_table()]),
         tables=reflect_to_tables([_orders_table(), _offers_table()], "shop"),
         counts={"orders": 7},
         counts_at=now,
@@ -599,7 +568,7 @@ def test_structure_only_refresh_preserves_last_good_counts(
 ) -> None:
     """A rescan without counts keeps last-good counts; outcomes stay fresh."""
     now = datetime.now(UTC)
-    stale = _stored_with_signals(now).model_copy(update={"fingerprint": "stale-fp"})
+    stale = _stored_with_signals(now)
     store = InMemoryCatalogStore([stale])
     service = _service(store=store)
     monkeypatch.setattr(service, "_reflect", _stub_reflect(_orders_table(), _offers_table()))
@@ -610,25 +579,20 @@ def test_structure_only_refresh_preserves_last_good_counts(
     stored = store.get("t", "shop")
     assert stored is not None
     assert stored.counts == {"orders": 7}
-    assert stored.counts_at == now
+    assert stored.counts_at is None
     assert stored.outcomes == {}
 
 
-def test_unchanged_fingerprint_folds_fresh_signals(
+def test_refresh_replaces_stale_signals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Same fingerprint serves stored counts but folds fresh outcomes.
-
-    A structurally-unchanged rescan whose live read is clean clears the
-    stale guard from both the served result and the persisted snapshot
-    instead of serving it stale forever.
-    """
+    """A clean full refresh clears stale outcomes through current membership."""
     now = datetime.now(UTC)
     store = InMemoryCatalogStore([_stored_with_signals(now)])
     service = _service(store=store)
     monkeypatch.setattr(service, "_reflect", _stub_reflect(_orders_table(), _offers_table()))
     result = asyncio.run(service.capture(_request(force_refresh=True)))
-    assert result.from_snapshot is True
+    assert result.from_snapshot is False
     assert result.counts == {"orders": 7}
     assert result.outcomes == {}
     assert result.missing_fk_targets == ()
@@ -686,7 +650,6 @@ def test_store_round_trip_sqlite() -> None:
         tenant_id="t",
         datasource_id="shop",
         dialect=DatabaseDialect.POSTGRESQL,
-        fingerprint=fingerprint_tables([_orders_table()]),
         tables=reflect_to_tables([_orders_table()], "shop"),
         reflected_at=now,
         checked_at=now,
@@ -695,7 +658,6 @@ def test_store_round_trip_sqlite() -> None:
     store.put(snapshot)
     found = store.get("t", "shop")
     assert found is not None
-    assert found.fingerprint == snapshot.fingerprint
     assert [t.table_ref.table_name for t in found.tables] == ["orders"]
     later = datetime.now(UTC)
     store.touch("t", "shop", later)

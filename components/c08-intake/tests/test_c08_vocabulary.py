@@ -52,14 +52,12 @@ def _columns(*names: str) -> tuple[ColumnSchema, ...]:
 def _snapshot(
     tenant: str = "t",
     datasource: str = "shop",
-    fingerprint: str = "fp-1",
 ) -> StoredCatalog:
     now = datetime.now(UTC)
     return StoredCatalog(
         tenant_id=tenant,
         datasource_id=datasource,
         dialect=DatabaseDialect.POSTGRESQL,
-        fingerprint=fingerprint,
         tables=(
             TableSchema(
                 table_ref=TableRef(datasource_id=datasource, table_name="orders"),
@@ -162,9 +160,9 @@ def test_bind_term_name_takes_best_at_or_above_floor() -> None:
 
 
 def test_build_snapshot_sorts_for_determinism() -> None:
-    """Tables, datasources, and fingerprints sort; union covers subjects."""
-    first = _snapshot(tenant="t", datasource="zeta", fingerprint="fp-z")
-    second = _snapshot(tenant="t", datasource="alpha", fingerprint="fp-a")
+    """Tables and datasources sort; union covers subjects."""
+    first = _snapshot(tenant="t", datasource="zeta")
+    second = _snapshot(tenant="t", datasource="alpha")
     profile = _profile(
         subjects=(
             SubjectRef(datasource_id="zeta", system="catalog"),
@@ -179,7 +177,6 @@ def test_build_snapshot_sorts_for_determinism() -> None:
         ("zeta", "orders"),
         ("zeta", "product"),
     ]
-    assert view.snapshot_fingerprints == ("fp-a", "fp-z")
     assert view.profile_revision == "rev-2"
 
 
@@ -191,7 +188,6 @@ def test_snapshot_service_assembles_terms_and_tables() -> None:
     view = VocabularyService(PresetSnapshots(_snapshot())).snapshot("t", profile)
     assert [entry.table for entry in view.tables] == ["orders", "product"]
     assert view.terms == profile.vocabulary
-    assert view.snapshot_fingerprints == ("fp-1",)
 
 
 def test_snapshot_absent_means_absent_terms() -> None:

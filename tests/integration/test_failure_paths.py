@@ -77,4 +77,11 @@ def test_grant_refusal_stays_a_miss_not_an_error() -> None:
     log_misses = [m for m in body["misses"] if m["source"] == "log"]
     assert len(log_misses) == 1
     assert log_misses[0]["reason"].startswith("ungranted:")
-    assert {m["source"] for m in body["misses"]} == {"code", "table", "catalog", "log", "row"}
+    assert {m["source"] for m in body["misses"]} == {
+        "code",
+        "table",
+        "catalog",
+        "log",
+        "row",
+        "config",
+    }

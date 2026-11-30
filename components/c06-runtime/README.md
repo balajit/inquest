@@ -12,8 +12,8 @@ writes outside platform visibility, no trigger).
   typed errors (auth blocks, rate-limited retries, missing index yields
   empty), ledger accounting via `@budgeted`; live catalog reflection
   (Postgres async, Oracle on the blocking bridge) into shared `TableSchema`
-  rows, grant-gated per table with fail-closed refusal, fingerprint-gated
-  snapshot persistence with rebuild-on-mismatch (scoped allowlist captures
+  rows, grant-gated per table with fail-closed refusal, TTL/force-refresh
+  snapshot persistence (scoped allowlist captures
   reflect allowlisted tables only and never touch the snapshot store, so a
   subset never overwrites the full-catalog row); connectivity probes
   (`SELECT 1` for Postgres/Oracle, info ping for search) typed to
@@ -24,9 +24,8 @@ writes outside platform visibility, no trigger).
   builders carry no SDK imports. The snapshot table
   (`datasource_catalog_snapshot`, investigations chain, tenant RLS) is the
   single recorded exception to the no-owned-persistence row for this
-  component: a content fingerprint is the concrete invalidation trigger the
-  caching contract demands, so this is a triggered snapshot, not an
-  untriggered cache.
+  component: `checked_at`, `max_age_s`, and `force_refresh` are the explicit
+  refresh policy, so this is a time-bounded snapshot, not an untriggered cache.
 - **Interfaces:** `interface.py` gains one port per build step
   (`LogSearchPort` first, `DatabaseCatalogPort` second). Requests and results
   are never shared across ports.
@@ -48,7 +47,7 @@ elastic adapter: scoped indices, typed errors, missing-index empty (landed)
 fakes + contract tests per port (landed)
 live-gated test via INQUEST_TEST_ELASTIC_DSN (landed)
 database catalog: reflected catalog into shared TableSchema rows, grant-gated
-  per table, fingerprint-gated snapshot on the investigations chain (landed)
+  per table, TTL/force-refresh snapshot on the investigations chain (landed)
 connectivity probes: SELECT 1 and info ping typed to ProbeStatus with latency,
   runners implementing ProbePort via profile plus secret resolution (landed)
 diagnostic queries: planner renders SQLAlchemy Core from allowlisted catalog
@@ -66,11 +65,10 @@ clean ruff, mypy strict, and pytest with the coverage floor held.
 ## Data Storage
 
 One owned table: `datasource_catalog_snapshot` on the investigations chain
-(tenant RLS), holding the fingerprinted catalog snapshot per
+(tenant RLS), holding the timestamped catalog snapshot per
 (tenant, datasource). This is the single recorded exception to the
-no-owned-persistence row for this component; the fingerprint is the concrete
-invalidation trigger the caching contract demands, so the table holds a
-triggered snapshot, never an untriggered cache. No boundary cache: every query
+no-owned-persistence row for this component. `checked_at`, `max_age_s`, and
+`force_refresh` are the explicit refresh policy. No boundary cache: every query
 still hits the tenant system live; only the catalog shape is snapshotted.
 
 ## Diagnostic queries
@@ -86,8 +84,8 @@ needs its `db.read` grant, and the exact verbatim string executes
 byte-for-byte — never re-rendered, never saved. Bankable `?`-only templates
 persist per tenant in `diagnostic_query_bank` (investigations chain, tenant
 RLS, hard cap 10000 per tenant, execution counts as attempts not successes);
-reuse requires a hash match plus a catalog-fingerprint match, else re-resolve
-or fail loud. Only the ROW family raises and retries (up to 5 attempts per
+reuse validates each saved table and required column directly against the
+current catalog and rechecks grants, else re-resolve or fail loud. Only the ROW family raises and retries (up to 5 attempts per
 query, no leg cap, correctness over speed); every other family keeps the miss
 discipline. MCP transport notes: Crystal speaks CRLF-framed SSE and requires
 the `notifications/initialized` handshake before any request; the SSE caller

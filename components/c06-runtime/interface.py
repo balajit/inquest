@@ -24,7 +24,6 @@ from inquest.runtime.db import (
     ReflectedColumn,
     ReflectedTable,
     StoredCatalog,
-    fingerprint_tables,
     map_db_error,
     reflect_to_tables,
 )
@@ -38,7 +37,6 @@ from inquest.runtime.diagnostics import (
     PlanReason,
     VerbatimQuery,
     build_template,
-    catalog_fingerprint,
     plan_queries,
     template_hash,
     validate_select_only,
@@ -87,15 +85,18 @@ from inquest.runtime.probes import (
 )
 from inquest.runtime.querybank import (
     BANK_HARD_CAP,
+    DependencyEnvelope,
     QueryBankFullError,
     QueryBankPort,
     SavedQuery,
+    TableDependency,
     revalidate,
-    template_tables,
+    template_dependencies,
 )
 
 __all__ = [
     "BANK_HARD_CAP",
+    "DependencyEnvelope",
     "ConfigDiff",
     "ConfigFlip",
     "ConfigSnapshotError",
@@ -137,6 +138,7 @@ __all__ = [
     "ReflectedColumn",
     "ReflectedTable",
     "SavedQuery",
+    "TableDependency",
     "SearchCaller",
     "SearchProbeRunner",
     "SqlclAdapter",
@@ -154,12 +156,10 @@ __all__ = [
     "build_sqlcl_adapter",
     "build_stdio_caller",
     "build_template",
-    "catalog_fingerprint",
     "close_stdio_caller",
     "config_fingerprint",
     "diff_configs",
     "execute_with_retry",
-    "fingerprint_tables",
     "map_db_error",
     "normalize_query",
     "parse_search_payload",
@@ -173,6 +173,6 @@ __all__ = [
     "run_search_probe",
     "scope_index",
     "template_hash",
-    "template_tables",
+    "template_dependencies",
     "validate_select_only",
 ]

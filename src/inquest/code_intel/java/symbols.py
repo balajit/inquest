@@ -50,7 +50,11 @@ def visit(walker: _Walker, node: Node, depth: int) -> None:
             name = _text(walker.data, name_node)
             prefix = _prefix(walker)
             qualified = f"{prefix}#{name}" if prefix else name
-            _emit(walker, node, node, name, qualified, SymbolKind.METHOD)
+            parameters = node.child_by_field_name("parameters")
+            discriminator = (
+                _statement_text(walker.data, parameters) if parameters is not None else ""
+            )
+            _emit(walker, node, node, name, qualified, SymbolKind.METHOD, discriminator)
         if depth < walker.max_depth:
             for child in node.children:
                 visit(walker, child, depth + 1)

@@ -92,7 +92,7 @@ def test_annotated_receivers_resolve() -> None:
     assert find.callee is not None
     assert find.callee.qualified_name == "shop.store.ProductStore.find"
     assert find.caller.qualified_name == "shop.service.checkout"
-    assert find.caller.content_key != "0" * 64
+    assert find.caller.path == "shop/service.py"
     (total,) = _by_name(calls, "product.total")
     assert total.status is OutcomeStatus.RESOLVED
 

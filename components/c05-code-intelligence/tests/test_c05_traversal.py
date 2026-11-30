@@ -226,7 +226,9 @@ def _hub_fixture() -> tuple[list[TableSchema], list[DbOperationRef]]:
     def op(table: str, count: int) -> list[DbOperationRef]:
         return [
             DbOperationRef(
-                symbol_ref=SymbolRef(scope=scope, qualified_name="m.func", content_key="0" * 64),
+                symbol_ref=SymbolRef(
+                    scope=scope, path="m.py", qualified_name="m.func", kind="function"
+                ),
                 table_ref=TableRef(datasource_id="shop", table_name=table),
                 operation=DbOperation.SELECT,
                 confidence=OutcomeStatus.RESOLVED,
@@ -269,7 +271,9 @@ def test_ranking_ignores_unknown_tables() -> None:
     operations = [
         *operations,
         DbOperationRef(
-            symbol_ref=SymbolRef(scope=scope, qualified_name="m.func", content_key="0" * 64),
+            symbol_ref=SymbolRef(
+                scope=scope, path="m.py", qualified_name="m.func", kind="function"
+            ),
             table_ref=TableRef(datasource_id="shop", table_name="ghost"),
             operation=DbOperation.SELECT,
             confidence=OutcomeStatus.RESOLVED,
@@ -290,7 +294,7 @@ def test_ranking_empty_is_empty() -> None:
 def test_bare_operation_does_not_guess_between_schemas() -> None:
     """A bare static operation stays unlinked when schemas collide."""
     operation = DbOperationRef(
-        symbol_ref=SymbolRef(scope=_scope(), qualified_name="m.func", content_key="0" * 64),
+        symbol_ref=SymbolRef(scope=_scope(), path="m.py", qualified_name="m.func", kind="function"),
         table_ref=TableRef(datasource_id="shop", table_name="orders"),
         operation=DbOperation.SELECT,
         confidence=OutcomeStatus.RESOLVED,

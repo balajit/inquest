@@ -309,13 +309,39 @@ def make_app(  # type: ignore[no-untyped-def]
 
     from inquest.code_intel.search import CodeSearchService
     from inquest.edge.app import EdgeServices, create_app
+    from inquest.edge.enforcement import SessionState
+    from inquest.edge.operator_deps import OperatorServices
     from inquest.evidence.gateway import InMemoryEvidenceGateway
     from inquest.runtime.db import InMemoryCatalogStore
     from inquest.runtime.logs import InMemoryLogSearchService
     from inquest.runtime.services import build_database_catalog_service
     from tests.doubles import AllowAllGrants
+    from tests.doubles.operator_ports import (
+        FakeApplications,
+        FakeCandidates,
+        FakeCredentials,
+        FakeDatasourceCatalog,
+        FakeMemberships,
+        FakeOperators,
+        FakeOperatorSecrets,
+        FakeRegistry,
+        FakeTenants,
+        FakeUsers,
+    )
 
     grants = grants or AllowAllGrants()
+    operator_services = OperatorServices(
+        operators=FakeOperators(),
+        tenants=FakeTenants(),
+        users=FakeUsers(),
+        memberships=FakeMemberships(),
+        operator_secrets=FakeOperatorSecrets(),
+        applications=FakeApplications(),
+        candidates=FakeCandidates(),
+        datasources=FakeDatasourceCatalog(),
+        credentials=FakeCredentials(),
+        registry=FakeRegistry(),
+    )
     app: FastAPI = create_app(
         EdgeServices(
             code_search=CodeSearchService(),
@@ -323,6 +349,9 @@ def make_app(  # type: ignore[no-untyped-def]
             catalog=catalog or build_database_catalog_service(grants, InMemoryCatalogStore()),
             evidence=evidence or InMemoryEvidenceGateway(grants, rows=tuple(evidence_rows or ())),
             checkout_root=checkout_root,
-        )
+        ),
+        operator_services=operator_services,
+        enforce_auth=False,
+        test_session=SessionState(user_id="integration-test", tenant_id="t", is_root=True),
     )
     return app

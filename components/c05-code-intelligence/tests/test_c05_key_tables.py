@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from inquest.code_intel import (
-    content_key_for,
     parse_ddl,
     rank_key_tables,
 )
@@ -41,8 +40,9 @@ def _operations(names: list[str]) -> list[DbOperationRef]:
     scope = RevisionScope(repo_ref="shop", revision="rev-1")
     symbol = SymbolRef(
         scope=scope,
+        path="src/OrderDao.java",
         qualified_name="shop.OrderDao#count",
-        content_key=content_key_for("count"),
+        kind="method",
     )
     return [
         DbOperationRef(

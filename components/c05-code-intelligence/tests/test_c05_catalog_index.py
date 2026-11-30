@@ -12,7 +12,6 @@ from inquest.code_intel import (
     TableRef,
     TableSchema,
     build_catalog_index,
-    content_key_for,
     grant_resource_forms,
     match_table,
 )
@@ -35,8 +34,9 @@ def _op(name: str, schema: str | None = None) -> DbOperationRef:
     return DbOperationRef(
         symbol_ref=SymbolRef(
             scope=RevisionScope(repo_ref="acme/app", revision="rev-001"),
+            path="src/Orders.java",
             qualified_name="acme.app.Orders#list",
-            content_key=content_key_for("select"),
+            kind="method",
         ),
         table_ref=TableRef(datasource_id="shop", schema_name=schema, table_name=name),
         operation=DbOperation.SELECT,

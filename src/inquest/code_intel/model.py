@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -33,27 +32,17 @@ class SymbolKind(StrEnum):
 
 
 class SymbolRef(BaseModel):
-    """Stable identity for one code symbol. Survives line drift via content_key."""
+    """Natural identity for one declaration; body edits do not change it."""
 
     model_config = ConfigDict(frozen=True)
 
     scope: RevisionScope = Field(description="Pinned checkout owning the symbol.")
+    path: str = Field(min_length=1, description="Repo-relative declaration path.")
     qualified_name: str = Field(min_length=1, description="E.g. com.foo.Bar#method.")
-    content_key: str = Field(
-        pattern=r"^[0-9a-f]{64}$", description="SHA-256 of the symbol's normalized bytes."
+    kind: SymbolKind = Field(description="Declaration kind.")
+    declaration_discriminator: str = Field(
+        default="", description="Normalized declaration signature for overloads."
     )
-
-
-def content_key_for(source: str | bytes) -> str:
-    """Hash one symbol's own span. CRLF and BOM normalize; nothing else changes."""
-    if isinstance(source, str):
-        raw = source.encode("utf-8")
-    else:
-        raw = source
-    if raw.startswith(b"\xef\xbb\xbf"):
-        raw = raw[3:]
-    normalized = raw.replace(b"\r\n", b"\n")
-    return hashlib.sha256(normalized).hexdigest()
 
 
 class CodeSymbol(BaseModel):

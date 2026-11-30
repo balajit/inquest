@@ -11,7 +11,6 @@ from inquest.code_intel import (
     ParseOutcome,
     RevisionScope,
     SymbolKind,
-    content_key_for,
     parse_source,
 )
 from inquest.code_intel.grammars import UnsupportedLanguageError
@@ -58,8 +57,17 @@ def test_python_fixture_symbols() -> None:
         23,
         25,
     )
-    assert by_name["sample.import os"].ref.content_key == content_key_for("import os")
+    assert by_name["sample.import os"].ref.path == "sample.py"
     assert all(s.path == "sample.py" for s in outcome.symbols)
+
+
+def test_symbol_identity_includes_path_and_kind() -> None:
+    """A body edit does not alter identity; a path move does."""
+    first = parse_source(_scope(), "one.py", "def run():\n    return 1\n").symbols[0].ref
+    edited = parse_source(_scope(), "one.py", "def run():\n    return 2\n").symbols[0].ref
+    moved = parse_source(_scope(), "two.py", "def run():\n    return 2\n").symbols[0].ref
+    assert first == edited
+    assert first != moved
 
 
 def test_java_fixture_symbols() -> None:

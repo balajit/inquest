@@ -453,6 +453,16 @@ class CodeDdlDocument(BaseModel):
     text: str = Field(default="", description="Full DDL text.")
 
 
+class DdlLimitation(BaseModel):
+    """One bounded DDL operation that was not applied."""
+
+    model_config = ConfigDict(frozen=True)
+
+    path: str = Field(min_length=1, description="DDL source path.")
+    operation: str = Field(min_length=1, description="Observed SQL operation.")
+    reason: str = Field(min_length=1, description="Why the operation was not applied.")
+
+
 class CodeTableLinkRequest(BaseModel):
     """Link code-to-table operations against a static DDL catalog."""
 
@@ -478,6 +488,7 @@ class CodeTableLinkResult(BaseModel):
     tables: list[TableSchema] = Field(default_factory=list)
     linked: list[DbOperationRef] = Field(default_factory=list)
     unlinked_tables: list[str] = Field(default_factory=list)
+    limitations: list[DdlLimitation] = Field(default_factory=list)
 
 
 @runtime_checkable
@@ -598,8 +609,19 @@ def link_tables(request: CodeTableLinkRequest) -> CodeTableLinkResult:
         request.datasource_id,
     )
     catalog: dict[tuple[str, str], TableSchema] = {}
+    limitations: list[DdlLimitation] = []
     for document in request.ddl_documents:
         _parse_into(document.text, catalog, request.datasource_id)
+        for statement in _split_statements(_strip_comments(document.text)):
+            operation = statement.strip().split(None, 1)[0].upper() if statement.strip() else ""
+            if operation and not re.match(r"^(CREATE|ALTER)\s+(TABLE)\b", statement, re.I):
+                limitations.append(
+                    DdlLimitation(
+                        path=document.path,
+                        operation=operation,
+                        reason="operation is outside the bounded CREATE TABLE/ALTER TABLE subset",
+                    )
+                )
     for bound in request.bindings:
         key = _table_key(bound.schema_name, bound.table_ref.table_name)
         if key in catalog or _binding_host_key(catalog, bound) is not None:
@@ -612,14 +634,19 @@ def link_tables(request: CodeTableLinkRequest) -> CodeTableLinkResult:
             continue
         catalog[key] = bound
     tables = list(catalog.values())
-    linked: list[DbOperationRef] = []
-    unlinked: set[str] = set()
-    for operation in request.operations:
-        if _match_table(tables, operation.table_ref) is None:
-            unlinked.add(operation.table_ref.table_name)
+    linked_operations: list[DbOperationRef] = []
+    unlinked_names: set[str] = set()
+    for db_operation in request.operations:
+        if _match_table(tables, db_operation.table_ref) is None:
+            unlinked_names.add(db_operation.table_ref.table_name)
         else:
-            linked.append(operation)
-    return CodeTableLinkResult(tables=tables, linked=linked, unlinked_tables=sorted(unlinked))
+            linked_operations.append(db_operation)
+    return CodeTableLinkResult(
+        tables=tables,
+        linked=linked_operations,
+        unlinked_tables=sorted(unlinked_names),
+        limitations=limitations,
+    )
 
 
 class KeyTableRank(BaseModel):
@@ -804,6 +831,7 @@ class CodeTableLinkService:
 
 __all__ = [
     "CodeDdlDocument",
+    "DdlLimitation",
     "CodeHubScore",
     "CodeTableLinkPort",
     "CodeTableLinkRequest",

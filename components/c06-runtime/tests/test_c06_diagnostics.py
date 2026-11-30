@@ -1,4 +1,4 @@
-"""C06 diagnostic planning tests: templates, guardrails, hashing, catalog matching."""
+"""C06 diagnostic planning tests: templates, guardrails, dependencies, catalog matching."""
 
 from __future__ import annotations
 
@@ -36,11 +36,11 @@ from inquest.runtime.diagnostics import (
     _tables_in_sql,
     build_final,
     build_template,
-    catalog_fingerprint,
     plan_queries,
     template_hash,
     validate_select_only,
 )
+from inquest.runtime.querybank import DependencyEnvelope, TableDependency
 from tests.doubles import ScriptedCatalog, ScriptedQueryBank
 from tests.doubles.grant_ports import AllowAllGrants
 from tests.doubles.mcp_ports import ScriptedMcpQuery
@@ -51,7 +51,12 @@ def _scope() -> RevisionScope:
 
 
 def _ref(name: str) -> SymbolRef:
-    return SymbolRef(scope=_scope(), qualified_name=name, content_key="0" * 64)
+    return SymbolRef(
+        scope=_scope(),
+        path="src/Controller.java",
+        qualified_name=name,
+        kind="method",
+    )
 
 
 def _catalog() -> list[TableSchema]:
@@ -150,17 +155,6 @@ def test_template_hash_stable_and_value_free() -> None:
         build_template(other[0], catalog), other[0].tables, "postgresql"
     )
     assert "28000" not in template and "99999" not in build_template(other[0], catalog)
-
-
-def test_catalog_fingerprint_changes_with_shape() -> None:
-    """One column rename changes the fingerprint; identical catalogs agree."""
-    left = catalog_fingerprint(_catalog())
-    assert left == catalog_fingerprint(_catalog())
-    altered = _catalog()
-    renamed = altered[0].model_copy(
-        update={"columns": (ColumnSchema(name="id", data_type="INTEGER"),)}
-    )
-    assert catalog_fingerprint([renamed, altered[1]]) != left
 
 
 def test_validate_select_only_matrix() -> None:
@@ -456,11 +450,14 @@ def test_inline_gate_names_missing_tables_on_stale_template() -> None:
             id=query_id,
             tenant_id="t",
             template="SELECT 1",
-            tables=(TableRef(datasource_id="shop", table_name="ghost"),),
+            dependencies=DependencyEnvelope(
+                tables=(TableDependency(table=TableRef(datasource_id="shop", table_name="ghost")),),
+                reason=PlanReason.PK_LOOKUP,
+                dialect=DatabaseDialect.POSTGRESQL,
+            ),
             dialect=DatabaseDialect.POSTGRESQL,
             reason=PlanReason.PK_LOOKUP,
             created=datetime.now(UTC),
-            catalog_hash="0" * 64,
         )
     )
     runner = DiagnosticRunner(
@@ -501,11 +498,16 @@ def test_inline_gate_proceeds_when_changed_hash_resolves() -> None:
             id=query_id,
             tenant_id="t",
             template="SELECT 1",
-            tables=(TableRef(datasource_id="shop", table_name="orders"),),
+            dependencies=DependencyEnvelope(
+                tables=(
+                    TableDependency(table=TableRef(datasource_id="shop", table_name="orders")),
+                ),
+                reason=PlanReason.PK_LOOKUP,
+                dialect=DatabaseDialect.POSTGRESQL,
+            ),
             dialect=DatabaseDialect.POSTGRESQL,
             reason=PlanReason.PK_LOOKUP,
             created=datetime.now(UTC),
-            catalog_hash="0" * 64,
         )
     )
     runner = DiagnosticRunner(
@@ -528,7 +530,7 @@ def test_inline_gate_proceeds_when_changed_hash_resolves() -> None:
     )
     stored = bank.get("t", query_id)
     assert stored is not None
-    assert stored.catalog_hash != "0" * 64
+    assert stored.dependencies.tables[0].table.table_name == "orders"
 
 
 def _schema_catalog() -> list[TableSchema]:

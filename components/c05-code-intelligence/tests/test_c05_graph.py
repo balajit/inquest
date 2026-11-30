@@ -177,7 +177,7 @@ def test_sidecar_adds_external_names() -> None:
         )
     )
     added = next(n for n in result.nodes if n.ref.qualified_name == "util.helper")
-    assert added.ref.content_key == "0" * 64
+    assert added.ref.path == "util.py"
     assert added.path == "util.py"
     refined = [e for e in result.edges if e.display == "helper" and e.target is not None]
     assert len(refined) == 1
@@ -211,7 +211,8 @@ def test_sidecar_conflict_keeps_parsed() -> None:
             scope=scope, symbols=symbols, calls=facts.calls, accesses=[], sidecars=[sidecar]
         )
     )
-    assert len([n for n in result.nodes if n.ref.qualified_name == "m.A.go"]) == 1
+    assert len([n for n in result.nodes if n.ref.qualified_name == "m.A.go"]) == 2
+    assert len([n for n in result.nodes if n.ref.path == "m.py"]) == 3
     assert next(n for n in result.nodes if n.ref.qualified_name == "m.A.go").ref == parsed.ref
 
 

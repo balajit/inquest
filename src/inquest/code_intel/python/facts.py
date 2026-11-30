@@ -506,7 +506,12 @@ def _type_caller(file_ctx: _FileCtx, owner: str, scope: RevisionScope) -> Symbol
     ref = file_ctx.type_refs.get(owner)
     if ref is not None:
         return ref
-    return SymbolRef(scope=scope, qualified_name=owner, content_key="0" * 64)
+    return SymbolRef(
+        scope=scope,
+        path=file_ctx.path,
+        qualified_name=owner,
+        kind=SymbolKind.CLASS,
+    )
 
 
 def _owner_name(file_ctx: _FileCtx) -> str:
@@ -750,7 +755,12 @@ def _visit_function(
     method_owner = owner if file_ctx.type_stack else ""
     caller = file_ctx.callers.get((qualified, node.start_point.row + 1))
     if caller is None:
-        caller = SymbolRef(scope=scope, qualified_name=qualified, content_key="0" * 64)
+        caller = SymbolRef(
+            scope=scope,
+            path=file_ctx.path,
+            qualified_name=qualified,
+            kind=SymbolKind.METHOD if method_owner else SymbolKind.FUNCTION,
+        )
     func = _FuncCtx(caller=caller, owner=method_owner)
     parameters = node.child_by_field_name("parameters")
     if parameters is not None:
@@ -1208,8 +1218,8 @@ def _field_ref(
 ) -> tuple[SymbolRef | None, OutcomeStatus]:
     """Identity for a declared field, or UNRESOLVED when never declared.
 
-    Annotation-declared fields without their own symbol span take a zero-key
-    ref: the qualified name carries the identity, and RESOLVED reports that
+    Annotation-declared fields without their own symbol span use a natural
+    qualified identity, and RESOLVED reports that
     the name is a known field of the type rather than a guess. Field refs
     join with a hash (``Type#name``) while method symbols join with dots,
     so a field can never collide with a same-named method.
@@ -1220,7 +1230,12 @@ def _field_ref(
     while current is not None and current not in seen:
         seen.add(current)
         if (current, name) in file_ctx.declared_fields:
-            ref = SymbolRef(scope=scope, qualified_name=f"{current}#{name}", content_key="0" * 64)
+            ref = SymbolRef(
+                scope=scope,
+                path=file_ctx.path,
+                qualified_name=f"{current}#{name}",
+                kind=SymbolKind.FIELD,
+            )
             if depth > 0:
                 return ref, OutcomeStatus.PARTIAL
             return ref, OutcomeStatus.RESOLVED

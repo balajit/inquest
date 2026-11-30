@@ -23,7 +23,7 @@ from sqlalchemy.dialects import sqlite
 
 from inquest.code_intel.catalog import grant_resource_forms
 from inquest.code_intel.facts import CodeFactsPort
-from inquest.code_intel.model import DbOperationRef, RevisionScope, TableSchema
+from inquest.code_intel.model import DbOperationRef, RevisionScope, TableRef, TableSchema
 from inquest.foundation.http.core.blocking import run_blocking
 from inquest.foundation.logging import bounded, get_logger
 from inquest.foundation.telemetry import timed, traced
@@ -849,26 +849,6 @@ class DiagnosticEvidence(BaseModel):
     note: str = Field(default="", description="Why partial; empty when observed.")
 
 
-def catalog_fingerprint(catalog: Sequence[TableSchema]) -> str:
-    """Content hash of a live catalog. Reuse trigger for banked templates."""
-    from inquest.runtime.db import ReflectedColumn, ReflectedTable, fingerprint_tables
-
-    reflected = [
-        ReflectedTable(
-            name=schema.table_ref.table_name,
-            schema_name=schema.table_ref.schema_name,
-            columns=tuple(
-                ReflectedColumn(name=c.name, data_type=c.data_type, nullable=c.nullable)
-                for c in schema.columns
-            ),
-            primary_key=tuple(schema.primary_key),
-            foreign_keys=tuple(schema.foreign_keys),
-        )
-        for schema in catalog
-    ]
-    return fingerprint_tables(reflected)
-
-
 class DiagnosticRunner:
     """Plan, guard, bank, and execute diagnostic SQL. Failures raise, never degrade."""
 
@@ -949,7 +929,7 @@ class DiagnosticRunner:
     ) -> DiagnosticEvidence:
         """Run one diagnostic question end to end. Raises on failure; empty is valid."""
         from inquest.runtime.db import DatabaseCatalogRequest
-        from inquest.runtime.querybank import SavedQuery, template_tables
+        from inquest.runtime.querybank import SavedQuery, template_dependencies
 
         config = self._config
         limit = min(row_limit or config.row_limit, config.row_limit)
@@ -983,7 +963,6 @@ class DiagnosticRunner:
                 timeout=config.timeout_s,
             )
             catalog = [t for t in captured.tables if t.table_ref.datasource_id]
-            fingerprint = catalog_fingerprint(catalog)
             index = _table_index(catalog)
             qindex = _qualified_table_index(catalog)
             plans = plan_queries(
@@ -1008,26 +987,74 @@ class DiagnosticRunner:
             for plan in plans:
                 template = build_template(plan, index)
                 query_id = template_hash(template, plan.tables, source.dialect.value)
+                from inquest.runtime.querybank import revalidate
+
+                def _grant_check(table: TableRef, source_id: str = source.datasource_id) -> bool:
+                    return any(
+                        self._grants.check(
+                            question.tenant_id,
+                            "db.read",
+                            source_id,
+                            resource,
+                        ).allow
+                        for resource in grant_resource_forms(
+                            table.schema_name or "", table.table_name
+                        )
+                    )
+
+                from inquest.runtime.querybank import JoinDependency
+
+                required_columns: dict[str, tuple[str, ...]] = {plan.table: plan.columns}
+                for join in plan.joins:
+                    required_columns[plan.table] = tuple(
+                        dict.fromkeys((*required_columns[plan.table], join.left_column))
+                    )
+                    required_columns[join.table] = (join.right_column,)
                 stored = self._bank.save(
                     SavedQuery(
                         id=query_id,
                         tenant_id=question.tenant_id,
                         template=template,
-                        tables=template_tables(plan.tables, source.datasource_id),
+                        dependencies=template_dependencies(
+                            plan.tables,
+                            required_columns,
+                            tuple(
+                                JoinDependency(
+                                    left_table=TableRef(
+                                        datasource_id=source.datasource_id,
+                                        table_name=plan.table,
+                                    ),
+                                    left_column=join.left_column,
+                                    right_table=TableRef(
+                                        datasource_id=source.datasource_id,
+                                        table_name=join.table,
+                                    ),
+                                    right_column=join.right_column,
+                                )
+                                for join in plan.joins
+                            ),
+                            plan.kind,
+                            source.dialect,
+                            catalog,
+                            source.datasource_id,
+                        ),
                         dialect=source.dialect,
                         reason=plan.kind,
                         created=datetime.now(UTC),
-                        catalog_hash=fingerprint,
                     )
                 )
-                stored_tables = [table.table_name for table in stored.tables]
-                from functools import partial
 
-                from inquest.runtime.querybank import revalidate
-
-                resolve = partial(_match_qualified_table, qindex, None)
-                if not revalidate(stored, fingerprint, resolve):
-                    missing = sorted(name for name in stored_tables if resolve(name) is None)
+                if not revalidate(stored, catalog, _grant_check):
+                    missing = [
+                        dependency.table.table_name
+                        for dependency in stored.dependencies.tables
+                        if _match_qualified_table(
+                            qindex,
+                            dependency.table.schema_name,
+                            dependency.table.table_name,
+                        )
+                        is None
+                    ]
                     logger.warning(
                         "diagnostic template unresolvable tenant_id=%s query=%s missing=%s",
                         question.tenant_id,
@@ -1040,9 +1067,7 @@ class DiagnosticRunner:
                 final_sql = build_final(plan, index, source.dialect.value)
                 validate_select_only(final_sql)
                 result = await execute_with_retry(port, final_sql, config, server)
-                _ = self._bank.record_execution(
-                    question.tenant_id, query_id, datetime.now(UTC), fingerprint
-                )
+                _ = self._bank.record_execution(question.tenant_id, query_id, datetime.now(UTC))
                 rows, cut = _render_rows(
                     result.rows,
                     plan,

@@ -186,7 +186,6 @@ def test_evidence_logs_request_and_landmark(
             tenant_id="t",
             datasource_id="shop",
             dialect=DatabaseDialect.POSTGRESQL,
-            fingerprint="fp-1",
             tables=(
                 TableSchema(
                     table_ref=TableRef(datasource_id="shop", table_name="orders"),
@@ -1269,7 +1268,6 @@ def test_intake_vocabulary_logs_request_and_landmark(
                 tenant_id="t",
                 datasource_id="shop",
                 dialect=DatabaseDialect.POSTGRESQL,
-                fingerprint="fp-1",
                 tables=(
                     TableSchema(
                         table_ref=TableRef(datasource_id="shop", table_name="orders"),
@@ -1298,7 +1296,6 @@ def test_intake_vocabulary_logs_request_and_landmark(
         and "profile=checkout" in line
         and "revision=rev-2" in line
         and "tables=1" in line
-        and "fp-1" in line
         for line in infos
     )
 
@@ -2047,7 +2044,6 @@ def test_catalog_counts_refresh_logs_request_and_landmark(
         ReflectedColumn,
         ReflectedTable,
         StoredCatalog,
-        fingerprint_tables,
         reflect_to_tables,
     )
     from tests.doubles import AllowAllGrants
@@ -2066,7 +2062,6 @@ def test_catalog_counts_refresh_logs_request_and_landmark(
                 tenant_id="t",
                 datasource_id="shop",
                 dialect=DatabaseDialect.ORACLE,
-                fingerprint=fingerprint_tables([table]),
                 tables=reflect_to_tables([table], "shop"),
                 counts={"billing.orders": 5},
                 counts_at=now - timedelta(hours=25),

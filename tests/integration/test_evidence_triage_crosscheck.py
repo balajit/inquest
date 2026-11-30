@@ -21,6 +21,7 @@ from inquest.code_intel.model import RevisionScope
 from inquest.code_intel.search import CodeSearchService
 from inquest.code_intel.tables import CodeTableLinkService
 from inquest.edge.app import EdgeServices, create_app
+from inquest.edge.enforcement import SessionState
 from inquest.evidence.fanout import FannedOutEvidenceGateway, GatewayProviders
 from inquest.evidence.model import EvidenceSource
 from inquest.runtime.checkout import read_checkout
@@ -138,7 +139,9 @@ def test_evidence_triage_crosscheck(es_index, pg_dsn, snapshot_pool, tmp_path) -
                 catalog=catalog,
                 evidence=FannedOutEvidenceGateway(providers),
                 checkout_root=tmp_path,
-            )
+            ),
+            enforce_auth=False,
+            test_session=SessionState(user_id="integration-test", tenant_id="t", is_root=True),
         )
         with running_server(app) as url:
             joined = httpx.post(

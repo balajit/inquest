@@ -14,19 +14,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from inquest.code_intel.capabilities import scan_repo_capabilities
-from inquest.code_intel.db_mapping import build_proposal
+from inquest.code_intel.db_mapping import DbMappingFinding, build_proposal
 from inquest.code_intel.java.db_mapping import (
     JavaDbMappingDocument,
     JavaDbMappingRequest,
     extract_java_mappings,
 )
+from inquest.code_intel.model import RevisionScope, TableSchema
+from inquest.code_intel.parse import OversizedSource, parse_source
 from inquest.code_intel.python.db_mapping import (
     PythonDbMappingDocument,
     PythonDbMappingRequest,
     extract_python_mappings,
 )
 from inquest.code_intel.service_names import extract_provides, extract_service_names
+from inquest.code_intel.tables import DdlLimitation, parse_ddl
 from inquest.foundation.logging import get_logger
 
 logger = get_logger(__name__)
@@ -47,6 +52,116 @@ class FactsDocument(Protocol):
     def text(self) -> str: ...
 
 
+class TextDocument(Protocol):
+    @property
+    def text(self) -> str: ...
+
+    @property
+    def path(self) -> str: ...
+
+
+class FileAnalysis(BaseModel):
+    """Outcome for one discovered source or mapping file."""
+
+    model_config = ConfigDict(frozen=True)
+
+    path: str = Field(min_length=1)
+    language: str = Field(min_length=1)
+    status: str = Field(min_length=1)
+    symbols: int = Field(default=0, ge=0)
+    error: str = ""
+
+
+class RepositoryAnalysis(BaseModel):
+    """Complete/partial/failed repository analysis with bounded evidence."""
+
+    model_config = ConfigDict(frozen=True)
+
+    scope: RevisionScope
+    status: str = Field(description="COMPLETE, PARTIAL, or FAILED.")
+    discovered_files: int = Field(ge=0)
+    analyzed_files: int = Field(ge=0)
+    skipped_files: int = Field(ge=0)
+    failed_files: int = Field(ge=0)
+    files: tuple[FileAnalysis, ...] = ()
+    mapping_findings: tuple[DbMappingFinding, ...] = ()
+    unknown_tables: tuple[str, ...] = ()
+    ddl_tables: tuple[TableSchema, ...] = ()
+    ddl_limitations: tuple[DdlLimitation, ...] = ()
+    limitations: tuple[str, ...] = ()
+    stage_failures: tuple[str, ...] = ()
+
+
+def analyze_repository(
+    scope: RevisionScope,
+    facts_docs: Sequence[FactsDocument],
+    ddl_docs: Sequence[TextDocument] = (),
+    mapping_docs: Sequence[TextDocument] = (),
+    xml_skips: Sequence[str] = (),
+) -> RepositoryAnalysis:
+    """Analyze a bounded repository snapshot without hiding file-level gaps."""
+    files: list[FileAnalysis] = []
+    symbols = 0
+    failures: list[str] = []
+    for document in facts_docs:
+        try:
+            language = "java" if document.path.lower().endswith(".java") else "python"
+            outcome = parse_source(scope, document.path, document.text)
+            symbols += len(outcome.symbols)
+            files.append(
+                FileAnalysis(
+                    path=document.path,
+                    language=language,
+                    status="ANALYZED",
+                    symbols=len(outcome.symbols),
+                )
+            )
+        except OversizedSource as exc:
+            files.append(
+                FileAnalysis(
+                    path=document.path, language="source", status="SKIPPED", error=str(exc)
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - repository report retains stage failure
+            detail = f"{document.path}: {type(exc).__name__}: {str(exc)[:200]}"
+            failures.append(detail)
+            files.append(
+                FileAnalysis(path=document.path, language="source", status="FAILED", error=detail)
+            )
+    ddl_texts = [document.text for document in ddl_docs]
+    ddl_tables = tuple(table for text in ddl_texts for table in parse_ddl(text, scope.repo_ref))
+    java_result = extract_java_mappings(
+        JavaDbMappingRequest(
+            documents=[JavaDbMappingDocument(path=doc.path, text=doc.text) for doc in mapping_docs]
+        )
+    )
+    python_result = extract_python_mappings(
+        PythonDbMappingRequest(
+            documents=[
+                PythonDbMappingDocument(path=doc.path, text=doc.text) for doc in mapping_docs
+            ]
+        )
+    )
+    all_findings = tuple([*java_result.findings, *python_result.findings])
+    unknown = tuple(sorted(set(java_result.unknown_tables) | set(python_result.unknown_tables)))
+    limitations = tuple([*xml_skips])
+    status = "FAILED" if failures else ("PARTIAL" if limitations or unknown else "COMPLETE")
+    return RepositoryAnalysis(
+        scope=scope,
+        status=status,
+        discovered_files=len(facts_docs) + len(ddl_docs) + len(mapping_docs),
+        analyzed_files=sum(file.status == "ANALYZED" for file in files),
+        skipped_files=sum(file.status == "SKIPPED" for file in files),
+        failed_files=len(failures),
+        files=tuple(files),
+        mapping_findings=all_findings,
+        unknown_tables=unknown,
+        ddl_tables=ddl_tables,
+        limitations=limitations,
+        stage_failures=tuple(failures),
+    )
+
+
 @dataclass(frozen=True)
 class CheckoutAnalysis:
     """Mined capture content. Empty is legal, gaps explicit."""
@@ -59,23 +174,34 @@ class CheckoutAnalysis:
     truncated: bool = False
     unknown_tables: tuple[str, ...] = field(default=())
     datasource_claims: dict[str, list[str]] = field(default_factory=dict)
+    mapping_skips: tuple[str, ...] = ()
 
 
 def collect_xml_documents(dest: Path) -> list[JavaDbMappingDocument]:
     """Bounded Spring mapper and descriptor reads. Skips oversized files."""
+    return collect_xml_documents_report(dest)[0]
+
+
+def collect_xml_documents_report(dest: Path) -> tuple[list[JavaDbMappingDocument], tuple[str, ...]]:
+    """Read XML documents and retain paths skipped by the bounded collector."""
     documents: list[JavaDbMappingDocument] = []
+    skipped: list[str] = []
     try:
         candidates = sorted(dest.rglob("*.xml"))
     except OSError:
-        return documents
+        return documents, (str(dest),)
+    for path in candidates[_MAX_XML_FILES:]:
+        skipped.append(f"{path}:xml file limit")
     for path in candidates[:_MAX_XML_FILES]:
         try:
             if path.stat().st_size > _MAX_XML_BYTES or not path.is_file():
+                skipped.append(f"{path}:xml size or file check")
                 continue
             documents.append(JavaDbMappingDocument(path=str(path), text=path.read_text("utf-8")))
         except (OSError, ValueError):
+            skipped.append(f"{path}:xml read failed")
             continue
-    return documents
+    return documents, tuple(skipped)
 
 
 def analyze_checkout(
@@ -84,6 +210,7 @@ def analyze_checkout(
     facts_docs: Sequence[FactsDocument],
     xml_docs: Sequence[JavaDbMappingDocument],
     known_datasources: Mapping[str, Sequence[str]] | None = None,
+    mapping_skips: Sequence[str] = (),
 ) -> CheckoutAnalysis:
     """Mine services, datasources, owns, and datasource claims from one checkout.
 
@@ -168,11 +295,16 @@ def analyze_checkout(
         truncated=truncated,
         unknown_tables=unknown,
         datasource_claims=claims,
+        mapping_skips=tuple(mapping_skips),
     )
 
 
 __all__ = [
     "CheckoutAnalysis",
+    "FileAnalysis",
+    "RepositoryAnalysis",
+    "analyze_repository",
     "analyze_checkout",
     "collect_xml_documents",
+    "collect_xml_documents_report",
 ]

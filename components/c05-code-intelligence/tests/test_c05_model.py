@@ -1,4 +1,4 @@
-"""Model unit tests: value types, content keys, line splitting."""
+"""Model unit tests: natural symbol identity and line splitting."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from inquest.code_intel import (
     SymbolRef,
     TableRef,
     TableSchema,
-    content_key_for,
     count_lines,
     split_lines,
 )
@@ -28,11 +27,13 @@ def _scope() -> RevisionScope:
     return RevisionScope(repo_ref="acme/app", revision="rev-001")
 
 
-def _ref(name: str = "com.foo.Bar#run", key: str | None = None) -> SymbolRef:
+def _ref(name: str = "com.foo.Bar#run") -> SymbolRef:
     return SymbolRef(
         scope=_scope(),
+        path="src/Bar.java",
         qualified_name=name,
-        content_key=key or content_key_for("void run() {}"),
+        kind=SymbolKind.METHOD,
+        declaration_discriminator="()",
     )
 
 
@@ -44,19 +45,12 @@ def test_revision_scope_is_frozen() -> None:
         RevisionScope(repo_ref="", revision="rev-001")
 
 
-def test_symbol_ref_rejects_non_hash_keys() -> None:
-    """Only 64-hex digests are valid content keys."""
-    with pytest.raises(ValidationError):
-        SymbolRef(scope=_scope(), qualified_name="a.B#c", content_key="not-a-hash")
-
-
-def test_content_key_deterministic_and_normalized() -> None:
-    """Same span hashes equal; CRLF and BOM normalize away."""
-    assert content_key_for("void run() {}") == content_key_for("void run() {}")
-    assert content_key_for(b"void run() {}") == content_key_for("void run() {}")
-    assert content_key_for("a\r\nb\r\n") == content_key_for("a\nb\n")
-    assert content_key_for("﻿x = 1") == content_key_for("x = 1")
-    assert content_key_for("a") != content_key_for("b")
+def test_symbol_ref_identity_ignores_body_and_distinguishes_overloads() -> None:
+    """Declaration identity does not include implementation bytes."""
+    first = _ref()
+    overload = first.model_copy(update={"declaration_discriminator": "(int)"})
+    assert first == _ref()
+    assert first != overload
 
 
 def test_code_symbol_span_order() -> None:

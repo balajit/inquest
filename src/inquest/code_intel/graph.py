@@ -64,7 +64,7 @@ class CodeGraphEdge(BaseModel):
 
 
 class CodeSidecarSymbol(BaseModel):
-    """One externally recorded symbol. No span, so no content key."""
+    """One externally recorded symbol with natural declaration identity."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -74,6 +74,7 @@ class CodeSidecarSymbol(BaseModel):
     kind: SymbolKind = Field(description="Closed kind.")
     start_line: int = Field(ge=1, description="First line, 1-indexed.")
     end_line: int = Field(ge=1, description="Last line, 1-indexed.")
+    declaration_discriminator: str = Field(default="", description="Overload discriminator.")
 
 
 class CodeSidecarEdge(BaseModel):
@@ -144,9 +145,15 @@ def _node_for(symbol: CodeSymbol) -> CodeGraphNode:
     )
 
 
-def _sidecar_ref(scope: RevisionScope, qualified_name: str) -> SymbolRef:
-    """Spanless identity for sidecar-only names. Zero key, never borrowed."""
-    return SymbolRef(scope=scope, qualified_name=qualified_name, content_key="0" * 64)
+def _sidecar_ref(scope: RevisionScope, symbol: CodeSidecarSymbol) -> SymbolRef:
+    """Build a natural identity for a sidecar declaration."""
+    return SymbolRef(
+        scope=scope,
+        path=symbol.path,
+        qualified_name=symbol.qualified_name,
+        kind=symbol.kind,
+        declaration_discriminator=symbol.declaration_discriminator,
+    )
 
 
 def _parent_name(qualified_name: str) -> str | None:
@@ -188,15 +195,17 @@ def assemble_graph(request: CodeGraphRequest) -> CodeGraphResult:
                 f"{sidecar.scope.repo_ref}@{sidecar.scope.revision}"
             )
     nodes: list[CodeGraphNode] = [_node_for(symbol) for symbol in request.symbols]
-    known = {node.ref.qualified_name for node in nodes}
+    known = {(node.ref.path, node.ref.qualified_name) for node in nodes}
+    sidecar_refs: dict[str, SymbolRef] = {}
     for sidecar in request.sidecars:
         for record in sidecar.symbols:
-            if record.qualified_name in known:
+            sidecar_refs.setdefault(record.qualified_name, _sidecar_ref(request.scope, record))
+            if (record.path, record.qualified_name) in known:
                 continue
-            known.add(record.qualified_name)
+            known.add((record.path, record.qualified_name))
             nodes.append(
                 CodeGraphNode(
-                    ref=_sidecar_ref(request.scope, record.qualified_name),
+                    ref=sidecar_refs[record.qualified_name],
                     path=record.path,
                     name=record.name,
                     kind=record.kind,
@@ -267,12 +276,14 @@ def assemble_graph(request: CodeGraphRequest) -> CodeGraphResult:
         for entry in sidecar.edges:
             if entry.kind is GraphEdgeKind.CONTAINS:
                 continue
-            source = by_name.get(entry.source, _sidecar_ref(request.scope, entry.source))
+            source = by_name.get(entry.source, sidecar_refs.get(entry.source))
             target = (
-                by_name.get(entry.target, _sidecar_ref(request.scope, entry.target))
+                by_name.get(entry.target, sidecar_refs.get(entry.target))
                 if entry.target is not None
                 else None
             )
+            if source is None or (entry.target is not None and target is None):
+                continue
             key = (
                 entry.kind.value,
                 source.qualified_name,

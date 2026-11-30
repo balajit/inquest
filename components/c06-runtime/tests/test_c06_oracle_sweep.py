@@ -296,7 +296,6 @@ def _stored_snapshot_for_fold() -> StoredCatalog:
         tenant_id="t",
         datasource_id="shop",
         dialect=DatabaseDialect.ORACLE,
-        fingerprint="fp-1",
         tables=(),
         counts={},
         counts_at=None,
@@ -351,7 +350,6 @@ def test_fold_signals_unchanged_advances_counts_and_clears_outcomes() -> None:
     assert updated.counts == {"billing.orders": 7}
     assert updated.counts_at == now
     assert updated.outcomes == {}
-    assert updated.fingerprint == stored.fingerprint
     assert updated.reflected_at == stored.reflected_at
     assert updated.tables == stored.tables
     assert updated.checked_at == now

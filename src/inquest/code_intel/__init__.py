@@ -27,6 +27,15 @@ from inquest.code_intel.catalog import (
     split_table_name,
     split_table_ref,
 )
+from inquest.code_intel.checkout_analysis import (
+    CheckoutAnalysis,
+    FileAnalysis,
+    RepositoryAnalysis,
+    analyze_checkout,
+    analyze_repository,
+    collect_xml_documents,
+    collect_xml_documents_report,
+)
 from inquest.code_intel.config import CodeIntelligenceConfig
 from inquest.code_intel.db_mapping import (
     DbMappingFinding,
@@ -78,7 +87,6 @@ from inquest.code_intel.model import (
     SymbolRef,
     TableRef,
     TableSchema,
-    content_key_for,
 )
 from inquest.code_intel.parse import OversizedSource, ParseOutcome, parse_source
 from inquest.code_intel.python.db_mapping import (
@@ -103,6 +111,7 @@ from inquest.code_intel.tables import (
     CodeTableLinkRequest,
     CodeTableLinkResult,
     CodeTableLinkService,
+    DdlLimitation,
     KeyTableRank,
     TableActivity,
     is_link_table,
@@ -143,6 +152,8 @@ __all__ = [
     "CodeGraphResult",
     "CodeGraphService",
     "CodeDdlDocument",
+    "CheckoutAnalysis",
+    "DdlLimitation",
     "CodeHit",
     "CodeIntelligenceConfig",
     "CodeSearchDocument",
@@ -170,6 +181,7 @@ __all__ = [
     "DbOperation",
     "DbOperationRef",
     "DbTouchpointProposal",
+    "FileAnalysis",
     "FieldAccess",
     "ForeignKeyRef",
     "GraphEdgeKind",
@@ -185,6 +197,7 @@ __all__ = [
     "PythonDbMappingRequest",
     "PythonDbMappingResult",
     "RevisionScope",
+    "RepositoryAnalysis",
     "SchemaNode",
     "SymbolKind",
     "SymbolRef",
@@ -196,8 +209,11 @@ __all__ = [
     "build_catalog_index",
     "build_code_intelligence_services",
     "build_proposal",
-    "content_key_for",
     "count_lines",
+    "analyze_checkout",
+    "analyze_repository",
+    "collect_xml_documents",
+    "collect_xml_documents_report",
     "extract_java_mappings",
     "extract_python_mappings",
     "grant_resource_forms",

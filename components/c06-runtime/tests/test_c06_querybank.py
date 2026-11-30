@@ -14,7 +14,14 @@ from inquest.foundation.persistence.core.base import InvestigationsBase
 from inquest.runtime.db import DatabaseDialect
 from inquest.runtime.diagnostics import PlanReason
 from inquest.runtime.persistence.stores import DbQueryBankStore
-from inquest.runtime.querybank import BANK_HARD_CAP, QueryBankFullError, SavedQuery
+from inquest.runtime.querybank import (
+    BANK_HARD_CAP,
+    DependencyEnvelope,
+    QueryBankFullError,
+    SavedQuery,
+    TableDependency,
+    revalidate,
+)
 from tests.doubles import ScriptedQueryBank, assert_query_bank_port_contract
 
 
@@ -23,11 +30,14 @@ def _entry(**overrides: object) -> SavedQuery:
         "id": "a" * 64,
         "tenant_id": "t",
         "template": "SELECT a FROM t WHERE a = ?",
-        "tables": (TableRef(datasource_id="shop", table_name="orders"),),
         "dialect": DatabaseDialect.POSTGRESQL,
         "reason": PlanReason.PK_LOOKUP,
         "created": datetime(2026, 1, 1, tzinfo=UTC),
-        "catalog_hash": "f" * 64,
+        "dependencies": DependencyEnvelope(
+            tables=(TableDependency(table=TableRef(datasource_id="shop", table_name="orders")),),
+            reason=PlanReason.PK_LOOKUP,
+            dialect=DatabaseDialect.POSTGRESQL,
+        ),
     }
     fields.update(overrides)
     return SavedQuery(**fields)  # type: ignore[arg-type]
@@ -49,7 +59,7 @@ def test_contract_holds_for_fake() -> None:
 def test_fake_preserves_count_on_resave() -> None:
     """Re-saving a template keeps its execution count (no reset)."""
     fake = ScriptedQueryBank(_entry())
-    first = fake.record_execution("t", "a" * 64, datetime(2026, 1, 2, tzinfo=UTC), "b" * 64)
+    first = fake.record_execution("t", "a" * 64, datetime(2026, 1, 2, tzinfo=UTC))
     assert first is not None and first.execution_count == 1
     assert fake.save(_entry()).execution_count == 1
     assert [e.id for e in fake.list("t")] == ["a" * 64]
@@ -80,10 +90,9 @@ def test_sqlite_store_round_trip() -> None:
         assert isinstance(store, object)
         stored = store.save(_entry())
         assert stored.execution_count == 0
-        recorded = store.record_execution("t", "a" * 64, datetime(2026, 1, 2, tzinfo=UTC), "c" * 64)
+        recorded = store.record_execution("t", "a" * 64, datetime(2026, 1, 2, tzinfo=UTC))
         assert recorded is not None
         assert recorded.execution_count == 1
-        assert recorded.catalog_hash == "c" * 64
         assert recorded.last_executed_at is not None
         assert store.save(_entry()).execution_count == 1
         assert [e.id for e in store.list("t")] == ["a" * 64]
@@ -103,19 +112,28 @@ def test_full_cap_fails_loud() -> None:
         raise QueryBankFullError("t")
 
 
-def test_revalidate_admits_same_hash_without_resolver() -> None:
-    """Same hash runs as-is; no resolver needed."""
-    from inquest.runtime.querybank import revalidate
+def test_revalidate_checks_direct_dependencies() -> None:
+    """Unrelated catalog changes do not matter; missing columns do."""
+    from inquest.code_intel.model import ColumnSchema, TableSchema
 
-    assert revalidate(_entry(), "f" * 64) is True
-    assert revalidate(_entry(), "f" * 64, resolve=lambda name: None) is True
-
-
-def test_revalidate_resolves_changed_hash() -> None:
-    """A changed hash admits only when every referenced table still resolves."""
-    from inquest.runtime.querybank import revalidate
-
-    entry = _entry()
-    assert revalidate(entry, "0" * 64) is False
-    assert revalidate(entry, "0" * 64, resolve=lambda name: object()) is True
-    assert revalidate(entry, "0" * 64, resolve=lambda name: None) is False
+    entry = _entry(
+        dependencies=DependencyEnvelope(
+            tables=(
+                TableDependency(
+                    table=TableRef(datasource_id="shop", table_name="orders"),
+                    columns=("id",),
+                ),
+            ),
+            reason=PlanReason.PK_LOOKUP,
+            dialect=DatabaseDialect.POSTGRESQL,
+        )
+    )
+    catalog = [
+        TableSchema(
+            table_ref=TableRef(datasource_id="shop", table_name="orders"),
+            columns=(ColumnSchema(name="id", data_type="INTEGER"),),
+        ),
+        TableSchema(table_ref=TableRef(datasource_id="shop", table_name="unrelated")),
+    ]
+    assert revalidate(entry, catalog)
+    assert not revalidate(entry, [catalog[0].model_copy(update={"columns": ()})])

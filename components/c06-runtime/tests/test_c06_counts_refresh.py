@@ -21,7 +21,6 @@ from inquest.runtime.db import (
     StoredCatalog,
     TableOutcome,
     TableWindowFold,
-    fingerprint_tables,
     parse_duration_s,
     reflect_to_tables,
 )
@@ -70,7 +69,6 @@ def _stored(now: datetime, **overrides: object) -> StoredCatalog:
         "tenant_id": "t",
         "datasource_id": "shop",
         "dialect": DatabaseDialect.ORACLE,
-        "fingerprint": fingerprint_tables([_orders_table()]),
         "tables": tables,
         "counts": {},
         "counts_at": None,
@@ -133,14 +131,14 @@ def test_stale_snapshot_read_refreshes_counts_inline(
     assert stored.counts_at == result.counts_at
     assert stored.windows["billing.orders"].last_count == 9
     # Structure never moves on a count refresh.
-    assert stored.fingerprint == fingerprint_tables([_orders_table()])
+    assert stored.tables == reflect_to_tables([_orders_table()], "shop")
     assert stored.reflected_at == now
 
 
 def test_unchanged_rescan_refreshes_stale_counts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The fingerprint-unchanged path refreshes stale counts before serving."""
+    """An expired snapshot refreshes current metadata and counts."""
     now = datetime.now(UTC)
     old = now - timedelta(hours=25)
     store = InMemoryCatalogStore([_stored(old, counts={"billing.orders": 5}, counts_at=old)])
@@ -148,9 +146,9 @@ def test_unchanged_rescan_refreshes_stale_counts(
     counted = _orders_table().model_copy(update={"row_count": 11})
     monkeypatch.setattr(service, "_reflect", _stub_reflect(counted))
     result = asyncio.run(service.capture(_request()))
-    assert result.from_snapshot is True
-    assert result.counts == {"billing.orders": 11}
-    assert result.counts_at is not None and result.counts_at >= now
+    assert result.from_snapshot is False
+    assert result.counts == {"billing.orders": 5}
+    assert result.counts_at is None
 
 
 def test_fresh_counts_skip_the_inline_read(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -253,8 +251,8 @@ def test_rebuild_preserves_poller_owned_trends(monkeypatch: pytest.MonkeyPatch) 
     assert stored.counts == {"billing.orders": 9}
 
 
-def test_rebuild_preserves_signals_for_missing_tables(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A rebuild merges: missing tables keep last-good rows and signals."""
+def test_complete_refresh_removes_missing_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A complete refresh removes objects absent from current metadata."""
     now = datetime.now(UTC)
     old = now - timedelta(hours=25)
     ghost = ReflectedTable(
@@ -266,7 +264,6 @@ def test_rebuild_preserves_signals_for_missing_tables(monkeypatch: pytest.Monkey
             _stored(
                 now,
                 tables=reflect_to_tables(live, "shop"),
-                fingerprint=fingerprint_tables(live),
                 counts={"billing.orders": 5, "billing.ghost": 9},
                 counts_at=old,
                 trend_outcomes={"billing.ghost": TableOutcome.CHURN},
@@ -281,14 +278,13 @@ def test_rebuild_preserves_signals_for_missing_tables(monkeypatch: pytest.Monkey
     monkeypatch.setattr(service, "_reflect", _stub_reflect(_orders_table()))
     result = asyncio.run(service.capture(_request(force_refresh=True)))
     assert result.from_snapshot is False
-    assert [t.table_ref.table_name for t in result.tables] == ["orders", "ghost"]
-    assert result.counts == {"billing.orders": 5, "billing.ghost": 9}
-    assert result.counts_at == old
-    assert result.trend_outcomes == {"billing.ghost": TableOutcome.CHURN}
+    assert [t.table_ref.table_name for t in result.tables] == ["orders"]
+    assert result.counts == {"billing.orders": 5}
+    assert result.counts_at is None
+    assert result.trend_outcomes == {}
     stored = store.get("t", "shop")
     assert stored is not None
-    assert [t.table_ref.table_name for t in stored.tables] == ["orders", "ghost"]
-    assert stored.counts == {"billing.orders": 5, "billing.ghost": 9}
-    assert set(stored.windows) == {"billing.orders", "billing.ghost"}
-    assert stored.windows["billing.orders"].last_count == 5
-    assert stored.trend_outcomes == {"billing.ghost": TableOutcome.CHURN}
+    assert [t.table_ref.table_name for t in stored.tables] == ["orders"]
+    assert stored.counts == {"billing.orders": 5}
+    assert set(stored.windows) == {"billing.orders"}
+    assert stored.trend_outcomes == {}

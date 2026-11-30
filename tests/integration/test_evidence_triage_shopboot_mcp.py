@@ -19,6 +19,7 @@ from inquest.code_intel.model import RevisionScope
 from inquest.code_intel.search import CodeSearchService
 from inquest.code_intel.tables import CodeTableLinkService
 from inquest.edge.app import EdgeServices, create_app
+from inquest.edge.enforcement import SessionState
 from inquest.evidence.fanout import FannedOutEvidenceGateway, GatewayProviders
 from inquest.evidence.model import EvidenceSource
 from inquest.foundation.mcp import McpExecutionError, SseMcpCaller, StdioMcpCaller
@@ -256,7 +257,11 @@ def test_diagnostic_row_family_live_stdio(shopboot_stack, snapshot_pool) -> None
                     catalog=catalog,
                     evidence=FannedOutEvidenceGateway(providers),
                     checkout_root=checkout_dir,
-                )
+                ),
+                enforce_auth=False,
+                test_session=SessionState(
+                    user_id="integration-test", tenant_id=TENANT, is_root=True
+                ),
             )
             with running_server(app) as url:
                 typo_pull = httpx.post(
@@ -327,7 +332,12 @@ def test_diagnostic_temporal_window_live_stdio(shopboot_stack, snapshot_pool) ->
     pg_dsn = str(shopboot_stack["pg_dsn"])
     scope = RevisionScope(repo_ref="shopboot", revision="worktree")
     touchpoint = DbOperationRef(
-        symbol_ref=SymbolRef(scope=scope, qualified_name="shop#orders", content_key="0" * 64),
+        symbol_ref=SymbolRef(
+            scope=scope,
+            path="shop/orders.py",
+            qualified_name="shop#orders",
+            kind="other",
+        ),
         table_ref=TableRef(datasource_id="shop", table_name="orders"),
         operation=DbOperation.SELECT,
         confidence=OutcomeStatus.RESOLVED,

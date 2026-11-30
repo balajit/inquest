@@ -11,9 +11,10 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from inquest.code_intel.model import TableRef, TableSchema
+from inquest.code_intel.model import TableSchema
 from inquest.code_intel.resources import ConfigEntry
 from inquest.foundation.logging import get_logger
 from inquest.foundation.telemetry import timed, traced
@@ -36,7 +37,12 @@ from inquest.runtime.persistence.models import (
     DatasourceTableStatRow,
     DiagnosticQueryRow,
 )
-from inquest.runtime.querybank import BANK_HARD_CAP, QueryBankFullError, SavedQuery
+from inquest.runtime.querybank import (
+    BANK_HARD_CAP,
+    DependencyEnvelope,
+    QueryBankFullError,
+    SavedQuery,
+)
 
 logger = get_logger(__name__)
 
@@ -59,7 +65,6 @@ def _to_domain(row: DatasourceCatalogRow) -> StoredCatalog:
         tenant_id=row.tenant_id,
         datasource_id=row.datasource_id,
         dialect=DatabaseDialect(row.dialect),
-        fingerprint=row.fingerprint,
         tables=tuple(TableSchema.model_validate(document) for document in row.snapshot),
         counts=dict(row.counts) if row.counts is not None else {},
         counts_at=_utc(row.counts_at),
@@ -108,7 +113,6 @@ class CatalogSnapshotRepository:
                     tenant_id=snapshot.tenant_id,
                     datasource_id=snapshot.datasource_id,
                     dialect=snapshot.dialect.value,
-                    fingerprint=snapshot.fingerprint,
                     snapshot=payload,
                     counts=dict(snapshot.counts),
                     counts_at=snapshot.counts_at,
@@ -120,9 +124,15 @@ class CatalogSnapshotRepository:
                     checked_at=snapshot.checked_at,
                 )
             )
-        else:
+            try:
+                await self._session.flush()
+            except IntegrityError:
+                await self._session.rollback()
+                row = await self._row(snapshot.tenant_id, snapshot.datasource_id)
+                if row is None:
+                    raise
+        if row is not None:
             row.dialect = snapshot.dialect.value
-            row.fingerprint = snapshot.fingerprint
             row.snapshot = payload
             row.counts = dict(snapshot.counts)
             row.counts_at = snapshot.counts_at
@@ -132,7 +142,7 @@ class CatalogSnapshotRepository:
             row.windows = windows
             row.reflected_at = snapshot.reflected_at
             row.checked_at = snapshot.checked_at
-        await self._session.flush()
+            await self._session.flush()
         logger.debug(
             "catalog row stored tenant_id=%s datasource_id=%s tables=%d",
             snapshot.tenant_id,
@@ -366,9 +376,6 @@ class DatasourceSignalsRepository:
 
 def _query_to_domain(row: DiagnosticQueryRow) -> SavedQuery:
     """Translate one bank row. Corrupt enums fail closed rather than guessing."""
-    tables = tuple(
-        TableRef.model_validate(document) for document in row.tables if isinstance(document, dict)
-    )
     created = row.created_at
     if created.tzinfo is None:
         created = created.replace(tzinfo=UTC)
@@ -379,12 +386,11 @@ def _query_to_domain(row: DiagnosticQueryRow) -> SavedQuery:
         id=row.query_id,
         tenant_id=row.tenant_id,
         template=row.template,
-        tables=tables,
         dialect=DatabaseDialect(row.dialect),
         reason=PlanReason(row.reason),
         created=created,
         execution_count=row.execution_count,
-        catalog_hash=row.catalog_hash,
+        dependencies=DependencyEnvelope.model_validate(row.dependencies),
         last_executed_at=executed,
     )
 
@@ -409,20 +415,18 @@ class QueryBankRepository:
                     tenant_id=entry.tenant_id,
                     query_id=entry.id,
                     template=entry.template,
-                    tables=[table.model_dump(mode="json") for table in entry.tables],
+                    dependencies=entry.dependencies.model_dump(mode="json"),
                     dialect=entry.dialect.value,
                     reason=entry.reason.value,
                     execution_count=entry.execution_count,
-                    catalog_hash=entry.catalog_hash,
                     last_executed_at=entry.last_executed_at,
                 )
             )
         else:
             row.template = entry.template
-            row.tables = [table.model_dump(mode="json") for table in entry.tables]
+            row.dependencies = entry.dependencies.model_dump(mode="json")
             row.dialect = entry.dialect.value
             row.reason = entry.reason.value
-            row.catalog_hash = entry.catalog_hash
         await self._session.flush()
         logger.debug(
             "query bank stored tenant_id=%s query_id=%s",
@@ -435,16 +439,13 @@ class QueryBankRepository:
 
     @traced("runtime.db.bank.record")
     @timed("runtime.db.bank.record")
-    async def record(
-        self, tenant_id: str, query_id: str, at: datetime, catalog_hash: str
-    ) -> SavedQuery | None:
+    async def record(self, tenant_id: str, query_id: str, at: datetime) -> SavedQuery | None:
         """Atomic increment plus stamp. None when the template is absent."""
         row = await self._row(tenant_id, query_id)
         if row is None:
             return None
         row.execution_count = row.execution_count + 1
         row.last_executed_at = at
-        row.catalog_hash = catalog_hash
         await self._session.flush()
         return _query_to_domain(row)
 

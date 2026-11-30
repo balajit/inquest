@@ -19,6 +19,7 @@ from inquest.code_intel.model import RevisionScope
 from inquest.code_intel.search import CodeSearchService
 from inquest.code_intel.tables import CodeTableLinkService
 from inquest.edge.app import EdgeServices, create_app
+from inquest.edge.enforcement import SessionState
 from inquest.evidence.fanout import FannedOutEvidenceGateway, GatewayProviders
 from inquest.evidence.model import EvidenceSource
 from inquest.runtime.checkout import read_checkout
@@ -125,7 +126,9 @@ def test_evidence_triage_shopboot(shopboot_stack, snapshot_pool) -> None:  # typ
                 catalog=catalog,
                 evidence=FannedOutEvidenceGateway(providers),
                 checkout_root=Path(str(checkout_dir)),
-            )
+            ),
+            enforce_auth=False,
+            test_session=SessionState(user_id="integration-test", tenant_id=TENANT, is_root=True),
         )
         with running_server(app) as url:
             typo_pull = httpx.post(

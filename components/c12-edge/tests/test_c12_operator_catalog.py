@@ -230,7 +230,6 @@ def test_key_tables_snapshot_branch_adds_velocity_reasons(
         StoredCatalog,
         TableOutcome,
         TableWindowFold,
-        fingerprint_tables,
         reflect_to_tables,
     )
     from tests.doubles import AllowAllGrants
@@ -256,7 +255,6 @@ def test_key_tables_snapshot_branch_adds_velocity_reasons(
         tenant_id="Apple-billing",
         datasource_id="default",
         dialect=DatabaseDialect.POSTGRESQL,
-        fingerprint=fingerprint_tables(reflected),
         tables=reflect_to_tables(reflected, "default"),
         counts={"audit_log": 5000},
         counts_at=now,

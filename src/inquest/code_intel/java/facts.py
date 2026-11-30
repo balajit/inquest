@@ -323,7 +323,12 @@ def _type_caller(file_ctx: _FileCtx, owner: str, scope: RevisionScope) -> Symbol
     ref = file_ctx.type_refs.get(owner)
     if ref is not None:
         return ref
-    return SymbolRef(scope=scope, qualified_name=owner, content_key="0" * 64)
+    return SymbolRef(
+        scope=scope,
+        path=file_ctx.path,
+        qualified_name=owner,
+        kind=SymbolKind.CLASS,
+    )
 
 
 def _visit(
@@ -527,7 +532,12 @@ def _visit_method(
     qualified = f"{owner}#{name}" if owner else name
     caller = file_ctx.callers.get((qualified, node.start_point.row + 1))
     if caller is None:
-        caller = SymbolRef(scope=scope, qualified_name=qualified, content_key="0" * 64)
+        caller = SymbolRef(
+            scope=scope,
+            path=file_ctx.path,
+            qualified_name=qualified,
+            kind=SymbolKind.METHOD,
+        )
     method = _MethodCtx(caller=caller, owner=owner, locals={})
     parameters = node.child_by_field_name("parameters")
     if parameters is not None:

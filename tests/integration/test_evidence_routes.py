@@ -108,7 +108,12 @@ def test_ddl_fixture_links_inline_ops() -> None:
     )
 
     scope = RevisionScope(repo_ref="fixture-repo", revision="abc123")
-    ref = SymbolRef(scope=scope, qualified_name="shop.service.checkout", content_key="0" * 64)
+    ref = SymbolRef(
+        scope=scope,
+        path="shop/service.py",
+        qualified_name="shop.service.checkout",
+        kind="function",
+    )
     ops = [
         DbOperationRef(
             symbol_ref=ref,

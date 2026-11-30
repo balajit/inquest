@@ -102,7 +102,7 @@ def test_concrete_receiver_resolves() -> None:
     assert total.callee is not None
     assert total.callee.qualified_name == "com.example.shop.model.Product#total"
     assert total.caller.qualified_name == "com.example.shop.Main#main"
-    assert total.caller.content_key != "0" * 64
+    assert total.caller.path == "com/example/shop/Main.java"
 
 
 def test_chained_receivers_stay_unresolved_with_display_names() -> None:

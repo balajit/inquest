@@ -11,7 +11,7 @@ ranked hits, graphs, and code-to-table links.
   with identifier-aware tokenization and deterministic ranking, deterministic
   fact resolvers (Java, Python), graph assembly plus sidecar ingestion,
   cross-repo traversal and hub ranking, static DDL catalog plus
-  code-to-table links.
+  code-to-table links, and bounded repository completeness reporting.
 - **Does-not-own:** evidence banking and qualification (C04), tenant grants
   (C11), runtime and log evidence (C06), live query execution of any kind.
 - **Ships-as:** library. No routes, no persistence, no outbound clients.
@@ -33,7 +33,7 @@ This directory holds the contract surface: `README.md`, `manifest.py`,
 ## Build order (narrow slice to completion)
 
 ```text
-code model + content keys + line splitting (landed)
+code model + natural declaration identity + line splitting (landed)
 tree-sitter parsing (Java + Python grammars, symbol extraction, landed)
 search port: tokenizer, BM25, deterministic ranking (landed)
 deterministic fact resolvers (Java and Python landed)
@@ -53,3 +53,11 @@ No domain tables. Boundary caching rides the cache port keyed on
 `(tenant_id, boundary, revision + query fingerprint)`; the revision pin is
 the invalidation trigger. Golden fixtures are analyzer input and stay
 lint-excluded.
+
+Symbol references use repository scope, relative path, qualified name, kind, and
+a textual declaration discriminator; implementation bodies and line spans are
+not identity. Repository analysis reports complete, partial, or failed coverage,
+including bounded XML, mapping, migration, and DDL limitations. DDL applies only
+its supported CREATE TABLE and ALTER TABLE subset and reports unsupported
+statements rather than claiming a complete migration engine. Schema-qualified
+mapping names remain qualified through extraction.

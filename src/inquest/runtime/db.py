@@ -18,8 +18,6 @@ ports, capture orchestration, and the shared error taxonomy.
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -621,7 +619,6 @@ class StoredCatalog(BaseModel):
     tenant_id: str = Field(min_length=1)
     datasource_id: str = Field(min_length=1)
     dialect: DatabaseDialect
-    fingerprint: str = Field(min_length=1, description="Canonical catalog sha256.")
     tables: tuple[TableSchema, ...] = Field(default=())
     counts: dict[str, int] = Field(
         default_factory=dict,
@@ -919,26 +916,6 @@ class DatabaseCatalogPort(Protocol):
     async def read_snapshot(self, tenant_id: str, datasource_id: str) -> StoredCatalog | None:
         """Return the stored snapshot without reflecting. None when never captured."""
         ...
-
-
-def fingerprint_tables(tables: Sequence[ReflectedTable]) -> str:
-    """Canonical catalog hash. Order-insensitive; structure only, never row counts."""
-    canonical = sorted(
-        (
-            table.schema_name,
-            table.name,
-            tuple(sorted((c.name, c.data_type, c.nullable) for c in table.columns)),
-            tuple(sorted(table.primary_key)),
-            tuple(
-                sorted(
-                    (fk.ref_table, tuple(fk.columns), tuple(fk.ref_columns))
-                    for fk in table.foreign_keys
-                )
-            ),
-        )
-        for table in tables
-    )
-    return hashlib.sha256(json.dumps(canonical, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def reflect_to_tables(
@@ -1741,19 +1718,30 @@ class DatabaseCatalogService:
             stored_counts_at: datetime | None = None
             stored_missing: tuple[str, ...] = ()
         else:
-            merged_tables, merged_new, merged_updated, merged_preserved = _merge_tables(
-                stored.tables, current_tables, refused_keys
-            )
-            stored_counts = {
-                key: value for key, value in stored.counts.items() if key not in refused_keys
-            }
-            stored_outcomes = {
-                key: value
-                for key, value in stored.outcomes.items()
-                if key not in succeeded_keys and key not in refused_keys
-            }
-            stored_counts_at = stored.counts_at
-            stored_missing = tuple(stored.missing_fk_targets or ())
+            complete_full_scan = request.retry_keys is None and not failures
+            if complete_full_scan:
+                merged_tables = current_tables
+                merged_new = len(current_tables)
+                merged_updated = 0
+                merged_preserved = 0
+                stored_counts = {}
+                stored_outcomes = {}
+                stored_counts_at = None
+                stored_missing = ()
+            else:
+                merged_tables, merged_new, merged_updated, merged_preserved = _merge_tables(
+                    stored.tables, current_tables, refused_keys
+                )
+                stored_counts = {
+                    key: value for key, value in stored.counts.items() if key not in refused_keys
+                }
+                stored_outcomes = {
+                    key: value
+                    for key, value in stored.outcomes.items()
+                    if key not in succeeded_keys and key not in refused_keys
+                }
+                stored_counts_at = stored.counts_at
+                stored_missing = tuple(stored.missing_fk_targets or ())
         merged_keys = {
             qualified_key(table.table_ref.schema_name or None, table.table_ref.table_name)
             for table in merged_tables
@@ -1785,65 +1773,10 @@ class DatabaseCatalogService:
             len(refused_keys & set(stored_counts)),
         )
         tables = merged_tables
-        # Failures-only retries merge like full captures: the retried keys
-        # refresh in place while preserved rows carry the rest.
-        # The fingerprint covers only the live read, not the merged store:
-        # it is the drift signal and read audit, while tables carry merged
-        # knowledge. A retry subset therefore always rebuilds.
-        fingerprint = fingerprint_tables(kept)
-        if stored is not None and request.retry_keys is None and fingerprint == stored.fingerprint:
-            await self._snapshots.atouch(request.tenant_id, request.source.datasource_id, now)
-            logger.info(
-                "catalog verified unchanged tenant_id=%s datasource_id=%s tables=%d",
-                request.tenant_id,
-                request.source.datasource_id,
-                len(tables),
-            )
-            # Structure is unchanged, but this read may carry newer signals
-            # than the stored row: fold the merged maps in so a
-            # structurally-stable estate still advances its counts and
-            # clears resolved outcomes instead of serving them stale.
-            folded = _fold_signals_onto_unchanged(
-                stored,
-                counts=served_counts,
-                counts_at=served_counts_at,
-                outcomes=merged_outcomes,
-                trends=dict(pruned_trends),
-                windows=dict(pruned_windows),
-                missing_fk_targets=missing_fk_targets,
-                now=now,
-            )
-            if folded is not None:
-                await self._snapshots.aput(folded)
-                logger.info(
-                    "catalog signals folded tenant_id=%s datasource_id=%s tables=%d",
-                    request.tenant_id,
-                    request.source.datasource_id,
-                    len(tables),
-                )
-                stored = folded
-            if self._counts_stale(stored, request, now):
-                refreshed = await self._refresh_counts_inline(request, stored, now)
-                if refreshed is not None:
-                    stored = refreshed
-            return DatabaseCatalogResult(
-                tables=stored.tables,
-                dialect=stored.dialect,
-                reflected_at=stored.reflected_at,
-                from_snapshot=True,
-                event_time_columns=_stored_event_time_columns(stored.tables, stored.dialect),
-                counts=dict(stored.counts),
-                counts_at=stored.counts_at,
-                outcomes=dict(stored.outcomes),
-                trend_outcomes=dict(stored.trend_outcomes),
-                missing_fk_targets=tuple(stored.missing_fk_targets),
-                failures=tuple(failures),
-            )
         snapshot = StoredCatalog(
             tenant_id=request.tenant_id,
             datasource_id=request.source.datasource_id,
             dialect=request.source.dialect,
-            fingerprint=fingerprint,
             tables=tables,
             counts=served_counts,
             counts_at=served_counts_at,
@@ -1855,7 +1788,7 @@ class DatabaseCatalogService:
             checked_at=now,
         )
         await self._snapshots.aput(snapshot)
-        verb = "rebuilt" if stored is not None else "captured"
+        verb = "refreshed" if stored is not None else "captured"
         logger.info(
             "catalog %s tenant_id=%s datasource_id=%s tables=%d",
             verb,
@@ -2038,7 +1971,6 @@ __all__ = [
     "allowlist_wants",
     "classify_event_time",
     "find_missing_fk_targets",
-    "fingerprint_tables",
     "map_db_error",
     "qualified_key",
     "reflect_postgres_counts",
