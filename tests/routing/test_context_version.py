@@ -101,3 +101,67 @@ def test_context_version_carries_bounded_source_revisions_never_raw_content() ->
     assert context.source_revisions == {"shop/checkout": "deadbeef1234"}
     assert context.tenant_id == "t"
     assert context.inventory_digest == "inv-1"
+
+
+def test_populated_map_with_empty_registry_digest_is_rejected_not_verified() -> None:
+    """P1-04 #1: an empty registry_digest on the candidate map is missing
+    provenance, never a pass-by-omission. This is the exact bug: the prior
+    comparison only ran when both sides were non-empty, so an empty
+    route_map.registry_digest silently skipped validation and returned
+    available_with_data."""
+    details = _details(registry_digest="reg-current")
+    context = build_context_version("t", "inv-1", details)
+    assert context.registry_digest  # the expected value is genuinely known
+    route_map = _route_map(registry_digest="")
+    accepted, read = validate_route_map(context, route_map)
+    assert accepted is None
+    assert read.status == "unavailable"
+    assert "registry_digest" in read.detail
+
+
+def test_missing_required_provenance_never_reports_verified() -> None:
+    """P1-04 #2: missing required provenance is unavailable, never available_with_data."""
+    details = _details(registry_digest="reg-current")
+    context = build_context_version("t", "inv-1", details)
+    route_map = _route_map(registry_digest="")
+    _, read = validate_route_map(context, route_map)
+    assert read.status != "available_with_data"
+
+
+def test_source_revisions_are_propagated_not_independently_validated() -> None:
+    """P1-04 #4 (scope honesty): RouteMap carries no per-repo source revision
+    or inventory digest to compare against, so a differing source_revisions
+    map between two context versions built from different registry details
+    has no bearing on validate_route_map's verdict — this is an explicit
+    scope boundary, not a silently-skipped check pretending to validate
+    something it cannot. The context version still carries and exposes the
+    pinned revisions for the caller (propagation), proven separately below.
+    """
+    old_details = _details(registry_digest="reg-1", revision="sha-old")
+    new_details = _details(registry_digest="reg-1", revision="sha-new")
+    old_context = build_context_version("t", "inv-1", old_details)
+    new_context = build_context_version("t", "inv-2", new_details)
+    assert old_context.source_revisions != new_context.source_revisions
+    assert old_context.registry_digest == new_context.registry_digest
+    route_map = _route_map(registry_digest=old_context.registry_digest)
+    # Same registry_digest in both contexts: both accept the same map,
+    # because registry_digest is the only field this function validates.
+    accepted_old, read_old = validate_route_map(old_context, route_map)
+    accepted_new, read_new = validate_route_map(new_context, route_map)
+    assert accepted_old is route_map
+    assert accepted_new is route_map
+    assert read_old.status == read_new.status == "available_with_data"
+
+
+def test_no_independent_digest_source_is_fabricated() -> None:
+    """Do not invent an independent corpus-digest source: when the context
+    has no corpus_digest, the detail explicitly says so rather than
+    claiming full verification, and the route map's own corpus_digest is
+    never used as proof of its own freshness."""
+    details = _details()
+    context = build_context_version("t", "inv-1", details)
+    assert context.corpus_digest == ""
+    route_map = _route_map(registry_digest=context.registry_digest, corpus_digest="self-reported")
+    accepted, read = validate_route_map(context, route_map)
+    assert accepted is route_map
+    assert "corpus_digest not independently verified" in read.detail

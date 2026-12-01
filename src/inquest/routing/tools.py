@@ -67,7 +67,11 @@ ROUTES_BY_PATH_TOOL = _tool(
     "routes.by_path",
     "Edges whose operations contain a path substring. Result carries a status "
     "field: unavailable/not_configured mean the route map could not be read, "
-    "distinct from available_empty (read succeeded, no matches).",
+    "distinct from available_empty (read succeeded, no matches). Each row's "
+    "paths_truncated and the top-level truncated flag can be true even when "
+    "every matching edge was returned: one edge can carry more matching paths "
+    "than fit in one row. operation_matches_total is the exact count of "
+    "matching operations across all edges, when known.",
     {"path": {"type": "string"}},
     ["path"],
 )

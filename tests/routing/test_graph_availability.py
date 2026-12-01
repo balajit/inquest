@@ -127,3 +127,49 @@ def test_system_prompt_warns_against_treating_unavailable_as_no_match() -> None:
 
     assert "stale_revision" in SYSTEM_PROMPT
     assert "does not exist" in SYSTEM_PROMPT
+
+
+def test_single_edge_with_many_matching_paths_reports_truncation() -> None:
+    """P2-05: one edge with more matching paths than the per-edge cap is never
+    reported as a complete result just because only one edge matched."""
+    many_operations = tuple(
+        RouteOperation(method="GET", path=f"/v1/checkout/{i}") for i in range(30)
+    )
+    route_map = RouteMap(
+        tenant_id="t",
+        nodes=(),
+        edges=(
+            RouteEdge(
+                consumer="checkout",
+                provider="payments",
+                grade="matched",
+                operations=many_operations,
+            ),
+        ),
+        digest="single-edge-map",
+    )
+    result = graph_tools.routes_by_path(route_map, "checkout")
+    assert len(result["routes"]) == 1
+    assert result["total"] == 1  # exactly one matching edge
+    row = result["routes"][0]
+    assert row["paths_total"] == 30
+    assert row["paths_truncated"] is True
+    assert len(row["paths"]) == graph_tools._MAX_PATH_RESULTS
+    # The headline fields previously claimed completeness here: total==1 and
+    # len(routes)==1 both looked "whole". truncated must still be True.
+    assert result["truncated"] is True
+    assert result["operation_matches_total"] == 30
+
+
+def test_routes_by_path_dispatcher_reports_per_edge_truncation() -> None:
+    """P2-05: the truncation signal survives the JSON dispatcher round trip."""
+    many_operations = tuple(RouteOperation(method="GET", path=f"/v1/x/{i}") for i in range(25))
+    route_map = RouteMap(
+        tenant_id="t",
+        nodes=(),
+        edges=(RouteEdge(consumer="a", provider="b", grade="matched", operations=many_operations),),
+        digest="map-2",
+    )
+    payload = json.loads(run_graph_tool("routes.by_path", json.dumps({"path": "x"}), (), route_map))
+    assert payload["truncated"] is True
+    assert payload["routes"][0]["paths_truncated"] is True

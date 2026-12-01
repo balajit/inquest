@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from inquest.code_intel.tables import TableActivity
 from inquest.code_intel.tokenizer import split_identifiers
 from inquest.registry.model import RepositoryDetails
-from inquest.registry.route_map import RouteMap
+from inquest.registry.route_map import RouteEdge, RouteMap
 from inquest.routing.evidence import TableEvidence
 from inquest.routing.model import DatasourceRouteSignals, LiveDataRead, LiveDataStatus, RepoEntry
 from inquest.runtime.signals import hot_tables
@@ -150,27 +150,36 @@ def routes_by_path(
             return {"routes": [], "truncated": False, "total": 0, "status": "available_empty"}
         return {"routes": [], "truncated": False, "total": 0, "status": status}
     needle = path.strip().casefold()
+    matches: list[tuple[RouteEdge, list[str]]] = [
+        (edge, hits)
+        for edge in route_map.edges
+        for hits in ([op.path for op in edge.operations if needle in op.path.casefold()],)
+        if hits
+    ]
     rows: list[dict[str, object]] = []
-    for edge in route_map.edges:
-        hits = [op.path for op in edge.operations if needle in op.path.casefold()]
-        if hits:
+    any_edge_truncated = False
+    operation_matches_total = 0
+    for edge, hits in matches:
+        operation_matches_total += len(hits)
+        edge_truncated = len(hits) > _MAX_PATH_RESULTS
+        any_edge_truncated = any_edge_truncated or edge_truncated
+        if len(rows) < _MAX_ROWS:
             rows.append(
                 {
                     "consumer": edge.consumer,
                     "provider": edge.provider,
                     "grade": edge.grade,
                     "paths": hits[:_MAX_PATH_RESULTS],
+                    "paths_total": len(hits),
+                    "paths_truncated": edge_truncated,
                 }
             )
-        if len(rows) >= _MAX_ROWS:
-            break
-    total = sum(
-        1 for edge in route_map.edges if any(needle in op.path.casefold() for op in edge.operations)
-    )
+    total = len(matches)
     return {
         "routes": rows,
-        "truncated": len(rows) < total,
+        "truncated": len(rows) < total or any_edge_truncated,
         "total": total,
+        "operation_matches_total": operation_matches_total,
         "status": "available_with_data" if total else "available_empty",
         "route_map_digest": route_map.digest,
     }

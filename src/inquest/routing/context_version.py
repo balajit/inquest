@@ -11,6 +11,15 @@ Corpus-digest cross-validation is intentionally partial: there is no
 independent "current corpus digest for this tenant" source at the routing
 layer today (only the route map's own self-reported corpus_digest). See the
 docstring on ``validate_route_map`` for the exact scope of what is checked.
+
+Scope of what this module actually validates, stated precisely so the
+implementation never claims more than it proves: tenant identity and
+registry_digest compatibility between the candidate ``RouteMap`` and the
+registry rows the router currently holds. ``inventory_digest`` and
+``source_revisions`` on ``RepositoryContextVersion`` are provenance that is
+pinned and (via ``RoutingResult.route_map_digest``) propagated to the
+result boundary — they are not independently validated here because
+``RouteMap`` has no corresponding fields to compare them against.
 """
 
 from __future__ import annotations
@@ -104,11 +113,26 @@ def validate_route_map(
     2. Tenant: a mismatch is rejected outright as ``unavailable`` — a
        cross-tenant map must never reach a graph tool.
     3. Registry digest: compared against the registry rows the router holds
-       right now (``context.registry_digest``). A mismatch is ``stale_revision``.
+       right now (``context.registry_digest``). When that expected value is
+       known (non-empty) but the candidate map has no registry_digest at
+       all, that is missing required provenance — rejected as
+       ``unavailable``, never treated as a pass because the comparison
+       could not run. A known mismatch is ``stale_revision``.
     4. Corpus digest: compared only when ``context.corpus_digest`` is
        non-empty. When it is empty (no independent current-corpus source
        wired yet), this check is skipped and the gap is carried in
        ``detail``, never silently treated as a pass.
+
+    Scope note: this function validates tenant identity and registry_digest
+    compatibility only. ``context.inventory_digest`` and
+    ``context.source_revisions`` are carried on the context version for
+    propagation to the caller (see ``build_context_version`` and the
+    ``route_map_digest``/context-version fields on ``RoutingResult``) but
+    have no independent counterpart on ``RouteMap`` to compare against
+    today, so they are not — and must not be claimed to be — validated
+    here. A ``RouteMap`` carries no inventory digest or per-repo source
+    revision of its own; there is nothing on this object to check them
+    against.
 
     A rejected map is never returned; the caller falls back to
     inventory-only routing and the model is told topology is unavailable.
@@ -121,16 +145,19 @@ def validate_route_map(
             provenance="route_map",
             detail="tenant mismatch",
         )
-    if (
-        context.registry_digest
-        and route_map.registry_digest
-        and route_map.registry_digest != context.registry_digest
-    ):
-        return None, LiveDataRead(
-            status="stale_revision",
-            provenance="route_map",
-            detail="registry_digest mismatch",
-        )
+    if context.registry_digest:
+        if not route_map.registry_digest:
+            return None, LiveDataRead(
+                status="unavailable",
+                provenance="route_map",
+                detail="route map missing registry_digest",
+            )
+        if route_map.registry_digest != context.registry_digest:
+            return None, LiveDataRead(
+                status="stale_revision",
+                provenance="route_map",
+                detail="registry_digest mismatch",
+            )
     if context.corpus_digest and route_map.corpus_digest:
         if route_map.corpus_digest != context.corpus_digest:
             return None, LiveDataRead(

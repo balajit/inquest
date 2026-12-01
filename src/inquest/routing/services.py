@@ -518,12 +518,14 @@ class RepoGuidingAgent:
         if route_map is None and route_map_read.status != "unavailable":
             # Rejected for cause (tenant/digest mismatch), not simple absence.
             route_map_status = route_map_read.status
+        route_map_digest = route_map.digest if route_map is not None else ""
         logger.info(
-            "route-map validated tenant_id=%s frame_id=%s status=%s detail=%s",
+            "route-map validated tenant_id=%s frame_id=%s status=%s detail=%s route_map_digest=%s",
             request.tenant_id,
             request.frame_id,
             route_map_read.status,
             route_map_read.detail,
+            route_map_digest,
         )
         tool_signals, tool_activity, tool_evidence, tool_availability = await self._live_tool_data(
             request.tenant_id, entries
@@ -582,13 +584,17 @@ class RepoGuidingAgent:
             model_name = completion.model or model_name
             if not completion.tool_calls:
                 hints = _parse_hints(completion.text, entries)
-                return self._finish_text(request, entries, digest, model_name, hints)
+                return self._finish_text(
+                    request, entries, digest, model_name, hints, route_map_digest
+                )
             first = completion.tool_calls[0]
             if first.name == _SUBMIT_NAME:
                 hints = _parse_tool_calls(completion.tool_calls, entries)
                 if hints is None:
-                    return self._finish_unparseable(request, digest, model_name)
-                return self._finish_hints(request, digest, model_name, hints)
+                    return self._finish_unparseable(request, digest, model_name, route_map_digest)
+                return self._finish_hints(
+                    request, digest, model_name, hints, route_map_digest=route_map_digest
+                )
             if any(call.name not in graph_names for call in completion.tool_calls):
                 logger.warning(
                     "routing unknown tool tenant_id=%s frame_id=%s tool=%s",
@@ -596,7 +602,7 @@ class RepoGuidingAgent:
                     request.frame_id,
                     first.name[:64],
                 )
-                return self._finish_unparseable(request, digest, model_name)
+                return self._finish_unparseable(request, digest, model_name, route_map_digest)
             if any(
                 f"{call.name}\n{call.arguments}" in seen_calls for call in completion.tool_calls
             ):
@@ -698,6 +704,7 @@ class RepoGuidingAgent:
             strategy="llm",
             model=model_name,
             inventory_digest=digest,
+            route_map_digest=route_map_digest,
             outcome="budget_exhausted",
         )
 
@@ -708,6 +715,7 @@ class RepoGuidingAgent:
         model_name: str,
         hints: list[RepoHint],
         outcome: RoutingOutcome | None = None,
+        route_map_digest: str = "",
     ) -> RoutingResult:
         """Terminal submit path: validated hints, one INFO landmark."""
         top = hints[0].repo_root if hints else "-"
@@ -725,11 +733,16 @@ class RepoGuidingAgent:
             strategy="llm",
             model=model_name,
             inventory_digest=digest,
+            route_map_digest=route_map_digest,
             outcome=outcome or ("ranked" if hints else "no_match"),
         )
 
     def _finish_unparseable(
-        self, request: RoutingRequest, digest: str, model_name: str
+        self,
+        request: RoutingRequest,
+        digest: str,
+        model_name: str,
+        route_map_digest: str = "",
     ) -> RoutingResult:
         """Unparseable model answer: empty hints with a warning, never a guess."""
         logger.warning(
@@ -749,6 +762,7 @@ class RepoGuidingAgent:
             strategy="llm",
             model=model_name,
             inventory_digest=digest,
+            route_map_digest=route_map_digest,
             outcome="unparseable",
         )
 
@@ -759,11 +773,14 @@ class RepoGuidingAgent:
         digest: str,
         model_name: str,
         hints: list[RepoHint] | None,
+        route_map_digest: str = "",
     ) -> RoutingResult:
         """Text-only answer path: validated hints or empty on unparseable."""
         if hints is None:
-            return self._finish_unparseable(request, digest, model_name)
-        return self._finish_hints(request, digest, model_name, hints)
+            return self._finish_unparseable(request, digest, model_name, route_map_digest)
+        return self._finish_hints(
+            request, digest, model_name, hints, route_map_digest=route_map_digest
+        )
 
     async def _route_deterministic(
         self,

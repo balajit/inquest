@@ -165,6 +165,14 @@ class RoutingResult(BaseModel):
     )
     model: str = Field(default="", description="Model id that answered; empty for deterministic.")
     inventory_digest: str = Field(default="", description="Snapshot hash behind this answer.")
+    route_map_digest: str = Field(
+        default="",
+        max_length=64,
+        description=(
+            "Digest of the route map validated and offered for this answer; "
+            "empty when no route map was available or none passed validation."
+        ),
+    )
     outcome: RoutingOutcome = Field(default="no_match", description="Terminal routing outcome.")
 
 

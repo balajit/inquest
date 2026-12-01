@@ -41,7 +41,7 @@ from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from inquest.code_intel.model import RevisionScope
+from inquest.code_intel.model import CodeHit, RevisionScope
 from inquest.code_intel.search import CodeSearchRequest, CodeSearchService
 from inquest.foundation.logging import get_logger
 from inquest.foundation.telemetry import timed, traced
@@ -59,11 +59,28 @@ MAX_FILE_LINES = 400
 MAX_FILE_BYTES = 65536
 """Byte cap for repo.file text, applied after line slicing."""
 
+_MAX_SEARCH_HITS_CEILING = 500
+"""Hard ceiling on configured max_search_hits. A config bug cannot disable the bound."""
+
+_MAX_FILE_LINES_CEILING = 20_000
+"""Hard ceiling on configured max_file_lines. A config bug cannot disable the bound."""
+
+_MAX_FILE_BYTES_CEILING = 10_000_000
+"""Hard ceiling (10 MB) on configured max_file_bytes. A config bug cannot disable the bound."""
+
 _SECRET_KEY_RE = re.compile(
-    r"(?i)\b(secret|passwd|password|api[_-]?key|access[_-]?key|private[_-]?key|token|credential)\b"
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(secret|passwd|password|api[_-]?key|access[_-]?key|private[_-]?key|token|credential)"
+    r"(?![A-Za-z0-9])"
 )
-_QUOTED_RE = re.compile(r"(['\"])(?:(?!\1).){6,}?\1")
-_BARE_VALUE_RE = re.compile(r"[:=]\s*([^\s'\"]{6,})\s*$")
+"""Matches secret-naming tokens as whole words or compound-identifier segments
+(``client_secret``, ``API_TOKEN``, ``db-password``) via alnum boundaries rather
+than strict ``\\b``, so an underscore/hyphen joiner never hides the token; a
+longer word that merely starts with the token (``secretary``, ``tokenizer``)
+still does not match because the char immediately following the token is
+alphanumeric there."""
+_QUOTED_RE = re.compile(r"(['\"])(?:(?!\1).)*?\1")
+_BARE_VALUE_RE = re.compile(r"[:=]\s*([^\s'\"#]+)")
 _AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S
@@ -72,23 +89,31 @@ _REDACTION_MASK = "***REDACTED***"
 
 
 def _mask_bare_value(line: str) -> str:
-    """Mask a trailing unquoted secret-shaped value on one line."""
-    match = _BARE_VALUE_RE.search(line)
-    if match is None:
-        return line
-    return line[: match.start(1)] + _REDACTION_MASK + line[match.end(1) :]
+    """Mask every unquoted secret-shaped value on one line.
+
+    Each match stops at whitespace or a ``#`` comment marker, so a trailing
+    comment after a value is left untouched and does not suppress masking
+    of the value itself (an end-of-line anchor would miss both). Every
+    ``key: value`` / ``key=value`` pair on the line is masked, not only the
+    first, so a second assignment later on the same line is never missed.
+    """
+    return _BARE_VALUE_RE.sub(lambda m: m.group(0)[: -len(m.group(1))] + _REDACTION_MASK, line)
 
 
 def redact_source_text(text: str) -> str:
     """Scrub secret-shaped substrings from retrieved source text.
 
     Heuristic and bounded, not a guarantee: a line naming a known secret key
-    (secret/password/token/api_key/...) has every quoted literal on that
-    line masked, along with any trailing bare unquoted value; AWS access
-    key IDs and PEM private key blocks are masked regardless of context.
-    This never substitutes for not retrieving a file that is known
-    out-of-policy; it is a defense-in-depth scrub applied to every byte
-    that leaves this port.
+    (secret/password/token/api_key/..., matched as a whole word or as a
+    compound-identifier segment such as ``client_secret`` or ``API_TOKEN``)
+    has every quoted literal on that line masked, of any length including
+    short values, along with any unquoted value following ``:``/``=`` up to
+    the next whitespace or comment marker; AWS access key IDs and PEM
+    private key blocks are masked regardless of context. This never
+    substitutes for not retrieving a file that is known out-of-policy; it
+    is a defense-in-depth scrub applied to every byte that leaves this
+    port, and it is expected to over-redact on ambiguous lines rather than
+    risk leaving a real secret value in returned text.
     """
     scrubbed = _PEM_BLOCK_RE.sub(_REDACTION_MASK, text)
     scrubbed = _AWS_KEY_RE.sub(_REDACTION_MASK, scrubbed)
@@ -97,8 +122,7 @@ def redact_source_text(text: str) -> str:
         if not _SECRET_KEY_RE.search(line):
             continue
         masked = _QUOTED_RE.sub(_REDACTION_MASK, line)
-        if masked == line:
-            masked = _mask_bare_value(line)
+        masked = _mask_bare_value(masked)
         lines[index] = masked
     return "".join(lines)
 
@@ -128,7 +152,19 @@ class SourceSearchHit(BaseModel):
 
 
 class SourceSearchResult(BaseModel):
-    """Bounded search result with an explicit availability status."""
+    """Bounded search result with an explicit availability status.
+
+    ``total`` is the exact match count within the files the checkout reader
+    actually scanned — never a claim about the whole repository. When
+    ``corpus_incomplete`` is true, files existed that the checkout reader
+    could not or did not scan (oversized, binary/unreadable, or past the
+    file-count cap); ``total``/``hits`` describe only the visible subset,
+    and ``truncated`` is forced true because an unscanned file could have
+    matched. ``status`` is ``unsupported`` when the checkout root contains
+    regular files but none are in a recognized source/DDL/config/mapping
+    suffix — a zero-hit search there is not evidence the feature is absent,
+    only that this port cannot see that language today.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -136,8 +172,20 @@ class SourceSearchResult(BaseModel):
         description="available_with_data/available_empty/unavailable/unsupported."
     )
     hits: tuple[SourceSearchHit, ...] = Field(default=())
-    truncated: bool = Field(default=False)
-    total: int = Field(default=0, ge=0)
+    truncated: bool = Field(
+        default=False,
+        description="True when the result limit or corpus limits could have hidden matches.",
+    )
+    total: int = Field(
+        default=0, ge=0, description="Exact match count within the scanned corpus only."
+    )
+    corpus_incomplete: bool = Field(
+        default=False,
+        description="True when the checkout reader skipped files (size/count/unreadable caps).",
+    )
+    skipped_file_count: int = Field(
+        default=0, ge=0, description="Count of files the checkout reader skipped."
+    )
     detail: str = Field(default="", max_length=200)
 
 
@@ -200,6 +248,42 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _build_search_hit(provenance: SourceProvenance, hit: CodeHit) -> SourceSearchHit:
+    """Build one returned hit, digesting the exact redacted snippet returned.
+
+    P2-06: the digest must commit to what actually leaves this port. Digesting
+    the original unredacted snippet would let a caller "prove" content that
+    was never returned, or fail to detect that redaction changed the bytes.
+    """
+    redacted_snippet = redact_source_text(hit.snippet)
+    return SourceSearchHit(
+        provenance=provenance,
+        path=hit.path,
+        line=hit.line,
+        snippet=redacted_snippet,
+        score=hit.score or 0.0,
+        content_digest=_digest(redacted_snippet),
+    )
+
+
+def _root_has_any_file(root: Path) -> bool:
+    """Cheap existence probe: does the checkout root contain any regular file?
+
+    Used only to distinguish a truly empty checkout (available_empty) from
+    one whose files exist but are all outside the recognized source/DDL/
+    config/mapping suffixes (unsupported) — never to read file content.
+    Early-exits on the first file found; a genuinely empty tree is walked
+    once, the same cost ``read_checkout`` already pays.
+    """
+    try:
+        for candidate in root.rglob("*"):
+            if candidate.is_file():
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def _resolve_file_within_root(root: Path, path: str) -> Path | None:
     """Resolve a repo-relative path, rejecting any escape from root.
 
@@ -216,6 +300,54 @@ def _resolve_file_within_root(root: Path, path: str) -> Path | None:
     except ValueError:
         return None
     return candidate
+
+
+class _BoundedLineRead:
+    """Result of one incremental, I/O-bounded line-range read."""
+
+    __slots__ = ("lines", "truncated")
+
+    def __init__(self, lines: list[str], truncated: bool) -> None:
+        self.lines = lines
+        self.truncated = truncated
+
+
+def _read_bounded_line_range(
+    path: Path, start: int, end_requested: int, *, max_lines: int, max_bytes: int
+) -> _BoundedLineRead:
+    """Read only the requested, budgeted line range. Never loads the whole file.
+
+    P1-02: stops reading as soon as the capped range or the byte budget is
+    satisfied, by breaking out of the file-object iterator — the operating
+    system and Python's buffered reader never materialize the remainder of
+    the file into this process. ``truncated`` is true only when content
+    that genuinely exists beyond what we returned was cut by our own caps
+    (line cap or byte cap); a file that simply ends before the requested
+    range is not truncation, it is a complete, short result.
+    """
+    end_capped = min(end_requested, start + max_lines - 1)
+    collected: list[str] = []
+    total_bytes = 0
+    line_cap_hid_more_content = False
+    truncated_by_bytes = False
+    with path.open(encoding="utf-8", errors="strict") as handle:
+        for line_no, raw_line in enumerate(handle, start=1):
+            if line_no < start:
+                continue
+            if line_no > end_capped:
+                # One extra line exists beyond our capped range: there is
+                # more content than we are returning. Stop reading now.
+                line_cap_hid_more_content = True
+                break
+            line_text = raw_line.rstrip("\n")
+            encoded_len = len(line_text.encode("utf-8")) + 1
+            if total_bytes + encoded_len > max_bytes:
+                truncated_by_bytes = True
+                break
+            collected.append(line_text)
+            total_bytes += encoded_len
+    line_cap_truncated = end_capped < end_requested and line_cap_hid_more_content
+    return _BoundedLineRead(collected, line_cap_truncated or truncated_by_bytes)
 
 
 class LocalSourceInspectionReader:
@@ -236,6 +368,21 @@ class LocalSourceInspectionReader:
         max_file_lines: int = MAX_FILE_LINES,
         max_file_bytes: int = MAX_FILE_BYTES,
     ) -> None:
+        if not 1 <= max_search_hits <= _MAX_SEARCH_HITS_CEILING:
+            raise ValueError(
+                f"max_search_hits must be between 1 and {_MAX_SEARCH_HITS_CEILING}, "
+                f"got {max_search_hits}"
+            )
+        if not 1 <= max_file_lines <= _MAX_FILE_LINES_CEILING:
+            raise ValueError(
+                f"max_file_lines must be between 1 and {_MAX_FILE_LINES_CEILING}, "
+                f"got {max_file_lines}"
+            )
+        if not 1 <= max_file_bytes <= _MAX_FILE_BYTES_CEILING:
+            raise ValueError(
+                f"max_file_bytes must be between 1 and {_MAX_FILE_BYTES_CEILING}, "
+                f"got {max_file_bytes}"
+            )
         self._resolver = checkout_resolver
         self._max_search_hits = max_search_hits
         self._max_file_lines = max_file_lines
@@ -256,7 +403,15 @@ class LocalSourceInspectionReader:
     @traced("routing.source.search")
     @timed("routing.source.search")
     def search(self, tenant_id: str, repo_root: str, query: str) -> SourceSearchResult:
-        """Rank files in the pinned checkout against a query. Bounded, redacted."""
+        """Rank files in the pinned checkout against a query. Bounded, redacted.
+
+        Completeness is reported conservatively: the candidate count is
+        computed before the result limit is applied (never inferred from
+        the limited row count), checkout-level skips are surfaced as
+        ``corpus_incomplete``/``skipped_file_count``, and a corpus with no
+        recognized-language files reports ``unsupported`` rather than a
+        bare empty match.
+        """
         logger.debug(
             "source search requested tenant_id=%s repo_root=%s query_chars=%d",
             tenant_id,
@@ -276,49 +431,84 @@ class LocalSourceInspectionReader:
             corpus = read_checkout(root)
         except NotADirectoryError:
             return SourceSearchResult(status="unavailable", detail="checkout root unreadable")
+        corpus_incomplete = bool(corpus.skipped)
+        skipped_file_count = len(corpus.skipped)
+        if not corpus.documents:
+            if _root_has_any_file(root):
+                return SourceSearchResult(
+                    status="unsupported",
+                    detail="checkout has files but none in a recognized source suffix",
+                    corpus_incomplete=corpus_incomplete,
+                    skipped_file_count=skipped_file_count,
+                )
+            return SourceSearchResult(
+                status="available_empty",
+                corpus_incomplete=corpus_incomplete,
+                skipped_file_count=skipped_file_count,
+            )
         if not query.strip():
-            return SourceSearchResult(status="available_empty", total=0)
-        request = CodeSearchRequest(
+            return SourceSearchResult(
+                status="available_empty",
+                total=0,
+                corpus_incomplete=corpus_incomplete,
+                skipped_file_count=skipped_file_count,
+            )
+        # Count candidates before the result limit is applied: request every
+        # ranked candidate the corpus can produce, then slice locally. This
+        # is the same deterministic order a limited request would return a
+        # prefix of, so slicing here is exactly equivalent to the bounded
+        # call, but it also tells us how many candidates existed in total.
+        unbounded_request = CodeSearchRequest(
             scope=RevisionScope(repo_ref=repo_root, revision=revision),
             query=query,
             documents=list(corpus.documents),
-            limit=self._max_search_hits,
+            limit=max(len(corpus.documents), 1),
         )
-        result = self._search.search(request)
+        all_ranked = self._search.search(unbounded_request).hits
+        total_matches = len(all_ranked)
+        limited = all_ranked[: self._max_search_hits]
+        result_limited = total_matches > len(limited)
         provenance = SourceProvenance(
             tenant_id=tenant_id,
             repo_root=repo_root,
             revision=revision,
             retrieval_method="bm25-search",
         )
-        hits = tuple(
-            SourceSearchHit(
-                provenance=provenance,
-                path=hit.path,
-                line=hit.line,
-                snippet=redact_source_text(hit.snippet),
-                score=hit.score or 0.0,
-                content_digest=_digest(hit.snippet),
-            )
-            for hit in result.hits
-        )
+        hits = tuple(_build_search_hit(provenance, hit) for hit in limited)
         status: LiveDataStatus = "available_with_data" if hits else "available_empty"
+        truncated = result_limited or corpus_incomplete
         logger.info(
-            "source search answered tenant_id=%s repo_root=%s revision=%s hits=%d status=%s",
+            "source search answered tenant_id=%s repo_root=%s revision=%s hits=%d status=%s "
+            "truncated=%s corpus_incomplete=%s skipped=%d",
             tenant_id,
             repo_root,
             revision,
             len(hits),
             status,
+            truncated,
+            corpus_incomplete,
+            skipped_file_count,
         )
-        return SourceSearchResult(status=status, hits=hits, truncated=False, total=len(hits))
+        return SourceSearchResult(
+            status=status,
+            hits=hits,
+            truncated=truncated,
+            total=total_matches,
+            corpus_incomplete=corpus_incomplete,
+            skipped_file_count=skipped_file_count,
+        )
 
     @traced("routing.source.file_range")
     @timed("routing.source.file_range")
     def file_range(
         self, tenant_id: str, repo_root: str, path: str, start_line: int, end_line: int
     ) -> SourceFileRange:
-        """Return one bounded, redacted line range. Escapes and oversize ranges are explicit."""
+        """Return one bounded, redacted line range. Escapes and oversize ranges are explicit.
+
+        P1-02: reads are incremental and I/O-bounded — the file is never
+        fully materialized in memory before slicing. Reading stops as soon
+        as the capped line range or the byte budget is satisfied.
+        """
         logger.debug(
             "source file_range requested tenant_id=%s repo_root=%s path=%s lines=%d-%d",
             tenant_id,
@@ -344,20 +534,19 @@ class LocalSourceInspectionReader:
             return SourceFileRange(status="unavailable", detail="path escapes repository root")
         if not resolved_path.is_file():
             return SourceFileRange(status="unavailable", detail="file not found at pinned revision")
+        start = max(1, start_line)
+        end_requested = max(start, end_line)
         try:
-            lines = resolved_path.read_text(encoding="utf-8", errors="strict").splitlines()
+            read = _read_bounded_line_range(
+                resolved_path,
+                start,
+                end_requested,
+                max_lines=self._max_file_lines,
+                max_bytes=self._max_file_bytes,
+            )
         except (OSError, UnicodeDecodeError):
             return SourceFileRange(status="unavailable", detail="file unreadable or not text")
-        start = max(1, start_line)
-        end = max(start, end_line)
-        truncated = (end - start + 1) > self._max_file_lines
-        if truncated:
-            end = start + self._max_file_lines - 1
-        selected = lines[start - 1 : end]
-        text = redact_source_text("\n".join(selected))
-        if len(text.encode("utf-8")) > self._max_file_bytes:
-            text = text.encode("utf-8")[: self._max_file_bytes].decode("utf-8", errors="ignore")
-            truncated = True
+        text = redact_source_text("\n".join(read.lines))
         provenance = SourceProvenance(
             tenant_id=tenant_id,
             repo_root=repo_root,
@@ -373,18 +562,18 @@ class LocalSourceInspectionReader:
             revision,
             path[:200],
             start,
-            min(end, start + len(selected) - 1) if selected else start,
-            truncated,
+            start + len(read.lines) - 1 if read.lines else start,
+            read.truncated,
         )
         return SourceFileRange(
             status=status,
             provenance=provenance,
             path=path,
             start_line=start,
-            end_line=start + len(selected) - 1 if selected else start,
+            end_line=start + len(read.lines) - 1 if read.lines else start,
             text=text,
             content_digest=_digest(text),
-            truncated=truncated,
+            truncated=read.truncated,
         )
 
     @traced("routing.source.manifest")

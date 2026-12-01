@@ -14,6 +14,7 @@ import pytest
 
 from inquest.routing.source_inspection import (
     LocalSourceInspectionReader,
+    _read_bounded_line_range,
     redact_source_text,
 )
 
@@ -99,19 +100,37 @@ def test_tests_retrieval_is_not_implemented_and_is_not_claimed() -> None:
 def test_revision_change_between_calls_is_reported_not_silently_mixed(
     fixture_repo: Path, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    """CXT-03 #6: each call re-resolves and reports its own pinned revision;
-    a caller comparing two results across a revision change sees the
-    mismatch explicitly instead of having it hidden."""
+    """CXT-03 #6: a resolver whose answer changes between calls (e.g. the
+    pinned revision moved) is reflected immediately in the next call's
+    provenance, never cached or mixed with the prior call's revision."""
     other_root = tmp_path_factory.mktemp("other-revision")
     _write_fixture_repo(other_root)
+    (other_root / "pkg" / "checkout.py").write_text(
+        "def charge_order(order_id):\n    return gateway.charge_v2(order_id)\n",
+        encoding="utf-8",
+    )
+
+    state = {"revision": "cafef00d0001", "root": fixture_repo}
 
     def _resolve(tenant_id: str, repo_root: str):
-        return other_root, "cafef00d0002"
+        return state["root"], state["revision"]
 
     reader = LocalSourceInspectionReader(_resolve)
-    first = reader.file_range("t", "shop/checkout", "pkg/checkout.py", 1, 1)
+
+    first = reader.file_range("t", "shop/checkout", "pkg/checkout.py", 1, 3)
     assert first.provenance is not None
-    assert first.provenance.revision == "cafef00d0002"
+    assert first.provenance.revision == "cafef00d0001"
+    assert "gateway.charge(order_id)" in first.text
+
+    state["revision"] = "cafef00d0002"
+    state["root"] = other_root
+
+    second = reader.file_range("t", "shop/checkout", "pkg/checkout.py", 1, 3)
+    assert second.provenance is not None
+    assert second.provenance.revision == "cafef00d0002"
+    assert "gateway.charge_v2(order_id)" in second.text
+    assert second.provenance.revision != first.provenance.revision
+    assert second.text != first.text
 
 
 def test_tenant_cannot_retrieve_another_tenants_repo(fixture_repo: Path) -> None:
@@ -200,3 +219,320 @@ def test_unresolvable_repo_reports_unavailable_never_no_match(fixture_repo: Path
     result = reader.search("t", "shop/unknown", "anything")
     assert result.status == "unavailable"
     assert result.total == 0
+
+
+def test_search_total_reflects_true_candidate_count_above_limit(fixture_repo: Path) -> None:
+    """P1-01: ``total`` is the true candidate count, never inferred from the
+    limited ``hits`` tuple; a search with more matches than the configured
+    cap reports both the full count and ``truncated=True``."""
+    for i in range(30):
+        (fixture_repo / "pkg" / f"handler_{i}.py").write_text(
+            f"def charge_order_{i}():\n    return gateway.charge({i})\n", encoding="utf-8"
+        )
+    reader = LocalSourceInspectionReader(_resolver_for("t", fixture_repo), max_search_hits=5)
+    result = reader.search("t", "shop/checkout", "charge order")
+    assert len(result.hits) == 5
+    assert result.total > len(result.hits)
+    assert result.truncated is True
+
+
+def test_search_exact_limit_boundary_is_not_falsely_truncated(fixture_repo: Path) -> None:
+    """P1-01: a match count exactly at the cap is not misreported as truncated."""
+    reader = LocalSourceInspectionReader(_resolver_for("t", fixture_repo), max_search_hits=1)
+    result = reader.search("t", "shop/checkout", "charge order payment")
+    assert result.total == len(result.hits)
+    assert result.truncated is False
+
+
+def test_search_reports_corpus_incomplete_when_checkout_skips_an_oversized_file(
+    fixture_repo: Path,
+) -> None:
+    """P1-01: a checkout-level skip (file too large to scan) is surfaced as
+    ``corpus_incomplete``/``skipped_file_count``, and forces ``truncated``
+    even when the visible subset's own match count is within the cap."""
+    oversized = fixture_repo / "pkg" / "huge_module.py"
+    oversized.write_text("x = 1\n" * 100_000, encoding="utf-8")  # well over 512 KiB
+    reader = LocalSourceInspectionReader(_resolver_for("t", fixture_repo))
+    result = reader.search("t", "shop/checkout", "charge order")
+    assert result.corpus_incomplete is True
+    assert result.skipped_file_count >= 1
+    assert result.truncated is True
+
+
+def test_search_reports_corpus_incomplete_when_checkout_exceeds_the_file_count_cap(
+    fixture_repo: Path,
+) -> None:
+    """P1-01: read_checkout's 200-file cap (DEFAULT_MAX_FILES) is a
+    checkout-level skip too; exceeding it must surface the same
+    ``corpus_incomplete``/``skipped_file_count``/forced-``truncated``
+    contract as an oversized or unreadable file, not just a smaller
+    ``total``."""
+    for i in range(210):
+        (fixture_repo / "pkg" / f"module_{i}.py").write_text(
+            f"def unrelated_{i}():\n    return {i}\n", encoding="utf-8"
+        )
+    reader = LocalSourceInspectionReader(_resolver_for("t", fixture_repo))
+    result = reader.search("t", "shop/checkout", "charge order")
+    assert result.corpus_incomplete is True
+    assert result.skipped_file_count >= 1
+    assert result.truncated is True
+
+
+def test_search_on_unsupported_language_only_checkout_reports_unsupported(
+    tmp_path: Path,
+) -> None:
+    """P1-01: a checkout with real files but none in a recognized source/DDL/
+    config/mapping suffix reports ``unsupported``, not a bare empty match
+    that would read as "searched and found nothing"."""
+    (tmp_path / "notes.md").write_text("# nothing to see here\n", encoding="utf-8")
+    (tmp_path / "data.bin").write_bytes(b"\x00\x01\x02binary-not-code")
+    reader = LocalSourceInspectionReader(_resolver_for("t", tmp_path))
+    result = reader.search("t", "shop/checkout", "anything")
+    assert result.status == "unsupported"
+
+
+def test_search_on_genuinely_empty_checkout_reports_available_empty(tmp_path: Path) -> None:
+    """P1-01: a checkout with literally no files is ``available_empty``, distinct
+    from ``unsupported`` (files exist, wrong language) and from a search that
+    found zero matches among recognized files."""
+    reader = LocalSourceInspectionReader(_resolver_for("t", tmp_path))
+    result = reader.search("t", "shop/checkout", "anything")
+    assert result.status == "available_empty"
+    assert result.corpus_incomplete is False
+    assert result.skipped_file_count == 0
+
+
+def test_search_with_complete_corpus_and_no_matches_is_not_marked_incomplete(
+    fixture_repo: Path,
+) -> None:
+    """P1-01: zero matches in a fully-scanned corpus must not be confused
+    with an incomplete scan; corpus_incomplete stays false."""
+    reader = LocalSourceInspectionReader(_resolver_for("t", fixture_repo))
+    result = reader.search("t", "shop/checkout", "zzz_no_such_token_zzz")
+    assert result.corpus_incomplete is False
+    assert result.skipped_file_count == 0
+
+
+def test_search_with_no_matches_against_an_incomplete_corpus_is_distinguished(
+    fixture_repo: Path,
+) -> None:
+    """P1-01: zero visible matches plus a checkout-level skip must be
+    reported as an incomplete no-match (``corpus_incomplete=True``,
+    ``truncated=True``) — distinct from the complete no-match case above,
+    because an unscanned file could still have matched."""
+    oversized = fixture_repo / "pkg" / "huge_module.py"
+    oversized.write_text("x = 1\n" * 100_000, encoding="utf-8")  # skipped, over 512 KiB
+    reader = LocalSourceInspectionReader(_resolver_for("t", fixture_repo))
+    result = reader.search("t", "shop/checkout", "zzz_no_such_token_zzz")
+    assert result.total == 0
+    assert len(result.hits) == 0
+    assert result.corpus_incomplete is True
+    assert result.skipped_file_count >= 1
+    assert result.truncated is True
+
+
+def test_file_range_digest_commits_to_the_exact_redacted_text_returned(
+    fixture_repo: Path,
+) -> None:
+    """P2-06 (file_range path): the digest matches the returned text exactly,
+    i.e. it is computed after redaction, not before."""
+    import hashlib
+
+    reader = LocalSourceInspectionReader(_resolver_for("t", fixture_repo))
+    result = reader.file_range("t", "shop/checkout", "pkg/secrets.py", 1, 3)
+    assert result.content_digest == hashlib.sha256(result.text.encode("utf-8")).hexdigest()
+
+
+def test_search_hit_digest_commits_to_the_exact_redacted_snippet_returned(
+    fixture_repo: Path,
+) -> None:
+    """P2-06: a search hit's digest must be recomputable from the snippet
+    the caller actually receives (post-redaction), and must differ from a
+    digest of the raw, unredacted snippet content — proving the digest was
+    not taken before redaction ran."""
+    import hashlib
+
+    reader = LocalSourceInspectionReader(_resolver_for("t", fixture_repo))
+    result = reader.search("t", "shop/checkout", "API_KEY sk_live secret")
+    assert result.hits, "fixture must produce at least one hit over the secrets file"
+    hit = next((h for h in result.hits if h.path == "pkg/secrets.py"), None)
+    assert hit is not None
+    assert hit.content_digest == hashlib.sha256(hit.snippet.encode("utf-8")).hexdigest()
+    assert "sk_live_abcdef0123456789" not in hit.snippet
+    naive_digest_of_raw_snippet_shape = hashlib.sha256(
+        b'API_KEY = "sk_live_abcdef0123456789"'
+    ).hexdigest()
+    assert hit.content_digest != naive_digest_of_raw_snippet_shape
+
+
+def test_file_range_does_not_materialize_the_whole_file_for_a_small_range(
+    tmp_path: Path,
+) -> None:
+    """P1-02: reading a small line range from a very large file is I/O-bounded
+    — the underlying file iterator is never driven past the capped range, so
+    a multi-million-line file is not fully read into memory just to serve a
+    5-line request."""
+    big = tmp_path / "huge.py"
+    total_lines = 2_000_000
+    with big.open("w", encoding="utf-8") as handle:
+        for i in range(total_lines):
+            handle.write(f"line_{i} = {i}\n")
+
+    class _CountingWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+            self.iterations = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._inner.close()
+            return False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.iterations += 1
+            return next(self._inner)
+
+    wrappers: list[_CountingWrapper] = []
+    real_open = Path.open
+
+    def _spy_open(self, *args, **kwargs):
+        if self == big:
+            wrapper = _CountingWrapper(real_open(self, *args, **kwargs))
+            wrappers.append(wrapper)
+            return wrapper
+        return real_open(self, *args, **kwargs)
+
+    read = None
+    original = Path.open
+    try:
+        Path.open = _spy_open  # type: ignore[method-assign]
+        from inquest.routing.source_inspection import _read_bounded_line_range as _read
+
+        read = _read(big, 10, 15, max_lines=50, max_bytes=524288)
+    finally:
+        Path.open = original  # type: ignore[method-assign]
+
+    assert read is not None
+    assert read.lines == [f"line_{i} = {i}" for i in range(9, 15)]
+    assert read.truncated is False
+    assert wrappers, "the spied file handle must have been opened"
+    # Only the requested range plus a one-line peek past it is ever iterated —
+    # nowhere near the full 2,000,000 lines in the file.
+    assert wrappers[0].iterations <= 20
+
+
+def test_bounded_line_range_truncates_on_line_cap_when_more_content_exists() -> None:
+    """P1-02: the line cap truncates and reports it, distinct from a file
+    that simply ends before the requested range (no truncation)."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "f.py"
+        path.write_text("\n".join(f"l{i}" for i in range(100)), encoding="utf-8")
+        capped = _read_bounded_line_range(path, 1, 100, max_lines=10, max_bytes=524288)
+        assert len(capped.lines) == 10
+        assert capped.truncated is True
+
+        short_file = Path(tmp) / "short.py"
+        short_file.write_text("\n".join(f"l{i}" for i in range(5)), encoding="utf-8")
+        complete = _read_bounded_line_range(short_file, 1, 100, max_lines=10, max_bytes=524288)
+        assert len(complete.lines) == 5
+        assert complete.truncated is False
+
+
+def test_bounded_line_range_truncates_on_byte_cap() -> None:
+    """P1-02: a byte budget below the requested line range's size truncates
+    and reports it, independent of the line-count cap."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "f.py"
+        path.write_text("\n".join("x" * 100 for _ in range(50)), encoding="utf-8")
+        result = _read_bounded_line_range(path, 1, 50, max_lines=1000, max_bytes=250)
+        assert len(result.lines) < 50
+        assert result.truncated is True
+
+
+def test_bounded_line_range_handles_a_single_very_long_line(tmp_path: Path) -> None:
+    """P1-02: one line far larger than the byte budget is bounded by the
+    byte cap even though it is only one line and well within the line
+    cap — a long single line must not bypass the byte budget."""
+    path = tmp_path / "long_line.py"
+    long_line = "x = " + ("a" * 2_000_000)  # one ~2 MB line
+    path.write_text(long_line + "\ny = 2\n", encoding="utf-8")
+    result = _read_bounded_line_range(path, 1, 2, max_lines=1000, max_bytes=1024)
+    assert result.truncated is True
+    # The oversized first line alone exceeds the byte budget, so it is
+    # dropped rather than partially emitted mid-content.
+    assert result.lines == [] or len(result.lines[0]) <= 1024
+
+
+def test_local_source_inspection_reader_rejects_limits_outside_bounds(
+    fixture_repo: Path,
+) -> None:
+    """Constructor validation: configured limits outside documented bounds
+    fail fast rather than silently clamping or disabling the cap."""
+    resolver = _resolver_for("t", fixture_repo)
+    with pytest.raises(ValueError):
+        LocalSourceInspectionReader(resolver, max_search_hits=0)
+    with pytest.raises(ValueError):
+        LocalSourceInspectionReader(resolver, max_search_hits=501)
+    with pytest.raises(ValueError):
+        LocalSourceInspectionReader(resolver, max_file_lines=0)
+    with pytest.raises(ValueError):
+        LocalSourceInspectionReader(resolver, max_file_lines=20_001)
+    with pytest.raises(ValueError):
+        LocalSourceInspectionReader(resolver, max_file_bytes=0)
+    with pytest.raises(ValueError):
+        LocalSourceInspectionReader(resolver, max_file_bytes=10_000_001)
+
+
+@pytest.mark.parametrize(
+    ("line", "must_not_contain"),
+    [
+        ('password = "abc"', "abc"),
+        ("password: abc # keep this comment safe-ish", "password: abc"),
+        ('client_secret = "hunter2"', "hunter2"),
+        ("API_TOKEN=abc123 # issued 2026", "abc123"),
+        ("export SECRET_KEY=abc123", "abc123"),
+        ('"password": "hunter2hunter2",', "hunter2hunter2"),
+        ('password="abc" token=xyz123', "xyz123"),
+    ],
+)
+def test_redact_source_text_handles_adversarial_secret_shapes(
+    line: str, must_not_contain: str
+) -> None:
+    """P1-03: short/compound/commented/unquoted secret-shaped values are
+    masked; these all passed through unredacted before the fix."""
+    scrubbed = redact_source_text(line)
+    assert must_not_contain not in scrubbed
+    assert "REDACTED" in scrubbed
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "this is a secretary note, nothing sensitive here",
+        'tokenizer_config = "keep_me"',
+        "normal_code = compute(x, y)",
+        "mistaken_value = 5  # retry logic, nothing sensitive",
+    ],
+)
+def test_redact_source_text_leaves_ordinary_non_secret_lines_untouched(line: str) -> None:
+    """P1-03 (no regression): words that merely contain a secret-key
+    substring as part of a longer unrelated identifier are not masked."""
+    assert redact_source_text(line) == line
+
+
+def test_redact_source_text_masks_both_assignments_on_one_line() -> None:
+    """P1-03: multiple secret-shaped assignments on a single line are all
+    masked, not only the first."""
+    scrubbed = redact_source_text('password="abc" token=xyz123')
+    assert "abc" not in scrubbed
+    assert "xyz123" not in scrubbed
+    assert scrubbed.count("REDACTED") == 2
