@@ -16,7 +16,7 @@ from inquest.registry.model import RepositoryDetails
 from inquest.registry.route_map import RouteMap
 from inquest.routing import graph_tools
 from inquest.routing.evidence import TableEvidence
-from inquest.routing.model import DatasourceRouteSignals, RepoEntry
+from inquest.routing.model import DatasourceRouteSignals, LiveDataRead, RepoEntry
 from inquest.routing.prompt import SUBMIT_TOOL
 
 
@@ -147,6 +147,7 @@ def run_graph_tool(
     signals: Mapping[str, DatasourceRouteSignals] | None = None,
     activity: Mapping[str, dict[str, TableActivity]] | None = None,
     evidence: Mapping[str, Mapping[str, TableEvidence]] | None = None,
+    availability: Mapping[str, LiveDataRead] | None = None,
 ) -> str:
     """Run one graph read over cached rows. Bounded JSON, never extraction."""
     try:
@@ -209,7 +210,19 @@ def run_graph_tool(
         if not isinstance(schema, str):
             return json.dumps({"error": "schema must be a string"})
         table_evidence = evidence.get(datasource_id) if evidence else None
-        return json.dumps(graph_tools.tables_hot(activity, datasource_id, schema, table_evidence))
+        return json.dumps(
+            graph_tools.tables_hot(
+                activity,
+                datasource_id,
+                schema,
+                table_evidence,
+                {
+                    key: value
+                    for key, value in (availability or {}).items()
+                    if key == datasource_id or key.startswith(f"{datasource_id}:")
+                },
+            )
+        )
     return json.dumps({"error": f"unknown tool: {name}"})
 
 

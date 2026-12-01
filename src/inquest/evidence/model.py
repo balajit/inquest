@@ -59,10 +59,12 @@ class LimitationCode(StrEnum):
 
 
 _SECRET_PATTERNS = (
+    re.compile(r"(?im)(authorization\s*[:=]\s*)[^\r\n,;]+"),
+    re.compile(r"(?i)bearer\s+[^\s,;]+(?:\s+[^\r\n,;]+)?"),
     re.compile(
-        r"(?i)(password|passwd|secret|token|api[_-]?key|authorization|cookie)\s*[:=]\s*[^,;\s]+"
+        r"(?is)((?:password|passwd|secret|token|api[_-]?key|cookie)\s*[:=]\s*)(['\"])(.*?)\2"
     ),
-    re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+"),
+    re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key|cookie)\s*[:=]\s*)[^,;\s]+"),
     re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
 )
 MAX_SNIPPET_CHARS = 1000
@@ -72,14 +74,14 @@ def sanitize_snippet(value: str) -> str:
     """Bound and redact common credential-shaped content at the shared boundary."""
     scrubbed = value
     for pattern in _SECRET_PATTERNS:
-        scrubbed = pattern.sub(
-            lambda match: (
-                "bearer ***"
-                if match.group(0).lower().startswith("bearer")
-                else f"{match.group(0).split(':', 1)[0].split('=', 1)[0]}=***"
-            ),
-            scrubbed,
-        )
+        if pattern is _SECRET_PATTERNS[1]:
+            scrubbed = pattern.sub("bearer ***", scrubbed)
+        elif pattern is _SECRET_PATTERNS[2]:
+            scrubbed = pattern.sub(r"\1***", scrubbed)
+        elif pattern is _SECRET_PATTERNS[0] or pattern is _SECRET_PATTERNS[3]:
+            scrubbed = pattern.sub(r"\1***", scrubbed)
+        else:
+            scrubbed = pattern.sub("eyJ***", scrubbed)
     return scrubbed[:MAX_SNIPPET_CHARS]
 
 

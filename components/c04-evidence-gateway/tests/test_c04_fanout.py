@@ -403,6 +403,61 @@ def test_truncation_marks_limitation() -> None:
     assert result.limitation_code is not None
 
 
+def test_family_completeness_does_not_bleed_between_families() -> None:
+    """A truncated log does not make complete catalog rows lower bounds."""
+
+    class _TruncatedLogs:
+        async def search(self, request: LogSearchRequest) -> LogSearchResult:
+            _ = request
+            return LogSearchResult(
+                hits=[
+                    LogHit(
+                        id="1",
+                        index="app",
+                        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                        message="orders checkout failed",
+                        tenant_id="t",
+                        fields={},
+                    )
+                ],
+                total=2,
+                truncated=True,
+            )
+
+    gateway = FannedOutEvidenceGateway(
+        _providers(log_search=_TruncatedLogs()),
+    )
+    result = asyncio.run(
+        gateway.retrieve(
+            EvidenceRequest(
+                tenant_id="t",
+                sources=(EvidenceSource.LOG, EvidenceSource.CATALOG, EvidenceSource.CODE),
+                query="orders",
+            )
+        )
+    )
+    completeness = {item.source: item for item in result.completeness}
+    assert completeness[EvidenceSource.LOG].kind.value == "lower_bound"
+    assert completeness[EvidenceSource.LOG].has_more is True
+    assert completeness[EvidenceSource.CATALOG].kind.value == "exact"
+    assert completeness[EvidenceSource.CATALOG].has_more is False
+    assert completeness[EvidenceSource.CODE].kind.value == "unknown"
+    assert completeness[EvidenceSource.CODE].has_more is None
+
+
+def test_gateway_ceiling_truncates_page_without_claiming_provider_more() -> None:
+    """The gateway ceiling is aggregate truncation, not provider completeness."""
+    gateway = FannedOutEvidenceGateway(_providers(), EvidenceGatewayConfig(max_limit=1))
+    result = asyncio.run(
+        gateway.retrieve(
+            EvidenceRequest(tenant_id="t", sources=(EvidenceSource.CATALOG,), query="orders")
+        )
+    )
+    assert result.truncated is True
+    assert result.completeness[0].kind.value == "exact"
+    assert result.completeness[0].has_more is False
+
+
 def test_builder_exposes_port_and_ledger() -> None:
     """Builder returns the port; budgeted wrapper records rows without changing pages."""
     ledger = InMemoryLedger()

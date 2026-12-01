@@ -82,6 +82,7 @@ LiveDataStatus = Literal[
     "available_empty",
     "unavailable",
     "not_configured",
+    "fallback-stale",
 ]
 """Closed availability vocabulary; unavailable is never represented as empty."""
 
@@ -109,6 +110,8 @@ class LiveDataRead(BaseModel):
 
     status: LiveDataStatus = Field(description="Whether the source was read.")
     detail: str = Field(default="", max_length=128, description="Bounded diagnostic reason.")
+    provenance: str = Field(default="", max_length=32, description="Bounded source label.")
+    age_seconds: int | None = Field(default=None, ge=0, description="Bounded observed age.")
 
 
 RoutingStrategy = Literal["llm", "deterministic"]

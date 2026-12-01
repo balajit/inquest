@@ -189,7 +189,7 @@ def render_routing_prompt(
     availability_line = ""
     if availability:
         availability_line = "\nlive-data: " + ", ".join(
-            f"{key}={value.status}" for key, value in sorted(availability.items())
+            _availability_text(key, value) for key, value in sorted(availability.items())
         )
     system = ChatMessage(role=ChatRole.SYSTEM, content=SYSTEM_PROMPT + availability_line)
     query = _truncate_tail(request.query.strip(), _MAX_QUERY_CHARS) or "none"
@@ -210,6 +210,18 @@ def render_routing_prompt(
         lines.append(line)
     user = ChatMessage(role=ChatRole.USER, content="\n".join(lines))
     return system, user
+
+
+def _availability_text(key: str, value: LiveDataRead) -> str:
+    """Render bounded source status and fallback freshness for the model."""
+    suffix = ""
+    if value.provenance:
+        suffix += f" provenance={value.provenance}"
+    if value.age_seconds is not None:
+        suffix += f" age_s={value.age_seconds}"
+    if value.detail:
+        suffix += f" detail={value.detail}"
+    return f"{key}={value.status}{suffix}"
 
 
 __all__ = [

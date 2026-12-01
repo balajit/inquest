@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from inquest.code_intel.model import ColumnSchema, TableRef, TableSchema
 from inquest.evidence.inventory import StaticRepoInventory
 from inquest.routing.model import (
     DatasourceRouteSignals,
+    LiveDataRead,
     RepoEntry,
     RepoGuidingAgentPort,
     RepoHint,
@@ -19,6 +22,7 @@ from inquest.routing.model import (
 )
 from inquest.routing.rank import rank_services
 from inquest.routing.services import build_repo_guiding_agent, inventory_digest
+from inquest.runtime.db import DatabaseDialect, StoredCatalog
 from tests.doubles import (
     ScriptedRepoGuidingAgent,
     ScriptedRepoInventory,
@@ -341,6 +345,152 @@ def test_prompt_renders_system_and_user() -> None:
     assert "ALIAS" not in system.content
     second = render_routing_prompt(_request(), _inventory())
     assert (system, user) == second
+
+
+def _live_snapshot(*, tables: tuple[object, ...] = ()) -> StoredCatalog:
+    return StoredCatalog(
+        tenant_id="t",
+        datasource_id="checkout",
+        dialect=DatabaseDialect.POSTGRESQL,
+        fingerprint="fp",
+        tables=tables,  # type: ignore[arg-type]
+        counts={},
+        outcomes={},
+        trend_outcomes={},
+        reflected_at=datetime.now(UTC) - timedelta(seconds=42),
+        checked_at=datetime.now(UTC),
+    )
+
+
+class _FaultySnapshot:
+    async def aget(self, tenant_id: str, datasource_id: str) -> None:
+        raise RuntimeError("snapshot unavailable")
+
+
+class _FaultyEvidence:
+    async def evidence_for(self, tenant_id: str, datasource_id: str) -> dict[str, object]:
+        raise RuntimeError("evidence unavailable")
+
+
+class _EmptyEvidence:
+    async def evidence_for(self, tenant_id: str, datasource_id: str) -> dict[str, object]:
+        return {}
+
+
+async def _live_status(agent: object) -> dict[str, LiveDataRead]:
+    return (await agent._live_tool_data("t", _inventory()))[3]  # type: ignore[attr-defined]
+
+
+def test_live_data_status_preserves_source_combinations() -> None:
+    """Independent reads distinguish empty, unavailable, and stale fallback."""
+
+    async def scenario() -> None:
+        from tests.doubles.catalog_ports import PresetSnapshots
+
+        empty = _live_snapshot()
+        populated = _live_snapshot(
+            tables=(
+                TableSchema(
+                    table_ref=TableRef(datasource_id="checkout", table_name="orders"),
+                    columns=(ColumnSchema(name="id", data_type="TEXT"),),
+                ),
+            )
+        )
+        cases = (
+            (
+                "snapshot unavailable + evidence empty",
+                _FaultySnapshot(),
+                _EmptyEvidence(),
+                "unavailable",
+                "available_empty",
+                "unavailable",
+            ),
+            (
+                "snapshot empty + evidence unavailable",
+                PresetSnapshots(empty),
+                _FaultyEvidence(),
+                "available_empty",
+                "unavailable",
+                "unavailable",
+            ),
+            (
+                "snapshot data + evidence unavailable",
+                PresetSnapshots(populated),
+                _FaultyEvidence(),
+                "available_with_data",
+                "unavailable",
+                "fallback-stale",
+            ),
+            (
+                "both unavailable",
+                _FaultySnapshot(),
+                _FaultyEvidence(),
+                "unavailable",
+                "unavailable",
+                "unavailable",
+            ),
+            (
+                "both healthy and empty",
+                PresetSnapshots(empty),
+                _EmptyEvidence(),
+                "available_empty",
+                "available_empty",
+                "available_empty",
+            ),
+        )
+        for _, snapshots, evidence, snapshot_status, evidence_status, aggregate in cases:
+            agent = build_repo_guiding_agent(
+                ScriptedRepoInventory(*_inventory()), snapshots=snapshots, evidence=evidence
+            )
+            status = await _live_status(agent)
+            assert status["checkout:snapshot"].status == snapshot_status
+            assert status["checkout:evidence"].status == evidence_status
+            assert status["checkout"].status == aggregate
+            if aggregate == "fallback-stale":
+                assert status["checkout"].provenance == "snapshot-fallback"
+                assert status["checkout"].age_seconds is not None
+
+    asyncio.run(scenario())
+
+
+def test_live_data_status_renders_prompt_and_tool_fallback_provenance() -> None:
+    """Stale snapshot substitution is explicit in both model-facing paths."""
+
+    async def scenario() -> None:
+        from inquest.routing.prompt import render_routing_prompt
+        from inquest.routing.tools import run_graph_tool
+        from tests.doubles.catalog_ports import PresetSnapshots
+
+        snapshot = _live_snapshot(
+            tables=(
+                TableSchema(
+                    table_ref=TableRef(datasource_id="checkout", table_name="orders"),
+                    columns=(ColumnSchema(name="id", data_type="TEXT"),),
+                ),
+            )
+        )
+        agent = build_repo_guiding_agent(
+            ScriptedRepoInventory(*_inventory()),
+            snapshots=PresetSnapshots(snapshot),
+            evidence=_FaultyEvidence(),
+        )
+        statuses = await _live_status(agent)
+        system, _ = render_routing_prompt(_request(), _inventory(), availability=statuses)
+        assert "checkout=fallback-stale" in system.content
+        assert "provenance=snapshot-fallback" in system.content
+        assert "age_s=42" in system.content
+        result = run_graph_tool(
+            "tables.hot",
+            '{"datasource_id":"checkout"}',
+            _inventory(),
+            None,
+            activity={"checkout": {}},
+            availability=statuses,
+        )
+        assert '"status": "fallback-stale"' in result
+        assert '"provenance": "snapshot-fallback"' in result
+
+    asyncio.run(scenario())
 
 
 def test_agent_uses_llm_hints_verbatim() -> None:

@@ -140,15 +140,15 @@ If the general application factory is used in a shared or production deployment,
 |---|---|
 | E-01 config diff authorization | **Addressed by inspection.** Each diff flip is filtered through the `config.read` grant for its key. |
 | E-02 provider failure semantics | **Substantially addressed.** Family collection uses `gather(return_exceptions=True)`; known provider failures become typed misses, while unexpected exceptions are re-raised. ROW retry exhaustion has a regression test. |
-| E-03 total/completeness | **Partially addressed.** `collected_total` is a more honest name than exact `total`; per-family completeness still has R-02. |
+| E-03 total/completeness | **Addressed by the remediation changes.** `collected_total` remains a lower-bound count where applicable, and family completeness now preserves provider-specific truncation/unknown state rather than copying one global flag. |
 | E-04 scope hints | **Addressed by inspection.** Shared ordering is applied to catalog and ROW datasource lists; tests cover catalog ordering and ROW hint application. |
 | E-05 closed vocabularies | **Addressed by inspection.** Miss and limitation values are enums. |
-| E-06 snippet safety | **Not fully addressed.** Shared sanitization exists, but R-01 demonstrates a bearer-token bypass. |
-| A-01 scratch endpoint | **Partially addressed as a finding classification only.** The unauthenticated intent is correctly preserved, but the production deployment boundary is absent (R-04). |
+| E-06 snippet safety | **Addressed by the remediation changes.** Authorization headers are handled before generic key/value sanitization and regression coverage includes bearer, quoted, whitespace-containing, JWT-shaped, and mixed-case values. |
+| A-01 scratch endpoint | **Addressed by the remediation changes.** The unauthenticated scratch behavior remains available under `EdgeConfig(deployment="scratch")`; production configuration omits the scratch router and has an explicit route-absence regression test. |
 | A-02 malformed model output | **Substantially addressed.** Required fields, duplicates, excessive hints, and unknown-only answers are rejected; tests cover invalid reasons, duplicates, and unknown-only answers. |
 | A-03 prompt/tool contract | **Addressed by inspection.** Prompt permits graph reads and describes the terminal submit action; service offers graph tools before submit-only fallback. |
 | A-04 payload logging | **Addressed by inspection.** LLM request/response logs now record bounded metadata rather than serialized payloads. |
-| A-05 live-data failures | **Partially addressed.** Concurrent bounded datasource reads and typed availability exist, but R-03 still conflates independent source failures and fallback provenance. |
+| A-05 live-data failures | **Addressed by the remediation changes.** Snapshot and evidence statuses are retained independently; healthy empty, unavailable, not configured, and stale snapshot fallback are distinct, with bounded provenance/age rendered to prompts and graph-tool results. |
 | A-06 graph progress | **Substantially addressed.** Result digests allow changed values on known graph nodes to count as new information. Add a regression test for changed facts on an existing node. |
 | A-07 end-to-end deadline | **Implemented by inspection.** The route wraps the full routing operation in an overall timeout. Add direct timeout/cancellation tests; the integration result alone does not prove this path. |
 | A-08 typed outcomes | **Addressed by inspection.** Closed routing outcomes are present and migration `0022` adds persisted outcome state. |
@@ -170,13 +170,9 @@ This review was static. It did not run unit tests, type checking, linting, migra
 
 ## Recommended next actions
 
-1. Fix and test the bearer-token sanitizer bypass.
-2. Correct per-family completeness aggregation and add mixed-family tests.
-3. Split live-data availability by source and mark snapshot fallback provenance/freshness.
-4. Add an explicit production guard for the scratch route without changing its unauthenticated scratch behavior.
-5. Add the missing changed-fact progress test and end-to-end timeout/cancellation tests.
-6. Re-run relevant unit/component tests, migration checks, lint/type checks, and integration tests; report skipped-test reasons separately.
+1. Re-run relevant unit/component tests, migration checks, lint/type checks, and integration tests; report skipped-test reasons separately.
+2. Add the missing changed-fact progress test and end-to-end timeout/cancellation tests.
 
 ## Review conclusion
 
-The remediation branch is a meaningful improvement and the reported integration suite is green. However, R-01 through R-04 remain open. In particular, do not claim the shared evidence boundary is secret-safe until the bearer-token regression is fixed, and do not claim family-level completeness is reliable until truncation is tracked per family.
+The remediation branch is a meaningful improvement. R-01 through R-04 are addressed in the current worktree with focused regression coverage. Full repository and integration validation remains required before treating the branch as fully verified; live LLM/provider behavior and the skipped integration paths remain outside these static and scripted checks.

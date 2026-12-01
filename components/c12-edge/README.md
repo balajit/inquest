@@ -17,6 +17,11 @@ backends, real error mapping. MCP, CLI, and chat surfaces are deferred.
   already-built port implementations. No globals, no engine creation, no
   secret handling — services arrive fully wired; routes only validate,
   delegate, and translate errors.
+- **Deployment boundary:** `EdgeConfig(deployment="scratch")` mounts the
+  intentionally unauthenticated `POST /v1/agent/route` provider-wiring route.
+  `EdgeConfig(deployment="production")` omits that router; production callers
+  must pass the configuration explicitly. The default remains `scratch` so
+  existing local and test `create_app` callers retain their behavior.
 - **Interfaces:** this component consumes ports; it defines none yet, so the
   manifest's `ports` stays empty until a C12-owned surface needs one.
 

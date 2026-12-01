@@ -256,3 +256,22 @@ def test_closed_codes_and_snippet_sanitizer() -> None:
     assert "s3cret" not in row.snippet
     assert "abc.def.ghi" not in row.snippet
     assert len(row.snippet) <= 1000
+
+
+@pytest.mark.parametrize(
+    ("snippet", "forbidden"),
+    [
+        ("Authorization: Bearer opaque-token-value", "opaque-token-value"),
+        (
+            "aUtHoRiZaTiOn: bEaReR eyJheader.payload.signature",
+            "eyJheader.payload.signature",
+        ),
+        ('token: "quoted secret value"', "quoted secret value"),
+        ("Authorization = Bearer secret value", "secret value"),
+    ],
+)
+def test_secret_snippets_are_redacted_before_serialization(snippet: str, forbidden: str) -> None:
+    """Credential-shaped values do not survive the evidence serialization boundary."""
+    row = _row(snippet=snippet)
+    assert forbidden not in row.snippet
+    assert forbidden not in row.model_dump_json()

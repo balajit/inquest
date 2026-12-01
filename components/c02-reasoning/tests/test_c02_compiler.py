@@ -210,6 +210,14 @@ def test_compile_twice_is_identical() -> None:
     assert compile_context(request) == compile_context(request)
 
 
+def test_sanitized_evidence_reaches_compiled_context() -> None:
+    """Context compilation receives the already-redacted serialized boundary value."""
+    request = _request((_row(EvidenceSource.LOG, "app:1", "Authorization: Bearer opaque-token"),))
+    compiled = compile_context(request)
+    assert "opaque-token" not in compiled.model_dump_json()
+    assert "authorization: ***" in compiled.sections[1].excerpt.lower()
+
+
 def test_service_implements_port() -> None:
     """The service compiles through the port with the builder behind it."""
     import asyncio

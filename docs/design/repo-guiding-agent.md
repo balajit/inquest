@@ -39,6 +39,12 @@ The router closes exactly this gap: frame in, ranked starting services out, hint
 - Database-backed signals (catalog volumes, log shapes, grant maps) — excluded by the source-only run scope; the signal set grows when Oracle/logs land. Landed: `docs/design/datasource-analyzer.md` specifies the analyzer-fed signals (verified owns, per-schema hot lists, freshness, grant-aware ordering) under the reorder-never-narrow law (D12); routing consumes them through the existing ranker and tool seams with no port change.
 - Chat, CLI, or edge surfaces for routing questions.
 
+The provider-wiring HTTP shortcut is a scratch-only surface. `create_app` uses
+`EdgeConfig(deployment="scratch")` by default for existing local/test callers,
+where `POST /v1/agent/route` remains unauthenticated. A production caller must
+pass `EdgeConfig(deployment="production")`; that configuration omits the
+scratch router rather than relying on middleware authentication.
+
 **Requirements:**
 
 - REQ-route-001: Given a framed problem and a repo inventory, the agent returns ranked candidates with reasons; the correct starting service for golden questions lands in the top-k.
@@ -157,7 +163,7 @@ v1 takes the repo inventory as a frozen input value (operator-provided snapshot 
 
 ### R6: Agentic judge with repo-graph tools; deterministic ranker is the floor
 
-The agent asks the model for up to three starting repos over the full snapshot (no shortlist — fifteen repos fit comfortably) and validates every id against the snapshot before returning. When wired, the model may call repo-graph tools before answering; the terminal call is always `submit_repo_ranking`. Tool results are local reads over cached `RepositoryDetails` plus `RouteMap` artifacts — never new extraction. Live source status is explicit (`available_with_data`, `available_empty`, `unavailable`, or `not_configured`) and is rendered distinctly. When no LLM is wired, the deterministic ranker decides; an unsupported provider, malformed answer, unavailable read, or exhausted budget stays visible in the outcome rather than being relabeled as no-match. The deterministic core remains the benchmark baseline and no-LLM path.
+The agent asks the model for up to three starting repos over the full snapshot (no shortlist — fifteen repos fit comfortably) and validates every id against the snapshot before returning. When wired, the model may call repo-graph tools before answering; the terminal call is always `submit_repo_ranking`. Tool results are local reads over cached `RepositoryDetails` plus `RouteMap` artifacts — never new extraction. Live source status is explicit (`available_with_data`, `available_empty`, `unavailable`, `not_configured`, or `fallback-stale`) and is rendered distinctly. Signals, snapshot, and evidence reads retain independent status entries; a non-empty snapshot used after an evidence read fails is marked `fallback-stale` with bounded snapshot provenance and age in the prompt and graph-tool result. When no LLM is wired, the deterministic ranker decides; an unsupported provider, malformed answer, unavailable read, or exhausted budget stays visible in the outcome rather than being relabeled as no-match. The deterministic core remains the benchmark baseline and no-LLM path.
 
 Full tool set (all pure, tenant-scoped, bounded; capped lists carry explicit `truncated`/`total` flags, never silent cuts):
 

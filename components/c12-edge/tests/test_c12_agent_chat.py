@@ -6,6 +6,8 @@ import pytest
 from fastapi.testclient import TestClient
 from operator_harness import _captured, _client, _operator
 
+from inquest.edge.app import create_app
+from inquest.edge.config import EdgeConfig
 from tests.doubles import ScriptedLlmCompletion
 
 
@@ -59,3 +61,18 @@ def test_agent_route_without_llm_fails_closed(
     )
     assert response.status_code == 500, response.text
     assert response.json()["kind"] == "not_configured"
+
+
+def test_agent_route_is_not_mounted_for_production() -> None:
+    """Production configuration omits the unauthenticated scratch surface."""
+    base = _client(_operator()).app
+    production = create_app(
+        base.state.services,
+        base.state.operator_services,
+        base.state.bff_services,
+        edge_config=EdgeConfig(deployment="production"),
+    )
+    response = TestClient(production, raise_server_exceptions=False).post(
+        "/v1/agent/route", json={"tenant_id": "Apple-billing", "query": "anything"}
+    )
+    assert response.status_code == 404

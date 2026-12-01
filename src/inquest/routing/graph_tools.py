@@ -15,7 +15,7 @@ from inquest.code_intel.tokenizer import split_identifiers
 from inquest.registry.model import RepositoryDetails
 from inquest.registry.route_map import RouteMap
 from inquest.routing.evidence import TableEvidence
-from inquest.routing.model import DatasourceRouteSignals, RepoEntry
+from inquest.routing.model import DatasourceRouteSignals, LiveDataRead, RepoEntry
 from inquest.runtime.signals import hot_tables
 
 _MAX_ROWS = 20
@@ -259,6 +259,7 @@ def tables_hot(
     datasource_id: str,
     schema: str = "",
     evidence: Mapping[str, TableEvidence] | None = None,
+    availability: Mapping[str, LiveDataRead] | None = None,
 ) -> dict[str, object]:
     """Hottest tables for one datasource, bounded with an explicit truncation flag."""
     if not datasource_id:
@@ -295,7 +296,12 @@ def tables_hot(
                 }
             )
         payload = {**payload, "tables": enriched}
-    return {"datasource_id": datasource_id, "schema": schema, **payload}
+    result: dict[str, object] = {"datasource_id": datasource_id, "schema": schema, **payload}
+    if availability:
+        result["availability"] = {
+            key: value.model_dump(exclude_defaults=True) for key, value in availability.items()
+        }
+    return result
 
 
 __all__ = [

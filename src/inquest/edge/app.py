@@ -10,6 +10,7 @@ from __future__ import annotations
 from fastapi import FastAPI
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from inquest.edge.config import EdgeConfig
 from inquest.edge.deps import EdgeServices
 from inquest.edge.enforcement import EnforcementMiddleware, SessionState
 from inquest.edge.errors import register_exception_handlers
@@ -41,6 +42,7 @@ def create_app(
     bff_services: BffServices | None = None,
     enforce_auth: bool = True,
     test_session: SessionState | None = None,
+    edge_config: EdgeConfig | None = None,
 ) -> FastAPI:
     """Build the app with routes wired to the given services.
 
@@ -48,6 +50,7 @@ def create_app(
     disable the middleware explicitly because they exercise service wiring
     without constructing operator sessions.
     """
+    config = edge_config or EdgeConfig()
     app = FastAPI(title="Inquest Edge")
     app.state.services = services
     app.state.operator_services = operator_services
@@ -61,9 +64,11 @@ def create_app(
     app.include_router(router)
     app.include_router(operator_router)
     app.include_router(bff_router)
-    app.include_router(agent_chat_router)
+    if config.scratch_routes_enabled:
+        app.include_router(agent_chat_router)
     logger.info(
         "edge app built routes=healthz,code.search,logs.search,catalog.capture,"
-        "evidence.retrieve,operator,bff,agent-test"
+        "evidence.retrieve,operator,bff,scratch-agent=%s",
+        config.scratch_routes_enabled,
     )
     return app

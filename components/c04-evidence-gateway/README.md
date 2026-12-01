@@ -21,7 +21,9 @@ ledger seam, persisted when real adapters wire in.
   refines it per provider when real adapters wire in.
 - **Collection contract:** results expose `collected_total` rather than an
   asserted provider-wide total, plus per-family exact/lower-bound/unknown
-  completeness. Known provider failures become typed family misses while
+  completeness. A family is lower-bound only when its collector reports
+  truncation; unsupported completeness remains unknown. The aggregate
+  `truncated` flag also includes a gateway page ceiling. Known provider failures become typed family misses while
   successful families remain in the result; unexpected programming faults are
   not normalized to absence.
 - **Safety contract:** configuration diffs are independently filtered by the

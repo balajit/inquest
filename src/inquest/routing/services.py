@@ -7,7 +7,7 @@ import json
 import logging
 from asyncio import Semaphore, gather, wait_for
 from collections.abc import Mapping, Sequence
-from typing import cast
+from datetime import UTC, datetime
 
 from inquest.code_intel.tables import TableActivity
 from inquest.foundation.llm.core.model import (
@@ -31,7 +31,6 @@ from inquest.routing.model import (
     DatasourceRouteSignals,
     DatasourceSignalsPort,
     LiveDataRead,
-    LiveDataStatus,
     RepoEntry,
     RepoHint,
     RepoInventoryPort,
@@ -272,12 +271,40 @@ class RepoGuidingAgent:
 
             async def read_datasource(
                 datasource_id: str,
-            ) -> tuple[str, StoredCatalog | None, Mapping[str, TableEvidence] | None, LiveDataRead]:
+            ) -> tuple[
+                str,
+                StoredCatalog | None,
+                Mapping[str, TableEvidence] | None,
+                dict[str, LiveDataRead],
+            ]:
                 async with self._live_semaphore:
                     snapshot: StoredCatalog | None = None
+                    snapshot_status = LiveDataRead(
+                        status=("not_configured" if self._snapshots is None else "unavailable"),
+                        provenance="snapshot",
+                    )
                     if self._snapshots is not None:
                         try:
                             snapshot = await self._snapshots.aget(tenant_id, datasource_id)
+                            age_seconds = (
+                                max(
+                                    0,
+                                    int(
+                                        (datetime.now(UTC) - snapshot.reflected_at).total_seconds()
+                                    ),
+                                )
+                                if snapshot is not None
+                                else None
+                            )
+                            snapshot_status = LiveDataRead(
+                                status=(
+                                    "available_with_data"
+                                    if snapshot is not None and snapshot.tables
+                                    else "available_empty"
+                                ),
+                                provenance="snapshot",
+                                age_seconds=age_seconds,
+                            )
                         except Exception:
                             logger.exception(
                                 "routing snapshot fault tenant_id=%s datasource_id=%s",
@@ -285,10 +312,20 @@ class RepoGuidingAgent:
                                 datasource_id,
                             )
                     evidence_value: Mapping[str, TableEvidence] | None = None
+                    evidence_status = LiveDataRead(
+                        status=("not_configured" if self._evidence is None else "unavailable"),
+                        provenance="evidence",
+                    )
                     if self._evidence is not None:
                         try:
                             evidence_value = dict(
                                 await self._evidence.evidence_for(tenant_id, datasource_id)
+                            )
+                            evidence_status = LiveDataRead(
+                                status=(
+                                    "available_with_data" if evidence_value else "available_empty"
+                                ),
+                                provenance="evidence",
                             )
                         except Exception:
                             logger.exception(
@@ -296,21 +333,68 @@ class RepoGuidingAgent:
                                 tenant_id,
                                 datasource_id,
                             )
-                    if snapshot is None and evidence_value is None:
-                        status = (
-                            "unavailable" if self._snapshots or self._evidence else "not_configured"
+                    if (
+                        snapshot_status.status == "unavailable"
+                        or evidence_status.status == "unavailable"
+                    ) and not (evidence_value is None and snapshot is not None and snapshot.tables):
+                        aggregate = LiveDataRead(
+                            status=(
+                                "fallback-stale"
+                                if (
+                                    evidence_value is None
+                                    and snapshot is not None
+                                    and snapshot.tables
+                                )
+                                else "unavailable"
+                            ),
+                            detail=(
+                                f"source=snapshot age_s={snapshot_status.age_seconds or 0}"
+                                if evidence_value is None
+                                and snapshot is not None
+                                and snapshot.tables
+                                else "one or more live sources unavailable"
+                            ),
+                            provenance=(
+                                "snapshot-fallback"
+                                if evidence_value is None
+                                and snapshot is not None
+                                and snapshot.tables
+                                else ""
+                            ),
+                            age_seconds=(
+                                snapshot_status.age_seconds
+                                if evidence_value is None
+                                and snapshot is not None
+                                and snapshot.tables
+                                else None
+                            ),
                         )
-                    elif isinstance(evidence_value, dict) and evidence_value:
-                        status = "available_with_data"
-                    elif snapshot is not None:
-                        status = "available_with_data" if snapshot.tables else "available_empty"
+                    elif evidence_value is None and snapshot is not None:
+                        aggregate = LiveDataRead(
+                            status=("fallback-stale" if snapshot.tables else "unavailable"),
+                            detail=(
+                                f"source=snapshot age_s={snapshot_status.age_seconds or 0}"
+                                if snapshot.tables
+                                else "snapshot empty; evidence unavailable"
+                            ),
+                            provenance="snapshot-fallback" if snapshot.tables else "",
+                            age_seconds=snapshot_status.age_seconds if snapshot.tables else None,
+                        )
+                    elif evidence_value is None:
+                        aggregate = LiveDataRead(status="unavailable")
+                    elif evidence_value:
+                        aggregate = LiveDataRead(status="available_with_data")
                     else:
-                        status = "available_empty"
+                        aggregate = LiveDataRead(status="available_empty")
                     return (
                         datasource_id,
                         snapshot,
                         evidence_value,
-                        LiveDataRead(status=cast("LiveDataStatus", status)),
+                        {
+                            "aggregate": aggregate,
+                            "snapshot": snapshot_status,
+                            "evidence": evidence_status,
+                        },
                     )
 
             reads = await gather(
@@ -322,7 +406,9 @@ class RepoGuidingAgent:
                 )
             )
             for datasource_id, snapshot, evidence_value, read_status in reads:
-                availability[datasource_id] = read_status
+                for source, status in read_status.items():
+                    availability[f"{datasource_id}:{source}"] = status
+                availability[datasource_id] = read_status["aggregate"]
                 if snapshot is not None:
                     activity[datasource_id] = activity_from_snapshot(snapshot)
                 if evidence_value is not None:
@@ -500,6 +586,7 @@ class RepoGuidingAgent:
                         signals=tool_signals,
                         activity=tool_activity,
                         evidence=tool_evidence or None,
+                        availability=tool_availability,
                     )
                     for call in completion.tool_calls
                 ]
