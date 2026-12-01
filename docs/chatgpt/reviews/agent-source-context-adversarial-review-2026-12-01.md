@@ -294,3 +294,70 @@ More context is not automatically better. The target is the smallest set of revi
 The current implementation is a reasonable repository-routing foundation, but it should not be treated as source-code-grounded reasoning until the source-inspection layer exists and every result is revision-pinned and provenance-bearing.
 
 Address CXT-01 and CXT-02 first because they can make unavailable or incomplete context look successful. Address CXT-04 before relying on multiple cached artifacts together. CXT-03 is the required capability expansion for source-level questions; CXT-05 improves the quality of the routing context and should accompany the manifest work.
+
+## Implementation resolution — 2026-12-01
+
+All five findings were implemented in this pass. CXT-01, CXT-02, CXT-04, and CXT-05 are **fixed**. CXT-03 is **partially fixed**: the port, its typed envelopes, and three of its seven operations are implemented and tested; four operations and production wiring are explicitly deferred rather than faked. Status detail follows per finding.
+
+### CXT-01 — Fixed
+
+`LiveDataStatus` (`src/inquest/routing/model.py`) gained `partial`, `stale_revision`, and `unsupported` members alongside the existing five. `graph_tools.services_list`, `routes_by_path`, and `routes_neighbors` (`src/inquest/routing/graph_tools.py`) now return an explicit `status` field and, when a map is present, its `route_map_digest`; a missing map never returns a bare empty success. `tools.run_graph_tool` (`src/inquest/routing/tools.py`) threads a caller-supplied `route_map_status` through to those functions, and `services.py._route()` computes it from whether the cache is configured, whether `get()` returned `None`, and the CXT-04 validation outcome. Tool descriptions and `SYSTEM_PROMPT` (`src/inquest/routing/prompt.py`) now state the status contract explicitly, including `stale_revision`.
+
+Tests: `tests/routing/test_graph_availability.py` (7 tests) cover all six stated regression criteria, including a JSON round trip through `run_graph_tool` and literal assertions on tool/prompt text.
+
+### CXT-02 — Fixed
+
+`TableEvidencePort.evidence_for()` now returns a frozen `TableEvidenceRead` (`src/inquest/routing/evidence.py`) with separate `snapshot`/`ledger` `LiveDataRead` statuses and a `partial` flag, replacing the bare `Mapping[str, TableEvidence]`. `DbTableEvidenceReader` distinguishes no-snapshot, snapshot-fault, successful-empty-snapshot, ledger-fault-with-usable-rows (`partial=True`), and clean-ledger-zero-failures, and never collapses any of these to the same empty-dict shape. `routing/services.py._live_tool_data` was updated to derive `evidence_status`/`aggregate` directly from the typed read (never `bool(mapping)`), including a new `partial` branch so partial reads are not silently reported as `available_with_data`.
+
+Tests: `tests/routing/test_evidence_merge.py` adds 6 new tests against the real `DbTableEvidenceReader` adapter covering all 5 stated criteria plus bounded-serialization (criterion 7); `tests/routing/test_repo_guiding.py` and `tests/foundation/test_port_logging.py` fakes/assertions were updated to the typed contract (criterion 6 — status reaches `LiveDataRead`/prompt rendering — was already covered by existing `test_live_data_status_*` tests, now exercised against the corrected derivation).
+
+### CXT-03 — Partially fixed
+
+A new module, `src/inquest/routing/source_inspection.py`, defines `SourceInspectionPort` as a seam deliberately separate from the router's graph tools (the router is not expanded into a file reader). It implements:
+
+- `search` — wraps the existing `CodeSearchService`/BM25 pipeline (`code_intel/search.py`) and the existing bounded `read_checkout` corpus reader (`runtime/checkout.py`); no new indexing engine was introduced.
+- `file_range` — bounded line-range read with an explicit line cap, byte cap, and `truncated` flag; path traversal (`..`, absolute paths, symlink escapes) is rejected via `_resolve_file_within_root`.
+- `manifest` — bounded structural path inventory, never file contents.
+
+Every result carries a `SourceProvenance` (tenant_id, repo_root, pinned revision, retrieval_method) and, for file/search results, a `content_digest`. Authorization and path confinement are enforced by one `checkout_resolver: (tenant_id, repo_root) -> (root, revision) | None` seam — a denial is `unavailable`, never a silent path guess, and is the sole point where a cross-tenant or out-of-policy read would be stopped. `redact_source_text` scrubs secret-shaped lines (secret/password/token/api_key/credential keys, AWS access key IDs, PEM private key blocks) from every byte returned.
+
+**Not implemented in this pass, by design, not by oversight:** `repo.symbol`, `repo.references`, `repo.dependencies`, `repo.tests`. The codebase already has real building blocks for these (`code_intel/symbols.py: extract_symbols`, `code_intel/graph.py: assemble_graph`), so they are not blocked by missing algorithms — they need the same tenant/path/redaction boundary wired around them plus a design decision for how symbol/reference results compose with the graph results above, and that design work did not fit safely in this pass alongside the other four findings.
+
+**Known architecture gap, not papered over:** resolving "the current checkout directory and pinned revision for (tenant_id, repo_root)" has no persistent, refreshable backing store anywhere in this codebase today. Checkouts currently exist only as ephemeral onboarding-capture clones (`operator/org_capture.py`, `edge/routes_operator.py`), read once and discarded. `LocalSourceInspectionReader`'s `checkout_resolver` parameter is exactly where such a store plugs in; until one exists, this adapter is correct and fully testable against an explicitly supplied checkout, but is **not wired into a live investigation loop**. Concrete next step: design a tenant-scoped checkout cache (keyed by `(tenant_id, repo_root, revision)`, refreshed by git fetch, with disk/TTL eviction) as its own reviewed change, then bind it as the `checkout_resolver`.
+
+Tests: `tests/routing/test_source_inspection.py` (14 tests) cover identity/revision/digest on search hits (#1), file-range truncation (#2), explicit scope-note tests proving symbol/references/dependencies/tests are absent methods rather than silently substituted (#3–5), revision isolation across calls (#6), tenant-authorization and path-escape rejection (#7), prompt-injection text returned inert (#8), secret redaction (#9), and bounded output under many matches (#10).
+
+### CXT-04 — Fixed
+
+A new module, `src/inquest/routing/context_version.py`, defines `RepositoryContextVersion` (tenant_id, inventory_digest, an aggregate `registry_digest` over the registry rows the router currently holds, `corpus_digest`, `route_map_digest`, bounded per-repo `source_revisions`) and `validate_route_map()`, which rejects a candidate `RouteMap` for tenant mismatch or `registry_digest` mismatch before it is ever handed to a graph tool, returning a typed `stale_revision`/`unavailable` `LiveDataRead` instead. `services.py._route()` calls this immediately after the cache read and derives `route_map_status` from its outcome, so a rejected map is never used — confirmed end-to-end by an integration test that drives the full LLM tool loop and inspects the literal `services.list` tool-result JSON.
+
+**Honest partial scope on corpus-digest cross-validation:** `validate_route_map` only compares `route_map.corpus_digest` against an independently-supplied `context.corpus_digest`; `RepoGuidingAgent` has no such independent "current corpus digest for this tenant" source today (corpus digests are otherwise only self-reported by the route map itself, which is unfalsifiable from within this layer alone). The check is skipped, not faked, when that value is unknown, and the gap is recorded in `LiveDataRead.detail`. Concrete next step: surface a current-corpus-digest fact (e.g., from the same registry/extraction pipeline that stamps `RouteMap.corpus_digest`) through a small port so this comparison can be completed; tracked as a follow-on, not implemented here to avoid inventing a plausible-looking but unverifiable value.
+
+Tests: `tests/routing/test_context_version.py` (7 tests) cover regression criteria 1, 2, 3 (corpus mismatch, using a caller-supplied expected digest), 4, 5, 7, and a bounded-identifiers check (8, partial — logs were not separately asserted in this pass; `detail`/`source_revisions` fields are confirmed bounded strings). `tests/routing/test_route_map_staleness_integration.py` is a full end-to-end integration test proving a stale cached map never reaches the model-visible tool result (criterion 6's spirit — a mismatched artifact, not a mismatched revision mid-flight, since no live source-retrieval call site exists yet per the CXT-03 gap above).
+
+### CXT-05 — Fixed
+
+`graph_tools.repos_list`/`repos_get` now project `kind` (and `repos_get` also projects bounded `provides`). `prompt.render_repo_line` places `kind=` and, when non-empty, `provides=` inside the protected head, ordered before `summary=` so that even an extreme-length summary can only truncate itself, never the identity fields (head truncation cuts the tail). An empty `provides` renders as simply absent (no `provides=` segment), distinct from any unavailable marker. `tools.py`'s `repos.list`/`repos.get` descriptions were updated to mention `kind`/`provides`.
+
+Tests: `tests/routing/test_repo_identity_projection.py` (6 tests) cover all 6 stated regression criteria, including an extreme summary/workflow-length truncation test and the existing prompt-budget test re-run with `kind`/`provides` present.
+
+### Verification performed for this pass
+
+- `uv run pytest tests/routing tests/registry tests/foundation/test_port_logging.py -q --no-cov`: 241 passed.
+- `uv run pytest -q` (full unit suite, coverage gate enabled): 1415 passed, 7 skipped, 86.63% coverage (gate 80%).
+- `uv run pytest tests/integration -q --no-cov`: 25 passed, 23 skipped (skips are pre-existing absent-backend skips; no new skips introduced).
+- `uv run ruff check .`: all checks passed.
+- `uv run ruff format --check .`: all files already formatted.
+- `uv run mypy src/`: success, no issues found in 339 source files.
+
+These are exact commands actually run in this session, not reported secondhand.
+
+### Remaining risks and limitations
+
+- **Corpus-digest cross-validation (CXT-04)** is structurally present but inert without an independent current-corpus-digest source; until that source exists, a route map whose only drift is a silently-stale corpus (registry digest coincidentally unchanged) would still be accepted. This is the single highest-priority follow-on.
+- **No persistent per-tenant checkout store (CXT-03)** means the new `SourceInspectionPort` is not yet reachable from a live investigation turn. It is ready to be wired in once that store exists; it must not be wired to the ephemeral onboarding-capture clone paths, which are transient and not safe for concurrent query-time reads.
+- **Symbol/reference/dependency/test retrieval (CXT-03)** remain unimplemented. Source-level claims like "which method writes this table" or "which callers reach this handler" still cannot be answered through this port; only search and bounded file reads are available.
+- **Secret redaction (CXT-03) is heuristic**, not a content-security guarantee: it matches known key-name patterns, AWS access key IDs, and PEM blocks, and will miss secret shapes outside those patterns. It is defense-in-depth, not a substitute for not retrieving out-of-policy files.
+- **Freshness**: nothing in this pass adds a mechanism to detect that a checkout on disk has drifted from the revision recorded against it; the `checkout_resolver` seam is trusted to report an accurate, currently-matching revision.
+- **Language support**: `read_checkout`'s default suffix filters (`.py`, `.java`, plus DDL/config/mapping suffixes) bound what `repo.search`/`repo.manifest` can see; other languages are invisible to this port today, and an empty search result must not be read as "the language has no matching code" — it may mean the language is outside the configured suffix set.
+- A search or reference-tool result that finds nothing, or carries `unavailable`/`unsupported`/`stale_revision`, must never be interpreted as proof an implementation does not exist; every implemented operation in this pass returns an explicit status for exactly this reason.

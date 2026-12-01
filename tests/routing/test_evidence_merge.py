@@ -226,31 +226,116 @@ def test_prompt_meta_bounded_and_absent_without_evidence() -> None:
     assert "ghost" in user.content
 
 
-def test_reader_fail_open_on_snapshot_and_ledger_faults() -> None:
-    """Reader returns maps on the happy path, empty maps on either fault."""
-    from tests.doubles.routing_ports import ScriptedRepoInventory  # noqa: F401
+def test_reader_distinguishes_no_snapshot_from_successful_empty() -> None:
+    """CXT-02 #1/#3: no snapshot is not a successful empty read; empty rows are."""
 
     async def scenario() -> None:
-        reader = DbTableEvidenceReader(PresetSnapshots(_snapshot()), ScriptedTableFailures())
-        joined = await reader.evidence_for("t", "shop")
-        assert joined["billing.orders"].row_count == 7
-        assert await reader.evidence_for("t", "ghost") == {}
-        assert await DbTableEvidenceReader(PresetSnapshots()).evidence_for("t", "ghost") == {}
+        # No snapshot at all: distinct from a snapshot that exists and is empty.
+        no_snapshot = await DbTableEvidenceReader(PresetSnapshots()).evidence_for("t", "ghost")
+        assert no_snapshot.rows == {}
+        assert no_snapshot.snapshot.status == "unavailable"
+        assert no_snapshot.snapshot.detail == "no snapshot"
+        assert no_snapshot.partial is False
 
-        class _BoomSnapshots:
-            async def aget(self, tenant_id: str, datasource_id: str):  # type: ignore[no-untyped-def]
-                raise RuntimeError("snapshot down")
+        empty = StoredCatalog(
+            tenant_id="t",
+            datasource_id="empty-ds",
+            dialect=DatabaseDialect.POSTGRESQL,
+            fingerprint="fp-empty",
+            tables=(),
+            reflected_at=datetime.now(UTC),
+            checked_at=datetime.now(UTC),
+        )
+        successful_empty = await DbTableEvidenceReader(PresetSnapshots(empty)).evidence_for(
+            "t", "empty-ds"
+        )
+        assert successful_empty.rows == {}
+        assert successful_empty.snapshot.status == "available_empty"
+        assert successful_empty.partial is False
 
-        assert await DbTableEvidenceReader(_BoomSnapshots()).evidence_for("t", "shop") == {}  # type: ignore[arg-type]
+    asyncio.run(scenario())
 
-        class _BoomLedger:
-            async def unresolved_for(self, tenant_id: str, datasource_id: str):  # type: ignore[no-untyped-def]
-                raise RuntimeError("ledger down")
 
-        fallback = await DbTableEvidenceReader(
+def test_reader_snapshot_fault_reports_unavailable_never_false_success() -> None:
+    """CXT-02 #2: a snapshot exception reports unavailable, never success."""
+
+    class _BoomSnapshots:
+        async def aget(self, tenant_id: str, datasource_id: str):  # type: ignore[no-untyped-def]
+            raise RuntimeError("snapshot down")
+
+    async def scenario() -> None:
+        read = await DbTableEvidenceReader(_BoomSnapshots()).evidence_for("t", "shop")  # type: ignore[arg-type]
+        assert read.rows == {}
+        assert read.snapshot.status == "unavailable"
+        assert read.partial is False
+
+    asyncio.run(scenario())
+
+
+def test_reader_ledger_fault_preserves_usable_rows_as_partial() -> None:
+    """CXT-02 #4: usable snapshot rows survive a ledger fault, flagged partial."""
+
+    class _BoomLedger:
+        async def unresolved_for(self, tenant_id: str, datasource_id: str):  # type: ignore[no-untyped-def]
+            raise RuntimeError("ledger down")
+
+    async def scenario() -> None:
+        read = await DbTableEvidenceReader(
             PresetSnapshots(_snapshot()),
             _BoomLedger(),  # type: ignore[arg-type]
         ).evidence_for("t", "shop")
-        assert fallback["billing.orders"].row_count == 7
+        assert read.rows["billing.orders"].row_count == 7
+        assert read.snapshot.status == "available_with_data"
+        assert read.ledger.status == "unavailable"
+        assert read.partial is True
+
+    asyncio.run(scenario())
+
+
+def test_reader_ledger_success_with_zero_failures_is_not_partial() -> None:
+    """CXT-02 #5: a clean ledger read with zero failures is not partial."""
+
+    async def scenario() -> None:
+        read = await DbTableEvidenceReader(
+            PresetSnapshots(_snapshot()), ScriptedTableFailures()
+        ).evidence_for("t", "shop")
+        assert read.rows["billing.orders"].row_count == 7
+        assert read.ledger.status == "available_empty"
+        assert read.partial is False
+
+    asyncio.run(scenario())
+
+
+def test_reader_happy_path_joins_snapshot_and_ledger_rows() -> None:
+    """Full real-adapter happy path: both sources present with data."""
+
+    async def scenario() -> None:
+        reader = DbTableEvidenceReader(
+            PresetSnapshots(_snapshot()), ScriptedTableFailures(*_failures())
+        )
+        read = await reader.evidence_for("t", "shop")
+        assert read.rows["billing.orders"].row_count == 7
+        assert read.snapshot.status == "available_with_data"
+        assert read.ledger.status == "available_with_data"
+        assert read.partial is False
+
+    asyncio.run(scenario())
+
+
+def test_reader_serialization_bounds_failure_detail() -> None:
+    """CXT-02 #7: serialized reasons are bounded, never a raw exception payload."""
+
+    class _BoomLedger:
+        async def unresolved_for(self, tenant_id: str, datasource_id: str):  # type: ignore[no-untyped-def]
+            raise RuntimeError("ledger down with a very very very long internal detail " * 10)
+
+    async def scenario() -> None:
+        read = await DbTableEvidenceReader(
+            PresetSnapshots(_snapshot()),
+            _BoomLedger(),  # type: ignore[arg-type]
+        ).evidence_for("t", "shop")
+        dumped = read.model_dump_json()
+        assert "ledger down with a very" not in dumped
+        assert len(read.ledger.detail) <= 128
 
     asyncio.run(scenario())

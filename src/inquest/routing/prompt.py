@@ -13,7 +13,12 @@ SYSTEM_PROMPT = (
     "to inspect the inventory before submitting. Call submit_repo_ranking exactly once "
     "as the only terminal action. Empty and unavailable tool results are different: "
     "empty means the read succeeded with no rows; unavailable means the read "
-    "could not be completed. "
+    "could not be completed. Route-map tools (services.list, routes.by_path, "
+    "routes.neighbors) carry a status field with that same distinction: "
+    "available_with_data or available_empty mean the route map was read; "
+    "unavailable, not_configured, or stale_revision mean it was not. Never treat "
+    "an unavailable, not_configured, or stale_revision status as proof that a "
+    "service or dependency does not exist. "
     "Submit at most 3 {repo_root,reason} ordered best first. "
     "1 OWNS: owner of the table, queue, or API wins. "
     "2 WORKFLOW plus SUMMARY plus PATH: handler of the query workflow outranks name matches. "
@@ -92,13 +97,19 @@ def _truncate_tail(text: str, max_chars: int) -> str:
 def render_repo_line(entry: RepoEntry) -> str:
     """Render one inventory line within the per-repo char budget.
 
-    Protected head (repo_root plus services plus owns plus summary head) is
-    never dropped; overruns shrink workflows first, then responsibilities,
-    then paths. Aliases never enter the prompt.
+    Protected head (repo_root, kind, services, provides, owns, summary head)
+    is never dropped by priority order; overruns shrink workflows first,
+    then responsibilities, then paths, then the summary tail last. kind and
+    provides are identity, never descriptive prose: a long summary or
+    workflow text can never truncate them away. Aliases never enter the
+    prompt.
     """
+    provides_part = f" provides={','.join(entry.provides)}" if entry.provides else ""
     head = (
         f"- repo={entry.repo_root} "
-        f"services={','.join(entry.service_names)} "
+        f"kind={entry.kind} "
+        f"services={','.join(entry.service_names)}"
+        f"{provides_part} "
         f"owns={','.join(entry.owns) or 'none'} "
         f"summary={entry.summary.strip() or 'none'}"
     )

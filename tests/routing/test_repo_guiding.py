@@ -9,6 +9,7 @@ import pytest
 
 from inquest.code_intel.model import ColumnSchema, TableRef, TableSchema
 from inquest.evidence.inventory import StaticRepoInventory
+from inquest.routing.evidence import TableEvidenceRead
 from inquest.routing.model import (
     DatasourceRouteSignals,
     LiveDataRead,
@@ -368,13 +369,17 @@ class _FaultySnapshot:
 
 
 class _FaultyEvidence:
-    async def evidence_for(self, tenant_id: str, datasource_id: str) -> dict[str, object]:
+    async def evidence_for(self, tenant_id: str, datasource_id: str) -> TableEvidenceRead:
         raise RuntimeError("evidence unavailable")
 
 
 class _EmptyEvidence:
-    async def evidence_for(self, tenant_id: str, datasource_id: str) -> dict[str, object]:
-        return {}
+    async def evidence_for(self, tenant_id: str, datasource_id: str) -> TableEvidenceRead:
+        return TableEvidenceRead(
+            rows={},
+            snapshot=LiveDataRead(status="available_empty", provenance="snapshot"),
+            ledger=LiveDataRead(status="available_empty", provenance="ledger"),
+        )
 
 
 async def _live_status(agent: object) -> dict[str, LiveDataRead]:

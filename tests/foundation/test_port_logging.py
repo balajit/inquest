@@ -198,8 +198,10 @@ def test_evidence_logs_request_and_landmark(
         )
         reader = DbTableEvidenceReader(PresetSnapshots(snapshot), ScriptedTableFailures())
         joined = await reader.evidence_for("t", "shop")
-        assert joined["orders"].row_count == 7
-        assert await reader.evidence_for("t", "ghost") == {}
+        assert joined.rows["orders"].row_count == 7
+        ghost = await reader.evidence_for("t", "ghost")
+        assert ghost.rows == {}
+        assert ghost.snapshot.status == "unavailable"
 
     asyncio.run(scenario())
     debugs = _messages(_logs, _stdlib_logging.DEBUG)

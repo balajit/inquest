@@ -83,8 +83,19 @@ LiveDataStatus = Literal[
     "unavailable",
     "not_configured",
     "fallback-stale",
+    "partial",
+    "stale_revision",
+    "unsupported",
 ]
-"""Closed availability vocabulary; unavailable is never represented as empty."""
+"""Closed availability vocabulary; unavailable is never represented as empty.
+
+``partial`` marks a joined read where some rows are usable but a
+contributing source failed. ``stale_revision`` marks an artifact rejected
+because its pinned digests do not match the context version in use.
+``unsupported`` marks a read the provider cannot perform at all (for
+example an unindexed language), distinct from a read that ran and found
+nothing.
+"""
 
 
 class DatasourceRouteSignals(BaseModel):

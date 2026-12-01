@@ -21,6 +21,7 @@ from inquest.foundation.resiliency import ResiliencyError
 from inquest.foundation.telemetry import timed, traced
 from inquest.registry.model import RepositoryDetails
 from inquest.routing.cache import RouteMapCachePort
+from inquest.routing.context_version import build_context_version, validate_route_map
 from inquest.routing.evidence import (
     TableEvidence,
     TableEvidencePort,
@@ -31,6 +32,7 @@ from inquest.routing.model import (
     DatasourceRouteSignals,
     DatasourceSignalsPort,
     LiveDataRead,
+    LiveDataStatus,
     RepoEntry,
     RepoHint,
     RepoInventoryPort,
@@ -312,21 +314,49 @@ class RepoGuidingAgent:
                                 datasource_id,
                             )
                     evidence_value: Mapping[str, TableEvidence] | None = None
+                    evidence_partial = False
                     evidence_status = LiveDataRead(
                         status=("not_configured" if self._evidence is None else "unavailable"),
                         provenance="evidence",
                     )
                     if self._evidence is not None:
                         try:
-                            evidence_value = dict(
-                                await self._evidence.evidence_for(tenant_id, datasource_id)
+                            evidence_read = await self._evidence.evidence_for(
+                                tenant_id, datasource_id
                             )
-                            evidence_status = LiveDataRead(
-                                status=(
-                                    "available_with_data" if evidence_value else "available_empty"
-                                ),
-                                provenance="evidence",
+                            evidence_partial = evidence_read.partial
+                            # A missing/faulted snapshot inside the port is never
+                            # represented as a successful empty read here: only a
+                            # present snapshot (with or without rows) makes the
+                            # joined rows a usable evidence_value.
+                            evidence_value = (
+                                dict(evidence_read.rows)
+                                if evidence_read.snapshot.status != "unavailable"
+                                else None
                             )
+                            if evidence_partial:
+                                evidence_status = LiveDataRead(
+                                    status="partial",
+                                    provenance="evidence",
+                                    detail=(
+                                        f"ledger={evidence_read.ledger.status}"
+                                        f":{evidence_read.ledger.detail}"
+                                    )[:128],
+                                )
+                            elif evidence_read.snapshot.status == "unavailable":
+                                evidence_status = LiveDataRead(
+                                    status="unavailable",
+                                    provenance="evidence",
+                                    detail=evidence_read.snapshot.detail,
+                                )
+                            elif evidence_value:
+                                evidence_status = LiveDataRead(
+                                    status="available_with_data", provenance="evidence"
+                                )
+                            else:
+                                evidence_status = LiveDataRead(
+                                    status="available_empty", provenance="evidence"
+                                )
                         except Exception:
                             logger.exception(
                                 "routing evidence fault tenant_id=%s datasource_id=%s",
@@ -382,6 +412,10 @@ class RepoGuidingAgent:
                         )
                     elif evidence_value is None:
                         aggregate = LiveDataRead(status="unavailable")
+                    elif evidence_partial:
+                        aggregate = LiveDataRead(
+                            status="partial", provenance="evidence", detail=evidence_status.detail
+                        )
                     elif evidence_value:
                         aggregate = LiveDataRead(status="available_with_data")
                     else:
@@ -465,6 +499,9 @@ class RepoGuidingAgent:
                 inventory_digest=digest,
                 outcome="unsupported_provider",
             )
+        route_map_status: LiveDataStatus = (
+            "not_configured" if self._route_map_cache is None else "unavailable"
+        )
         route_map = None
         if self._route_map_cache is not None:
             try:
@@ -476,9 +513,22 @@ class RepoGuidingAgent:
                     request.frame_id,
                 )
                 route_map = None
+        context_version = build_context_version(request.tenant_id, digest, self._registry_details)
+        route_map, route_map_read = validate_route_map(context_version, route_map)
+        if route_map is None and route_map_read.status != "unavailable":
+            # Rejected for cause (tenant/digest mismatch), not simple absence.
+            route_map_status = route_map_read.status
+        logger.info(
+            "route-map validated tenant_id=%s frame_id=%s status=%s detail=%s",
+            request.tenant_id,
+            request.frame_id,
+            route_map_read.status,
+            route_map_read.detail,
+        )
         tool_signals, tool_activity, tool_evidence, tool_availability = await self._live_tool_data(
             request.tenant_id, entries
         )
+        tool_availability = {**tool_availability, "route_map": route_map_read}
         try:
             system, user = render_routing_prompt(
                 request, entries, tool_evidence or None, tool_availability
@@ -587,6 +637,7 @@ class RepoGuidingAgent:
                         activity=tool_activity,
                         evidence=tool_evidence or None,
                         availability=tool_availability,
+                        route_map_status=route_map_status,
                     )
                     for call in completion.tool_calls
                 ]

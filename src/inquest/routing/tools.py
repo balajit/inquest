@@ -16,7 +16,7 @@ from inquest.registry.model import RepositoryDetails
 from inquest.registry.route_map import RouteMap
 from inquest.routing import graph_tools
 from inquest.routing.evidence import TableEvidence
-from inquest.routing.model import DatasourceRouteSignals, LiveDataRead, RepoEntry
+from inquest.routing.model import DatasourceRouteSignals, LiveDataRead, LiveDataStatus, RepoEntry
 from inquest.routing.prompt import SUBMIT_TOOL
 
 
@@ -38,13 +38,13 @@ def _tool(
 
 REPOS_LIST_TOOL = _tool(
     "repos.list",
-    "List snapshot repos with services and owns. No curated text.",
+    "List snapshot repos with kind, services and owns. No curated text.",
     {"properties": {"type": "object", "properties": {}}},
     [],
 )
 REPOS_GET_TOOL = _tool(
     "repos.get",
-    "One repo projection with curated summary plus paths. Unknown roots error.",
+    "One repo projection with kind, provides, curated summary plus paths. Unknown roots error.",
     {"repo_root": {"type": "string"}},
     ["repo_root"],
 )
@@ -56,19 +56,26 @@ OWNS_LOOKUP_TOOL = _tool(
 )
 SERVICES_LIST_TOOL = _tool(
     "services.list",
-    "Route nodes with controllers and exposed paths, optionally per repo.",
+    "Route nodes with controllers and exposed paths, optionally per repo. "
+    "Result carries a status field: available_with_data/available_empty mean the "
+    "route map was read; unavailable/not_configured mean it was not — never "
+    "infer availability from row count.",
     {"repo": {"type": "string"}},
     [],
 )
 ROUTES_BY_PATH_TOOL = _tool(
     "routes.by_path",
-    "Edges whose operations contain a path substring.",
+    "Edges whose operations contain a path substring. Result carries a status "
+    "field: unavailable/not_configured mean the route map could not be read, "
+    "distinct from available_empty (read succeeded, no matches).",
     {"path": {"type": "string"}},
     ["path"],
 )
 ROUTES_NEIGHBORS_TOOL = _tool(
     "routes.neighbors",
-    "Inbound plus outbound peers for one service key.",
+    "Inbound plus outbound peers for one service key. Result carries a status "
+    "field: unavailable/not_configured mean the route map could not be read, "
+    "distinct from available_empty (read succeeded, no peers).",
     {
         "service": {"type": "string"},
         "grade": {"type": "string"},
@@ -148,8 +155,14 @@ def run_graph_tool(
     activity: Mapping[str, dict[str, TableActivity]] | None = None,
     evidence: Mapping[str, Mapping[str, TableEvidence]] | None = None,
     availability: Mapping[str, LiveDataRead] | None = None,
+    route_map_status: LiveDataStatus = "unavailable",
 ) -> str:
-    """Run one graph read over cached rows. Bounded JSON, never extraction."""
+    """Run one graph read over cached rows. Bounded JSON, never extraction.
+
+    ``route_map_status`` is the caller's availability verdict for a missing
+    route map (``unavailable`` or ``not_configured``); it never overrides a
+    present map's own row-derived status.
+    """
     try:
         args: object = json.loads(arguments or "{}")
     except (json.JSONDecodeError, ValueError):
@@ -172,12 +185,16 @@ def run_graph_tool(
         repo = args.get("repo", "")
         if not isinstance(repo, str):
             return json.dumps({"error": "repo must be a string"})
-        return json.dumps(graph_tools.services_list(route_map, repo))
+        return json.dumps(
+            graph_tools.services_list(route_map, repo, route_map_status=route_map_status)
+        )
     if name == "routes.by_path":
         path = args.get("path")
         if not isinstance(path, str) or not path:
             return json.dumps({"error": "path is required"})
-        return json.dumps(graph_tools.routes_by_path(route_map, path))
+        return json.dumps(
+            graph_tools.routes_by_path(route_map, path, route_map_status=route_map_status)
+        )
     if name == "routes.neighbors":
         service = args.get("service")
         if not isinstance(service, str) or not service:
@@ -185,7 +202,11 @@ def run_graph_tool(
         grade = args.get("grade", "")
         if not isinstance(grade, str):
             return json.dumps({"error": "grade must be a string"})
-        return json.dumps(graph_tools.routes_neighbors(route_map, service, grade))
+        return json.dumps(
+            graph_tools.routes_neighbors(
+                route_map, service, grade, route_map_status=route_map_status
+            )
+        )
     if name == "edges.unresolved":
         return json.dumps(graph_tools.edges_unresolved(details))
     if name == "tables.for_repo":

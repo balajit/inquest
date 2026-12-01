@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from inquest.foundation.logging import get_logger
 from inquest.foundation.telemetry import timed, traced
+from inquest.routing.model import LiveDataRead
 from inquest.routing.signals import SnapshotRowReader
 from inquest.runtime.db import StoredCatalog, TableFailure, TableOutcome
 
@@ -192,12 +193,32 @@ class FailureLedgerReader(Protocol):
         ...
 
 
+class TableEvidenceRead(BaseModel):
+    """One evidence read. Rows plus separate snapshot/ledger availability.
+
+    ``rows`` can be non-empty even when ``partial`` is true: a failed
+    ledger read never erases usable snapshot-joined rows, it only marks the
+    result as not fully resolved. Completeness is never inferred from
+    ``bool(rows)`` — read ``snapshot.status`` and ``ledger.status`` instead.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    rows: dict[str, TableEvidence] = Field(default_factory=dict, description="Joined evidence.")
+    snapshot: LiveDataRead = Field(description="Snapshot read outcome.")
+    ledger: LiveDataRead = Field(description="Failure-ledger read outcome.")
+    partial: bool = Field(
+        default=False,
+        description="Usable rows present but a contributing source failed or was skipped.",
+    )
+
+
 @runtime_checkable
 class TableEvidencePort(Protocol):
-    """Table evidence seam. Frozen maps per datasource, fail-open on fault."""
+    """Table evidence seam. Typed read per datasource, fail-open on fault."""
 
-    async def evidence_for(self, tenant_id: str, datasource_id: str) -> Mapping[str, TableEvidence]:
-        """Return the joined map for one datasource. Empty on miss or fault."""
+    async def evidence_for(self, tenant_id: str, datasource_id: str) -> TableEvidenceRead:
+        """Return the joined read for one datasource. Never raises."""
         ...
 
 
@@ -214,8 +235,8 @@ class DbTableEvidenceReader:
 
     @traced("routing.evidence.fetch")
     @timed("routing.evidence.fetch")
-    async def evidence_for(self, tenant_id: str, datasource_id: str) -> Mapping[str, TableEvidence]:
-        """Join one snapshot plus its ledger rows. Empty map on miss or fault."""
+    async def evidence_for(self, tenant_id: str, datasource_id: str) -> TableEvidenceRead:
+        """Join one snapshot plus its ledger rows. Never raises; status never hides a fault."""
         logger.debug(
             "evidence requested tenant_id=%s datasource_id=%s",
             tenant_id,
@@ -229,40 +250,75 @@ class DbTableEvidenceReader:
                 tenant_id,
                 datasource_id,
             )
-            return {}
+            return TableEvidenceRead(
+                rows={},
+                snapshot=LiveDataRead(
+                    status="unavailable", provenance="snapshot", detail="snapshot read fault"
+                ),
+                ledger=LiveDataRead(
+                    status="unavailable", provenance="ledger", detail="not attempted"
+                ),
+                partial=False,
+            )
         if snapshot is None:
             logger.info(
                 "evidence answered tenant_id=%s datasource_id=%s tables=0 miss=no-snapshot",
                 tenant_id,
                 datasource_id,
             )
-            return {}
+            return TableEvidenceRead(
+                rows={},
+                snapshot=LiveDataRead(
+                    status="unavailable", provenance="snapshot", detail="no snapshot"
+                ),
+                ledger=LiveDataRead(
+                    status="unavailable", provenance="ledger", detail="not attempted"
+                ),
+                partial=False,
+            )
+        snapshot_status = LiveDataRead(
+            status="available_with_data" if snapshot.tables else "available_empty",
+            provenance="snapshot",
+        )
         failures: tuple[TableFailure, ...] = ()
-        if self._failures is not None:
+        partial = False
+        if self._failures is None:
+            ledger_status = LiveDataRead(status="not_configured", provenance="ledger")
+        else:
             try:
                 failures = await self._failures.unresolved_for(tenant_id, datasource_id)
+                ledger_status = LiveDataRead(
+                    status="available_with_data" if failures else "available_empty",
+                    provenance="ledger",
+                )
             except Exception:
                 logger.exception(
                     "evidence ledger fault tenant_id=%s datasource_id=%s",
                     tenant_id,
                     datasource_id,
                 )
-                failures = ()
+                ledger_status = LiveDataRead(
+                    status="unavailable", provenance="ledger", detail="ledger read fault"
+                )
+                partial = True
         joined = evidence_from_snapshot(snapshot, failures)
         scored = sum(1 for item in joined.values() if item.scored)
         guarded = sum(1 for item in joined.values() if item.outcome == "guarded")
         refused = sum(1 for item in joined.values() if item.outcome == "refused")
         logger.info(
             "evidence answered tenant_id=%s datasource_id=%s "
-            "tables=%d scored=%d guarded=%d refused=%d",
+            "tables=%d scored=%d guarded=%d refused=%d partial=%s",
             tenant_id,
             datasource_id,
             len(joined),
             scored,
             guarded,
             refused,
+            partial,
         )
-        return joined
+        return TableEvidenceRead(
+            rows=joined, snapshot=snapshot_status, ledger=ledger_status, partial=partial
+        )
 
 
 __all__ = [
@@ -274,6 +330,7 @@ __all__ = [
     "FailureLedgerReader",
     "TableEvidence",
     "TableEvidencePort",
+    "TableEvidenceRead",
     "evidence_for_table",
     "evidence_from_snapshot",
 ]

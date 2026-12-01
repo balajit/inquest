@@ -15,7 +15,7 @@ from inquest.code_intel.tokenizer import split_identifiers
 from inquest.registry.model import RepositoryDetails
 from inquest.registry.route_map import RouteMap
 from inquest.routing.evidence import TableEvidence
-from inquest.routing.model import DatasourceRouteSignals, LiveDataRead, RepoEntry
+from inquest.routing.model import DatasourceRouteSignals, LiveDataRead, LiveDataStatus, RepoEntry
 from inquest.runtime.signals import hot_tables
 
 _MAX_ROWS = 20
@@ -33,12 +33,13 @@ def _stem(token: str) -> str:
 
 
 def repos_list(entries: tuple[RepoEntry, ...]) -> dict[str, object]:
-    """Snapshot rows: repo_root, services, owns. Bounded with an explicit flag."""
+    """Snapshot rows: repo_root, kind, services, owns. Bounded with an explicit flag."""
     rows: list[dict[str, object]] = []
     for entry in sorted(entries, key=lambda item: item.repo_root):
         rows.append(
             {
                 "repo_root": entry.repo_root,
+                "kind": entry.kind,
                 "services": list(entry.service_names),
                 "owns": list(entry.owns),
             }
@@ -54,7 +55,9 @@ def repos_get(entries: tuple[RepoEntry, ...], repo_root: str) -> dict[str, objec
         if entry.repo_root == repo_root:
             return {
                 "repo_root": entry.repo_root,
+                "kind": entry.kind,
                 "services": list(entry.service_names),
+                "provides": list(entry.provides),
                 "owns": list(entry.owns),
                 "exposed_paths": list(entry.exposed_paths),
                 "summary": entry.summary,
@@ -84,10 +87,26 @@ def owns_lookup(entries: tuple[RepoEntry, ...], noun: str) -> dict[str, object]:
     return {"repos": rows, "truncated": len(rows) < total, "total": total}
 
 
-def services_list(route_map: RouteMap | None, repo: str = "") -> dict[str, object]:
-    """Route nodes, optionally filtered by repo alias. Bounded with an explicit flag."""
+def services_list(
+    route_map: RouteMap | None,
+    repo: str = "",
+    *,
+    route_map_status: LiveDataStatus = "unavailable",
+) -> dict[str, object]:
+    """Route nodes, optionally filtered by repo alias. Bounded with an explicit flag.
+
+    ``route_map_status`` carries the caller's availability verdict for the
+    ``None`` case (``unavailable`` or ``not_configured``); a present map is
+    always reported ``available_with_data`` or ``available_empty`` from its
+    own rows, never inferred from this parameter.
+    """
     if route_map is None:
-        return {"services": [], "truncated": False, "total": 0}
+        status: LiveDataStatus = (
+            route_map_status
+            if route_map_status in ("unavailable", "not_configured", "stale_revision")
+            else "unavailable"
+        )
+        return {"services": [], "truncated": False, "total": 0, "status": status}
     rows: list[dict[str, object]] = []
     for node in sorted(route_map.nodes, key=lambda item: item.service):
         if repo and node.repo != repo:
@@ -105,13 +124,31 @@ def services_list(route_map: RouteMap | None, repo: str = "") -> dict[str, objec
         if len(rows) >= _MAX_ROWS:
             break
     total = sum(1 for node in route_map.nodes if not repo or node.repo == repo)
-    return {"services": rows, "truncated": len(rows) < total, "total": total}
+    return {
+        "services": rows,
+        "truncated": len(rows) < total,
+        "total": total,
+        "status": "available_with_data" if total else "available_empty",
+        "route_map_digest": route_map.digest,
+    }
 
 
-def routes_by_path(route_map: RouteMap | None, path: str) -> dict[str, object]:
+def routes_by_path(
+    route_map: RouteMap | None,
+    path: str,
+    *,
+    route_map_status: LiveDataStatus = "unavailable",
+) -> dict[str, object]:
     """Edges whose operations contain a path substring, bounded with an explicit flag."""
     if route_map is None or not path:
-        return {"routes": [], "truncated": False, "total": 0}
+        status: LiveDataStatus = (
+            route_map_status
+            if route_map_status in ("unavailable", "not_configured", "stale_revision")
+            else "unavailable"
+        )
+        if route_map is not None and not path:
+            return {"routes": [], "truncated": False, "total": 0, "status": "available_empty"}
+        return {"routes": [], "truncated": False, "total": 0, "status": status}
     needle = path.strip().casefold()
     rows: list[dict[str, object]] = []
     for edge in route_map.edges:
@@ -130,15 +167,32 @@ def routes_by_path(route_map: RouteMap | None, path: str) -> dict[str, object]:
     total = sum(
         1 for edge in route_map.edges if any(needle in op.path.casefold() for op in edge.operations)
     )
-    return {"routes": rows, "truncated": len(rows) < total, "total": total}
+    return {
+        "routes": rows,
+        "truncated": len(rows) < total,
+        "total": total,
+        "status": "available_with_data" if total else "available_empty",
+        "route_map_digest": route_map.digest,
+    }
 
 
 def routes_neighbors(
-    route_map: RouteMap | None, service: str, grade: str = ""
+    route_map: RouteMap | None,
+    service: str,
+    grade: str = "",
+    *,
+    route_map_status: LiveDataStatus = "unavailable",
 ) -> dict[str, object]:
     """Inbound plus outbound peers for one service key, bounded with an explicit flag."""
     if route_map is None or not service:
-        return {"neighbors": [], "truncated": False, "total": 0}
+        status: LiveDataStatus = (
+            route_map_status
+            if route_map_status in ("unavailable", "not_configured", "stale_revision")
+            else "unavailable"
+        )
+        if route_map is not None and not service:
+            return {"neighbors": [], "truncated": False, "total": 0, "status": "available_empty"}
+        return {"neighbors": [], "truncated": False, "total": 0, "status": status}
     rows: list[dict[str, object]] = []
     for edge in route_map.edges:
         if grade and edge.grade != grade:
@@ -155,7 +209,13 @@ def routes_neighbors(
         if (not grade or edge.grade == grade)
         and (edge.consumer == service or edge.provider == service)
     )
-    return {"neighbors": rows, "truncated": len(rows) < total, "total": total}
+    return {
+        "neighbors": rows,
+        "truncated": len(rows) < total,
+        "total": total,
+        "status": "available_with_data" if total else "available_empty",
+        "route_map_digest": route_map.digest,
+    }
 
 
 def edges_unresolved(
