@@ -178,7 +178,17 @@ class RoutingResult(BaseModel):
 
 class RoutingDecision(BaseModel):
     """One persisted routing answer. Natural key adds strategy: a turn holds
-    one row per engine, so agentic and deterministic hints sit side by side."""
+    one row per engine, so agentic and deterministic hints sit side by side.
+
+    Deliberate gap, recorded rather than silently worked around: this model
+    (and its backing ``RoutingDecisionRow``) has no ``route_map_digest`` or
+    ``source_revisions`` field. Route-map provenance validated for a turn
+    (see ``routing.context_version``) survives into the transient
+    ``RoutingResult`` and the routing trace log, but not into this
+    persisted row — reconstructing which route map backed a historical
+    decision needs the log, not this table. Adding that column would need
+    a schema migration; none is made here.
+    """
 
     model_config = ConfigDict(frozen=True)
 

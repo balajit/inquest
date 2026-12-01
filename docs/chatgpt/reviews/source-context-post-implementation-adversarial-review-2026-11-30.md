@@ -259,3 +259,54 @@ No check in this list was skipped, estimated, or reported without having actuall
 All six numbered findings (P1-01, P1-02, P1-03, P1-04, P2-05, P2-06) plus the test-quality correction are FIXED, with regression tests demonstrating both the original failure mode and the corrected behavior. One sub-requirement of P1-04 — "mismatched inventory/source revision where independently verifiable" — is recorded as NOT APPLICABLE rather than fabricated, because `RouteMap` carries no `inventory_digest` or per-repo `source_revision` fields to independently validate against; this is documented in code (`context_version.py` module docstring and `validate_route_map` docstring) and in a dedicated test (`test_source_revisions_are_propagated_not_independently_validated`) rather than silently treated as covered.
 
 CXT-03 and the independent-corpus-digest portion of CXT-04 remain explicitly OPEN/PARTIAL in `docs/plans/recommendations.md`, unchanged by this remediation. Source inspection remains unwired to any live investigation path. No fake persistent checkout resolver, fabricated revision authority, independent corpus-digest source, or placeholder symbol/reference tool was introduced.
+
+## Follow-up reassessment at `eca7c9b`
+
+The follow-up adversarial review of this remediation revalidated the six original findings and found three residual defects in the previous disposition. The previous table above remains the historical disposition at the time of the first remediation; the statuses below supersede it for the current working tree.
+
+| Finding | Follow-up status | Corrective change and tests |
+|---|---|---|
+| P1-01 | **FIXED** | Revalidated unchanged: search totals are exact within the scanned corpus, `CheckoutCorpus.skipped` becomes `corpus_incomplete`/`skipped_file_count`, and incomplete zero-hit searches remain `truncated=True`. Focused coverage remains in `tests/routing/test_source_inspection.py`; `tests/routing tests/registry` passed 243 tests. |
+| P1-02 | **FIXED after reopening** | The prior text-mode iterator still allocated a complete physical line before checking the byte budget. `source_inspection.py` now reads fixed 64 KiB binary chunks, bounds the pending physical-line buffer to the response budget plus one chunk, drops an oversized line whole rather than emitting malformed partial UTF-8, validates a separate `max_scan_bytes` budget for deep `start_line` requests, and reports scan-budget exhaustion as `unavailable` with `truncated=True`. Added `test_bounded_line_range_consumes_only_bounded_chunks_for_a_huge_line`, `test_bounded_line_range_reports_scan_budget_for_a_very_large_start_line`, `test_file_range_reports_scan_budget_as_unavailable`, `test_bounded_line_range_never_decodes_a_partial_multibyte_character`, and `test_bounded_line_range_handles_eof_without_a_newline`; updated the byte-consumption spy and invalid-limit coverage. |
+| P1-03 | **FIXED after reopening** | The previous regex stopped unquoted values at whitespace and leaked suffixes. `_BARE_VALUE_RE` now consumes internal spaces through end-of-line or a genuine whitespace-then-`#` comment boundary. Adjacent `#` characters remain part of the masked value. The documented policy deliberately over-redacts ambiguous same-line assignments instead of exposing a suffix. Added `test_redact_source_text_masks_the_full_value_not_a_prefix` and `test_redact_source_text_stops_at_a_genuine_inline_comment`; ordinary non-secret lines remain covered by the existing parametrized test. |
+| P1-04 | **FIXED after reopening** | `validate_route_map()` now rejects an empty candidate `corpus_digest` whenever `context.corpus_digest` is non-empty, while retaining the explicit `corpus_digest not independently verified` detail when no independent expected digest exists. Added matching, mismatched, missing-candidate, expected-absent/candidate-present, and both-absent tests. `services.py` now takes a frozen `model_copy(update={"route_map_digest": ...})` after validation so the context object's documented field is actually populated on the validated copy; the trace log records inventory digest and source-revision count. Added `test_accepted_route_map_sets_context_version_route_map_digest_on_copy` and `test_context_version_inventory_digest_and_revisions_reach_the_trace_log`. Persisted `RoutingDecision` still does not carry route-map/source-revision provenance; `model.py` now documents that this requires a future schema migration and remains intentionally deferred. |
+| P2-05 | **FIXED** | Revalidated unchanged: row-level `paths_total`/`paths_truncated`, aggregate `operation_matches_total`, and aggregate `truncated` all account for per-edge truncation. |
+| P2-06 | **FIXED** | Revalidated unchanged: `_build_search_hit()` hashes the exact post-redaction snippet returned. |
+
+### Deferred architecture remains unchanged
+
+**CXT-03 remains OPEN:** there is still no persistent tenant/repository-to-checkout-and-revision resolver; source inspection remains unwired from live investigations; symbol, reference, dependency, and test retrieval remain unimplemented.
+
+**CXT-04 remains PARTIAL/OPEN:** independent corpus-digest validation is still unavailable when no independent expected digest source exists. The new missing-candidate rejection only applies when a real caller supplies an expected digest; it does not manufacture one or treat the route map's own digest as proof.
+
+No fake resolver, independent corpus-digest authority, placeholder retrieval tool, or scratch-endpoint authentication was introduced.
+
+### Follow-up verification
+
+```text
+$ uv run python -m pytest tests/routing/test_source_inspection.py -q --no-cov
+56 passed in 1.61s
+
+$ uv run python -m pytest tests/routing tests/registry -q --no-cov
+243 passed, 1 warning in 1.76s
+
+$ uv run python -m pytest tests/routing/test_source_inspection.py tests/routing/test_context_version.py tests/routing/test_route_map_staleness_integration.py tests/routing/test_graph_availability.py -q --no-cov
+83 passed in 1.01s
+
+$ uv run ruff check .
+All checks passed!
+
+$ uv run ruff format --check .
+627 files already formatted
+
+$ uv run mypy src/
+Success: no issues found in 339 source files
+
+$ uv run python -m pytest -q --no-cov
+1469 passed, 7 skipped, 34 warnings in 27.88s
+
+$ uv run pytest tests/integration -q --no-cov
+23 passed, 23 skipped, 6 warnings, 2 errors in 60.52s
+```
+
+The two integration errors were setup failures unrelated to this change: Docker could not create the test network because `all predefined address pools have been fully subnetted` (`tests/integration/conftest.py:186`). This is not reported as a passing integration run; the affected live-stack tests require Docker network cleanup or host configuration before they can be re-run. Local routing, registry, focused tests, unit tests, Ruff, and mypy all passed. No GitHub CI result is claimed.

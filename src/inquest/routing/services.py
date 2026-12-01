@@ -519,13 +519,24 @@ class RepoGuidingAgent:
             # Rejected for cause (tenant/digest mismatch), not simple absence.
             route_map_status = route_map_read.status
         route_map_digest = route_map.digest if route_map is not None else ""
+        if route_map_digest:
+            # Make the pinned object's own claim literally true: route_map_digest
+            # is populated on this model_copy, not left at build_context_version's
+            # empty default. frozen=True means this is a new instance, never a
+            # mutation of the original pin.
+            context_version = context_version.model_copy(
+                update={"route_map_digest": route_map_digest}
+            )
         logger.info(
-            "route-map validated tenant_id=%s frame_id=%s status=%s detail=%s route_map_digest=%s",
+            "route-map validated tenant_id=%s frame_id=%s status=%s detail=%s "
+            "route_map_digest=%s inventory_digest=%s source_revisions=%d",
             request.tenant_id,
             request.frame_id,
             route_map_read.status,
             route_map_read.detail,
             route_map_digest,
+            context_version.inventory_digest,
+            len(context_version.source_revisions),
         )
         tool_signals, tool_activity, tool_evidence, tool_availability = await self._live_tool_data(
             request.tenant_id, entries

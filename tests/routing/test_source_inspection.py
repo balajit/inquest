@@ -397,6 +397,10 @@ def test_file_range_does_not_materialize_the_whole_file_for_a_small_range(
             self.iterations += 1
             return next(self._inner)
 
+        def read(self, size=-1):
+            self.iterations += 1
+            return self._inner.read(size)
+
     wrappers: list[_CountingWrapper] = []
     real_open = Path.open
 
@@ -421,8 +425,8 @@ def test_file_range_does_not_materialize_the_whole_file_for_a_small_range(
     assert read.lines == [f"line_{i} = {i}" for i in range(9, 15)]
     assert read.truncated is False
     assert wrappers, "the spied file handle must have been opened"
-    # Only the requested range plus a one-line peek past it is ever iterated —
-    # nowhere near the full 2,000,000 lines in the file.
+    # Only a small number of fixed-size chunks is consumed, nowhere near the
+    # full 2,000,000-line file.
     assert wrappers[0].iterations <= 20
 
 
@@ -472,6 +476,106 @@ def test_bounded_line_range_handles_a_single_very_long_line(tmp_path: Path) -> N
     assert result.lines == [] or len(result.lines[0]) <= 1024
 
 
+def test_bounded_line_range_consumes_only_bounded_chunks_for_a_huge_line(
+    tmp_path: Path,
+) -> None:
+    """A huge physical line is not read in full before the byte budget stops it."""
+    path = tmp_path / "huge_line.py"
+    path.write_bytes(b"a" * 64 * 1024 * 1024 + b"\nrest\n")
+
+    class _CountingBinary:
+        def __init__(self, inner):
+            self._inner = inner
+            self.bytes_read = 0
+            self.read_calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._inner.close()
+            return False
+
+        def read(self, size=-1):
+            self.read_calls += 1
+            result = self._inner.read(size)
+            self.bytes_read += len(result)
+            return result
+
+    wrappers: list[_CountingBinary] = []
+    real_open = Path.open
+
+    def _spy_open(self, *args, **kwargs):
+        if self == path:
+            wrapper = _CountingBinary(real_open(self, *args, **kwargs))
+            wrappers.append(wrapper)
+            return wrapper
+        return real_open(self, *args, **kwargs)
+
+    original = Path.open
+    try:
+        Path.open = _spy_open  # type: ignore[method-assign]
+        result = _read_bounded_line_range(
+            path, 1, 1, max_lines=10, max_bytes=1024, max_scan_bytes=1024
+        )
+    finally:
+        Path.open = original  # type: ignore[method-assign]
+
+    assert result.lines == []
+    assert result.truncated is True
+    assert wrappers and wrappers[0].bytes_read <= 2 * 65536
+    assert wrappers[0].read_calls <= 2
+
+
+def test_bounded_line_range_reports_scan_budget_for_a_very_large_start_line(
+    tmp_path: Path,
+) -> None:
+    """A deep line-number request has an explicit scan budget."""
+    path = tmp_path / "many_lines.py"
+    path.write_text("x\n" * 100_000, encoding="utf-8")
+    result = _read_bounded_line_range(
+        path, 100_000, 100_000, max_lines=10, max_bytes=1024, max_scan_bytes=1024
+    )
+    assert result.lines == []
+    assert result.truncated is True
+    assert result.scan_budget_exceeded is True
+
+
+def test_file_range_reports_scan_budget_as_unavailable(tmp_path: Path) -> None:
+    """The public port does not turn a scan-budget miss into empty success."""
+    path = tmp_path / "many_lines.py"
+    path.write_text("x\n" * 100_000, encoding="utf-8")
+    reader = LocalSourceInspectionReader(_resolver_for("t", tmp_path), max_scan_bytes=1024)
+    result = reader.file_range("t", "shop/checkout", "many_lines.py", 100_000, 100_000)
+    assert result.status == "unavailable"
+    assert result.truncated is True
+    assert "scan budget" in result.detail
+
+
+def test_bounded_line_range_never_decodes_a_partial_multibyte_character(
+    tmp_path: Path,
+) -> None:
+    """A byte limit inside a UTF-8 character drops the whole line."""
+    path = tmp_path / "unicode.py"
+    path.write_bytes("prefix-€-suffix\nnext\n".encode())
+    result = _read_bounded_line_range(path, 1, 1, max_lines=10, max_bytes=8)
+    assert result.lines == []
+    assert result.truncated is True
+
+
+def test_bounded_line_range_handles_eof_without_a_newline(tmp_path: Path) -> None:
+    """A short final line without a newline is complete, as is beyond-EOF."""
+    path = tmp_path / "no_newline.py"
+    path.write_text("first\nlast-without-newline", encoding="utf-8")
+    result = _read_bounded_line_range(path, 2, 2, max_lines=10, max_bytes=1024)
+    assert result.lines == ["last-without-newline"]
+    assert result.truncated is False
+    beyond = _read_bounded_line_range(path, 3, 3, max_lines=10, max_bytes=1024)
+    assert beyond.lines == []
+    assert beyond.truncated is False
+    assert beyond.scan_budget_exceeded is False
+
+
 def test_local_source_inspection_reader_rejects_limits_outside_bounds(
     fixture_repo: Path,
 ) -> None:
@@ -490,6 +594,10 @@ def test_local_source_inspection_reader_rejects_limits_outside_bounds(
         LocalSourceInspectionReader(resolver, max_file_bytes=0)
     with pytest.raises(ValueError):
         LocalSourceInspectionReader(resolver, max_file_bytes=10_000_001)
+    with pytest.raises(ValueError):
+        LocalSourceInspectionReader(resolver, max_scan_bytes=0)
+    with pytest.raises(ValueError):
+        LocalSourceInspectionReader(resolver, max_scan_bytes=268_435_457)
 
 
 @pytest.mark.parametrize(
@@ -515,6 +623,48 @@ def test_redact_source_text_handles_adversarial_secret_shapes(
 
 
 @pytest.mark.parametrize(
+    ("line", "must_not_contain"),
+    [
+        # Follow-up P1 fix: an unquoted value may contain internal spaces.
+        # The prior implementation stopped at the first whitespace and
+        # leaked everything after it; assert the full value is gone, not
+        # just its first token.
+        ("password: my secret phrase", "my secret phrase"),
+        ("password: my secret phrase", "secret phrase"),
+        ("client_secret: a value with spaces", "a value with spaces"),
+        ("client_secret: a value with spaces", "with spaces"),
+        ("API_TOKEN = abc def ghi # comment", "abc def ghi"),
+        ("API_TOKEN = abc def ghi # comment", "def ghi"),
+        ("Client_Secret :   a value with   extra   spaces", "extra   spaces"),
+        # A '#' immediately adjacent to the value (no preceding whitespace)
+        # is part of the value, not a comment marker, and must be masked
+        # with it rather than truncating the value at that character.
+        ("password: abc#not-a-real-comment", "not-a-real-comment"),
+        ("password: value_with_#_in_it", "value_with_#_in_it"),
+    ],
+)
+def test_redact_source_text_masks_the_full_value_not_a_prefix(
+    line: str, must_not_contain: str
+) -> None:
+    """P1-03 follow-up: masking only a prefix of an identified secret-shaped
+    value and leaving a suffix exposed is never acceptable, even though
+    over-redacting an ambiguous line is."""
+    scrubbed = redact_source_text(line)
+    assert must_not_contain not in scrubbed
+    assert "REDACTED" in scrubbed
+
+
+def test_redact_source_text_stops_at_a_genuine_inline_comment() -> None:
+    """P1-03 follow-up: a '#' preceded by whitespace is still treated as an
+    inline comment boundary, so the comment text itself remains readable
+    (it is not part of the identified secret value)."""
+    scrubbed = redact_source_text("API_TOKEN = abc def ghi # issued 2026, rotate quarterly")
+    assert "issued 2026, rotate quarterly" in scrubbed
+    assert "abc" not in scrubbed
+    assert "ghi" not in scrubbed
+
+
+@pytest.mark.parametrize(
     "line",
     [
         "this is a secretary note, nothing sensitive here",
@@ -530,9 +680,14 @@ def test_redact_source_text_leaves_ordinary_non_secret_lines_untouched(line: str
 
 
 def test_redact_source_text_masks_both_assignments_on_one_line() -> None:
-    """P1-03: multiple secret-shaped assignments on a single line are all
-    masked, not only the first."""
+    """P1-03: multiple secret-shaped assignments on a single line are both
+    fully hidden. Since an unquoted value may legitimately contain
+    embedded spaces (follow-up P1 fix), the bare-value match is greedy and
+    may fold a later assignment on the same line into the same masked
+    span rather than leaving a gap between two separate masks — this is
+    the documented over-redaction trade-off, and still a strict
+    improvement over leaking either value."""
     scrubbed = redact_source_text('password="abc" token=xyz123')
     assert "abc" not in scrubbed
     assert "xyz123" not in scrubbed
-    assert scrubbed.count("REDACTED") == 2
+    assert "REDACTED" in scrubbed

@@ -7,19 +7,36 @@ immutable version and validates a candidate route map against it before the
 map is exposed to the model. A mismatch never silently "wins" by being used
 anyway; it is reported as an explicit stale/unavailable status.
 
-Corpus-digest cross-validation is intentionally partial: there is no
-independent "current corpus digest for this tenant" source at the routing
-layer today (only the route map's own self-reported corpus_digest). See the
-docstring on ``validate_route_map`` for the exact scope of what is checked.
+Corpus-digest cross-validation is intentionally partial in one specific
+sense only: there is no independent "current corpus digest for this
+tenant" source at the routing layer today, so ``context.corpus_digest`` is
+always empty in production and the check is skipped (CXT-04, still OPEN).
+It is not partial in the sense of accepting missing candidate provenance
+whenever an expected value *is* known — if a caller ever does supply
+``context.corpus_digest``, a candidate route map with no corpus_digest of
+its own is rejected exactly like a candidate with no registry_digest is:
+as missing required provenance, never as a silent pass. See the docstring
+on ``validate_route_map`` for the exact scope of what is checked.
 
 Scope of what this module actually validates, stated precisely so the
-implementation never claims more than it proves: tenant identity and
-registry_digest compatibility between the candidate ``RouteMap`` and the
-registry rows the router currently holds. ``inventory_digest`` and
+implementation never claims more than it proves: tenant identity,
+registry_digest compatibility, and (only once an independent expected
+value exists) corpus_digest compatibility between the candidate
+``RouteMap`` and the context version. ``inventory_digest`` and
 ``source_revisions`` on ``RepositoryContextVersion`` are provenance that is
-pinned and (via ``RoutingResult.route_map_digest``) propagated to the
-result boundary — they are not independently validated here because
-``RouteMap`` has no corresponding fields to compare them against.
+pinned here and recorded in the routing trace log (see
+``routing.services``'s "route-map validated" log line), but they are not
+independently validated here because ``RouteMap`` has no corresponding
+fields to compare them against — and, as of this writing, neither
+``inventory_digest`` nor ``source_revisions`` is carried into the
+*persisted* ``RoutingDecision`` row; only the transient ``RoutingResult``
+and the trace log see them. ``RoutingResult.inventory_digest`` happens to
+carry the same inventory digest, but through its own separate call-site
+assignment in ``routing.services``, not by reading it off this object.
+Persisting route-map/context-version provenance alongside the routing
+decision would need a schema change to ``RoutingDecisionRow``; that change
+is deliberately out of scope here and is recorded as an open limitation
+rather than silently worked around.
 """
 
 from __future__ import annotations
@@ -38,11 +55,15 @@ class RepositoryContextVersion(BaseModel):
     """One immutable pin: tenant, source revisions, and the digests in play.
 
     Built once per routing ask from the inventory and registry details the
-    router already holds; never mutated afterward. ``corpus_digest`` is left
-    empty when no independent current-corpus source is available — a known
-    limitation, not a silent pass. ``route_map_digest`` is filled in once a
-    candidate map is validated, so it can be recorded in the routing trace
-    and later handed to source retrieval unmodified.
+    router already holds. This object itself is never mutated in place
+    (``frozen=True``); ``route_map_digest`` starts empty from
+    ``build_context_version`` and the caller (``routing.services``) derives
+    a second, updated copy via ``model_copy`` once ``validate_route_map``
+    has accepted a candidate map, so the field's own claim — "filled in
+    once a candidate map is validated" — is actually true of the object the
+    caller logs, not merely of the field's description. ``corpus_digest``
+    is left empty when no independent current-corpus source is available —
+    a known limitation, not a silent pass.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -57,7 +78,12 @@ class RepositoryContextVersion(BaseModel):
         description="Independently-known current corpus digest; empty when unavailable.",
     )
     route_map_digest: str = Field(
-        default="", description="Digest of the route map validated against this version."
+        default="",
+        description=(
+            "Digest of the route map validated against this version. Empty on the object "
+            "returned by build_context_version; populated only on the model_copy taken "
+            "after validate_route_map accepts a candidate map (see routing.services)."
+        ),
     )
     source_revisions: dict[str, str] = Field(
         default_factory=dict, description="repo_root to pinned source_revision, bounded."
@@ -119,20 +145,26 @@ def validate_route_map(
        ``unavailable``, never treated as a pass because the comparison
        could not run. A known mismatch is ``stale_revision``.
     4. Corpus digest: compared only when ``context.corpus_digest`` is
-       non-empty. When it is empty (no independent current-corpus source
-       wired yet), this check is skipped and the gap is carried in
-       ``detail``, never silently treated as a pass.
+       non-empty (no independent current-corpus source is wired at the
+       routing layer today, so this is always skipped in production —
+       CXT-04, OPEN). When that expected value *is* known, the same rule as
+       registry_digest applies: a candidate map with no corpus_digest of
+       its own is missing required provenance and is rejected as
+       ``unavailable``, never silently accepted because the comparison
+       "could not run" — there is nothing to run the comparison against
+       only when the expected value itself is unknown, not when the
+       candidate's side is empty. A known mismatch is ``stale_revision``.
 
-    Scope note: this function validates tenant identity and registry_digest
-    compatibility only. ``context.inventory_digest`` and
+    Scope note: this function validates tenant identity, registry_digest
+    compatibility, and (only when independently known) corpus_digest
+    compatibility. ``context.inventory_digest`` and
     ``context.source_revisions`` are carried on the context version for
-    propagation to the caller (see ``build_context_version`` and the
-    ``route_map_digest``/context-version fields on ``RoutingResult``) but
-    have no independent counterpart on ``RouteMap`` to compare against
-    today, so they are not — and must not be claimed to be — validated
-    here. A ``RouteMap`` carries no inventory digest or per-repo source
-    revision of its own; there is nothing on this object to check them
-    against.
+    the caller to log/propagate (see ``build_context_version`` and
+    ``routing.services``) but have no independent counterpart on
+    ``RouteMap`` to compare against today, so they are not — and must not
+    be claimed to be — validated here. A ``RouteMap`` carries no inventory
+    digest or per-repo source revision of its own; there is nothing on
+    this object to check them against.
 
     A rejected map is never returned; the caller falls back to
     inventory-only routing and the model is told topology is unavailable.
@@ -158,7 +190,13 @@ def validate_route_map(
                 provenance="route_map",
                 detail="registry_digest mismatch",
             )
-    if context.corpus_digest and route_map.corpus_digest:
+    if context.corpus_digest:
+        if not route_map.corpus_digest:
+            return None, LiveDataRead(
+                status="unavailable",
+                provenance="route_map",
+                detail="route map missing corpus_digest",
+            )
         if route_map.corpus_digest != context.corpus_digest:
             return None, LiveDataRead(
                 status="stale_revision",
@@ -166,11 +204,10 @@ def validate_route_map(
                 detail="corpus_digest mismatch",
             )
         return route_map, LiveDataRead(status="available_with_data", provenance="route_map")
-    detail = "" if context.corpus_digest else "corpus_digest not independently verified"
     return route_map, LiveDataRead(
         status="available_with_data",
         provenance="route_map",
-        detail=detail,
+        detail="corpus_digest not independently verified",
     )
 
 

@@ -68,6 +68,24 @@ _MAX_FILE_LINES_CEILING = 20_000
 _MAX_FILE_BYTES_CEILING = 10_000_000
 """Hard ceiling (10 MB) on configured max_file_bytes. A config bug cannot disable the bound."""
 
+MAX_SCAN_BYTES = 8_388_608
+"""Default cap (8 MiB) on bytes scanned before ``start_line`` is reached.
+
+Distinct from ``max_file_bytes`` (the response budget): a small requested
+range deep into an enormous file must not let the reader walk the entire
+file just to count its way to ``start_line``. Once this many bytes have
+been scanned without reaching ``start_line``, the read stops and reports
+an explicit scan-budget-exceeded outcome rather than silently returning an
+empty range that looks like the file simply ended.
+"""
+
+_MAX_SCAN_BYTES_CEILING = 268_435_456
+"""Hard ceiling (256 MB) on configured max_scan_bytes. A config bug cannot disable the bound."""
+
+_READ_CHUNK_BYTES = 65536
+"""Fixed-size chunk used for incremental binary reads. Bounds per-call memory
+regardless of how large the underlying line or file is."""
+
 _SECRET_KEY_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
     r"(secret|passwd|password|api[_-]?key|access[_-]?key|private[_-]?key|token|credential)"
@@ -80,7 +98,7 @@ longer word that merely starts with the token (``secretary``, ``tokenizer``)
 still does not match because the char immediately following the token is
 alphanumeric there."""
 _QUOTED_RE = re.compile(r"(['\"])(?:(?!\1).)*?\1")
-_BARE_VALUE_RE = re.compile(r"[:=]\s*([^\s'\"#]+)")
+_BARE_VALUE_RE = re.compile(r"[:=]\s*([^\s'\"#](?:(?!\s#).)*)")
 _AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S
@@ -89,13 +107,21 @@ _REDACTION_MASK = "***REDACTED***"
 
 
 def _mask_bare_value(line: str) -> str:
-    """Mask every unquoted secret-shaped value on one line.
+    """Mask every unquoted secret-shaped value on one line, in full.
 
-    Each match stops at whitespace or a ``#`` comment marker, so a trailing
-    comment after a value is left untouched and does not suppress masking
-    of the value itself (an end-of-line anchor would miss both). Every
-    ``key: value`` / ``key=value`` pair on the line is masked, not only the
-    first, so a second assignment later on the same line is never missed.
+    A value may contain internal spaces (``password: my secret phrase``):
+    the match is greedy and keeps consuming characters, including spaces,
+    until it reaches either the end of the line or a whitespace-then-``#``
+    sequence (an inline comment). A ``#`` with no preceding whitespace is
+    treated as part of the value, not a comment marker, so a value that
+    happens to contain a literal ``#`` is masked along with the rest of it
+    rather than silently truncated at that character. Masking only a
+    prefix and leaving the remainder of an identified secret-shaped value
+    exposed is never acceptable; over-redacting an ambiguous line (for
+    example, also masking a few trailing spaces before a comment, or
+    folding a second assignment on the same line into the same masked
+    span) is. Every ``key: value`` / ``key=value`` pair on the line is
+    masked, not only the first.
     """
     return _BARE_VALUE_RE.sub(lambda m: m.group(0)[: -len(m.group(1))] + _REDACTION_MASK, line)
 
@@ -106,14 +132,21 @@ def redact_source_text(text: str) -> str:
     Heuristic and bounded, not a guarantee: a line naming a known secret key
     (secret/password/token/api_key/..., matched as a whole word or as a
     compound-identifier segment such as ``client_secret`` or ``API_TOKEN``)
-    has every quoted literal on that line masked, of any length including
-    short values, along with any unquoted value following ``:``/``=`` up to
-    the next whitespace or comment marker; AWS access key IDs and PEM
-    private key blocks are masked regardless of context. This never
-    substitutes for not retrieving a file that is known out-of-policy; it
-    is a defense-in-depth scrub applied to every byte that leaves this
-    port, and it is expected to over-redact on ambiguous lines rather than
-    risk leaving a real secret value in returned text.
+    has every quoted literal on that line masked in full, of any length
+    including short values, along with every unquoted value following
+    ``:``/``=`` masked in full — including any internal spaces the value
+    contains (``password: my secret phrase``) — up to the end of the line
+    or an inline ``#`` comment (a ``#`` with no preceding whitespace is
+    treated as part of the value, not a comment, and is masked with it).
+    AWS access key IDs and PEM private key blocks are masked regardless of
+    context. This never substitutes for not retrieving a file that is
+    known out-of-policy, nor does the presence of this scrub justify
+    broadening what is retrieved; it is a defense-in-depth scrub applied
+    to every byte that leaves this port, not a complete security boundary,
+    and it is expected to over-redact on ambiguous lines (for example,
+    folding two assignments on one line into a single masked span) rather
+    than risk returning any suffix of a value it has already identified as
+    secret-shaped.
     """
     scrubbed = _PEM_BLOCK_RE.sub(_REDACTION_MASK, text)
     scrubbed = _AWS_KEY_RE.sub(_REDACTION_MASK, scrubbed)
@@ -305,49 +338,144 @@ def _resolve_file_within_root(root: Path, path: str) -> Path | None:
 class _BoundedLineRead:
     """Result of one incremental, I/O-bounded line-range read."""
 
-    __slots__ = ("lines", "truncated")
+    __slots__ = ("lines", "truncated", "scan_budget_exceeded")
 
-    def __init__(self, lines: list[str], truncated: bool) -> None:
+    def __init__(self, lines: list[str], truncated: bool, scan_budget_exceeded: bool) -> None:
         self.lines = lines
         self.truncated = truncated
+        self.scan_budget_exceeded = scan_budget_exceeded
+
+
+def _decode_whole_line(raw: bytes) -> str:
+    """Decode one complete line's raw bytes. Never a partial slice.
+
+    A line is only ever decoded in full or not decoded at all (dropped by
+    the byte budget before being appended) — this is what makes a
+    mid-multibyte-character cut impossible: we never slice an encoded
+    byte string at an arbitrary byte offset and hand the result to
+    ``decode()``. ``errors="strict"`` preserves the existing contract:
+    invalid UTF-8 anywhere in a requested line fails the whole read.
+    """
+    return raw.decode("utf-8", errors="strict")
 
 
 def _read_bounded_line_range(
-    path: Path, start: int, end_requested: int, *, max_lines: int, max_bytes: int
+    path: Path,
+    start: int,
+    end_requested: int,
+    *,
+    max_lines: int,
+    max_bytes: int,
+    max_scan_bytes: int = MAX_SCAN_BYTES,
 ) -> _BoundedLineRead:
     """Read only the requested, budgeted line range. Never loads the whole file.
 
-    P1-02: stops reading as soon as the capped range or the byte budget is
-    satisfied, by breaking out of the file-object iterator — the operating
-    system and Python's buffered reader never materialize the remainder of
-    the file into this process. ``truncated`` is true only when content
-    that genuinely exists beyond what we returned was cut by our own caps
-    (line cap or byte cap); a file that simply ends before the requested
-    range is not truncation, it is a complete, short result.
+    P1-02 (follow-up): reads happen in fixed-size (``_READ_CHUNK_BYTES``)
+    binary chunks, never via the text-mode line iterator a prior version
+    used. That matters because Python's text iterator must obtain one
+    complete physical line before it can yield it — an enormous single
+    line (no embedded newline) would still be read and allocated in full
+    before any byte-budget comparison ran. Here, bytes for the line
+    currently being assembled (``pending``) are checked against the
+    remaining budget immediately after every chunk append, before the
+    *next* chunk is ever requested; the moment the running total would
+    exceed budget, no further bytes of that line are read at all — the
+    line is dropped whole (never partially emitted, see
+    ``_decode_whole_line``) and the read stops. ``pending`` therefore
+    never grows past roughly one budget's worth plus one chunk, bounding
+    memory regardless of how large the underlying line or file is.
+
+    Lines strictly before ``start`` are skipped without being buffered,
+    but the bytes they occupy are still bytes this call reads off disk;
+    that scan cost is bounded separately by ``max_scan_bytes`` using the
+    same per-chunk check. If ``start`` has not been reached once that
+    budget is spent, the read stops and reports ``scan_budget_exceeded`` —
+    a distinct outcome from "the file has fewer lines than requested"
+    (that remains an empty, non-truncated, non-scan-exceeded result).
+
+    ``truncated`` is true only when content that genuinely exists beyond
+    what was returned was cut by one of this function's own caps (line
+    cap, byte cap, or scan-budget cap); a file that simply ends before the
+    requested range is not truncation, it is a complete, short result.
     """
     end_capped = min(end_requested, start + max_lines - 1)
     collected: list[str] = []
-    total_bytes = 0
+    collected_bytes = 0
+    scan_bytes = 0
+    line_no = 1
     line_cap_hid_more_content = False
     truncated_by_bytes = False
-    with path.open(encoding="utf-8", errors="strict") as handle:
-        for line_no, raw_line in enumerate(handle, start=1):
-            if line_no < start:
-                continue
+    scan_budget_exceeded = False
+    stop = False
+
+    def _consume_line(raw_line: bytes, *, has_newline: bool) -> bool:
+        """Handle one complete logical line. Returns True to stop reading."""
+        nonlocal line_no, scan_bytes, collected_bytes
+        nonlocal line_cap_hid_more_content, truncated_by_bytes, scan_budget_exceeded
+        if line_no < start:
+            # Preserve the prior text-reader contract: invalid UTF-8 anywhere
+            # in the scanned prefix is an unreadable file, while still
+            # discarding the decoded value immediately after validation.
+            _decode_whole_line(raw_line)
+            scan_bytes += len(raw_line) + (1 if has_newline else 0)
+            if scan_bytes > max_scan_bytes:
+                scan_budget_exceeded = True
+                return True
+            line_no += 1
+            return False
+        if line_no > end_capped:
+            line_cap_hid_more_content = True
+            return True
+        cost = len(raw_line) + (1 if has_newline else 0)
+        if collected_bytes + cost > max_bytes:
+            truncated_by_bytes = True
+            return True
+        collected.append(_decode_whole_line(raw_line))
+        collected_bytes += cost
+        line_no += 1
+        return False
+
+    pending = bytearray()
+    with path.open("rb") as handle:
+        while not stop:
+            chunk = handle.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                if pending:
+                    _consume_line(bytes(pending), has_newline=False)
+                    pending = bytearray()
+                break
             if line_no > end_capped:
-                # One extra line exists beyond our capped range: there is
-                # more content than we are returning. Stop reading now.
-                line_cap_hid_more_content = True
+                # The requested range is complete. Only a range shortened by
+                # max_lines needs proof that more content exists; inspect the
+                # already-read fixed-size chunk without buffering a following
+                # physical line that may itself be enormous.
+                if end_capped < end_requested:
+                    line_cap_hid_more_content = True
+                stop = True
                 break
-            line_text = raw_line.rstrip("\n")
-            encoded_len = len(line_text.encode("utf-8")) + 1
-            if total_bytes + encoded_len > max_bytes:
+            pending += chunk
+            while not stop:
+                newline_at = pending.find(b"\n")
+                if newline_at == -1:
+                    break
+                raw_line = bytes(pending[:newline_at])
+                del pending[: newline_at + 1]
+                if _consume_line(raw_line, has_newline=True):
+                    stop = True
+            if stop:
+                break
+            # No newline found yet: bound memory growth for an oversized
+            # single line (or an oversized scan past ``start``) without
+            # waiting for a newline that may be arbitrarily far away.
+            if line_no < start and scan_bytes + len(pending) > max_scan_bytes:
+                scan_budget_exceeded = True
+                stop = True
+            elif start <= line_no <= end_capped and collected_bytes + len(pending) > max_bytes:
                 truncated_by_bytes = True
-                break
-            collected.append(line_text)
-            total_bytes += encoded_len
+                stop = True
     line_cap_truncated = end_capped < end_requested and line_cap_hid_more_content
-    return _BoundedLineRead(collected, line_cap_truncated or truncated_by_bytes)
+    truncated = line_cap_truncated or truncated_by_bytes or scan_budget_exceeded
+    return _BoundedLineRead(collected, truncated, scan_budget_exceeded)
 
 
 class LocalSourceInspectionReader:
@@ -367,6 +495,7 @@ class LocalSourceInspectionReader:
         max_search_hits: int = MAX_SEARCH_HITS,
         max_file_lines: int = MAX_FILE_LINES,
         max_file_bytes: int = MAX_FILE_BYTES,
+        max_scan_bytes: int = MAX_SCAN_BYTES,
     ) -> None:
         if not 1 <= max_search_hits <= _MAX_SEARCH_HITS_CEILING:
             raise ValueError(
@@ -383,10 +512,16 @@ class LocalSourceInspectionReader:
                 f"max_file_bytes must be between 1 and {_MAX_FILE_BYTES_CEILING}, "
                 f"got {max_file_bytes}"
             )
+        if not 1 <= max_scan_bytes <= _MAX_SCAN_BYTES_CEILING:
+            raise ValueError(
+                f"max_scan_bytes must be between 1 and {_MAX_SCAN_BYTES_CEILING}, "
+                f"got {max_scan_bytes}"
+            )
         self._resolver = checkout_resolver
         self._max_search_hits = max_search_hits
         self._max_file_lines = max_file_lines
         self._max_file_bytes = max_file_bytes
+        self._max_scan_bytes = max_scan_bytes
         self._search = CodeSearchService()
 
     def _resolve(self, tenant_id: str, repo_root: str) -> CheckoutResolution | None:
@@ -505,9 +640,13 @@ class LocalSourceInspectionReader:
     ) -> SourceFileRange:
         """Return one bounded, redacted line range. Escapes and oversize ranges are explicit.
 
-        P1-02: reads are incremental and I/O-bounded — the file is never
-        fully materialized in memory before slicing. Reading stops as soon
-        as the capped line range or the byte budget is satisfied.
+        P1-02: reads are incremental and I/O-bounded in fixed-size chunks —
+        the file is never fully materialized in memory before slicing, and
+        a single oversized line is never read in full before the byte
+        budget is checked. A ``start_line`` so large that scanning to it
+        would exceed the scan budget is reported as explicitly
+        ``unavailable`` with a distinct detail, never as a bare empty
+        range that could be misread as "the file has no content there."
         """
         logger.debug(
             "source file_range requested tenant_id=%s repo_root=%s path=%s lines=%d-%d",
@@ -543,9 +682,24 @@ class LocalSourceInspectionReader:
                 end_requested,
                 max_lines=self._max_file_lines,
                 max_bytes=self._max_file_bytes,
+                max_scan_bytes=self._max_scan_bytes,
             )
         except (OSError, UnicodeDecodeError):
             return SourceFileRange(status="unavailable", detail="file unreadable or not text")
+        if read.scan_budget_exceeded:
+            logger.warning(
+                "source file_range scan budget exceeded tenant_id=%s repo_root=%s path=%s "
+                "start_line=%d",
+                tenant_id,
+                repo_root,
+                path[:200],
+                start,
+            )
+            return SourceFileRange(
+                status="unavailable",
+                detail="start_line exceeds the scan budget before any content was reached",
+                truncated=True,
+            )
         text = redact_source_text("\n".join(read.lines))
         provenance = SourceProvenance(
             tenant_id=tenant_id,
@@ -613,6 +767,7 @@ class LocalSourceInspectionReader:
 __all__ = [
     "MAX_FILE_BYTES",
     "MAX_FILE_LINES",
+    "MAX_SCAN_BYTES",
     "MAX_SEARCH_HITS",
     "CheckoutResolution",
     "CheckoutResolver",

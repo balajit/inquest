@@ -165,3 +165,66 @@ def test_no_independent_digest_source_is_fabricated() -> None:
     accepted, read = validate_route_map(context, route_map)
     assert accepted is route_map
     assert "corpus_digest not independently verified" in read.detail
+
+
+def test_corpus_digest_expected_present_and_candidate_matches_is_verified() -> None:
+    """Follow-up P1 #1: an expected corpus digest that matches the
+    candidate's own is accepted as genuinely verified (no "not
+    independently verified" caveat, since this time it was)."""
+    details = _details()
+    context = build_context_version("t", "inv-1", details, corpus_digest="corpus-current")
+    route_map = _route_map(registry_digest=context.registry_digest, corpus_digest="corpus-current")
+    accepted, read = validate_route_map(context, route_map)
+    assert accepted is route_map
+    assert read.status == "available_with_data"
+    assert "not independently verified" not in read.detail
+
+
+def test_corpus_digest_expected_present_and_candidate_empty_is_rejected() -> None:
+    """Follow-up P1 #3 (the bug): an independently known expected corpus
+    digest with a candidate that has NO corpus_digest at all must be
+    rejected as missing required provenance, never silently accepted as
+    available_with_data because the old ``and``-gated comparison could not
+    run. This is the exact condition the original bug let through."""
+    details = _details()
+    context = build_context_version("t", "inv-1", details, corpus_digest="corpus-current")
+    route_map = _route_map(registry_digest=context.registry_digest, corpus_digest="")
+    accepted, read = validate_route_map(context, route_map)
+    assert accepted is None
+    assert read.status == "unavailable"
+    assert "corpus_digest" in read.detail
+
+
+def test_corpus_digest_expected_absent_and_candidate_absent_is_honestly_unverified() -> None:
+    """Follow-up P1 #4: no expected value and no candidate value both land
+    in the same honest "not independently verified" branch as the known-
+    expected-absent/candidate-present case; this must not be read as
+    "corpus provenance was verified" under any circumstance."""
+    details = _details()
+    context = build_context_version("t", "inv-1", details)
+    route_map = _route_map(registry_digest=context.registry_digest, corpus_digest="")
+    accepted, read = validate_route_map(context, route_map)
+    assert accepted is route_map
+    assert read.status == "available_with_data"
+    assert "corpus_digest not independently verified" in read.detail
+
+
+def test_accepted_route_map_sets_context_version_route_map_digest_on_copy() -> None:
+    """Context-version propagation accuracy: ``build_context_version`` itself
+    leaves ``route_map_digest`` empty (there is no candidate to validate
+    yet); the caller takes a ``model_copy`` once validation accepts a
+    candidate map, so the pinned object's own field genuinely reflects
+    "filled in once a candidate map is validated" rather than being
+    permanently dead/unused. The original ``context`` instance is never
+    mutated (frozen model)."""
+    details = _details()
+    context = build_context_version("t", "inv-1", details)
+    assert context.route_map_digest == ""
+    route_map = _route_map(registry_digest=context.registry_digest)
+    accepted, read = validate_route_map(context, route_map)
+    assert accepted is route_map
+    assert read.status == "available_with_data"
+    updated = context.model_copy(update={"route_map_digest": accepted.digest})
+    assert updated.route_map_digest == route_map.digest
+    assert context.route_map_digest == ""  # original pin is untouched
+    assert updated is not context
